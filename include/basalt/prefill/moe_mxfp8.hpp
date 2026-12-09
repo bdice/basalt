@@ -52,8 +52,9 @@ struct Product {
     int64_t blocks = 0;                 ///< max GEMM blocks (max_blocks(pairs, n))
     const int32_t* ids = nullptr;       ///< GATHER: row i reads act row ids[i]; null: row i reads act row i
     const int32_t* dst_ids = nullptr;   ///< optional output scatter: row i writes dst[dst_ids[i] * ld_dst]
-    float* dst = nullptr;               ///< FP32 output (when dst_f16 is null)
+    float* dst = nullptr;               ///< FP32 output (when dst_f16 and dst_bf16 are null)
     uint16_t* dst_f16 = nullptr;        ///< optional FP16 output (replaces dst)
+    uint16_t* dst_bf16 = nullptr;       ///< optional BF16 output (replaces dst; non-swiglu)
     int64_t ld_dst = 0;
     bool swiglu = false;                ///< fused gate/up + SwiGLU (w_rows = 2 * F, outputs F values per row)
     bool gelu = false;                  ///< with swiglu: the GELU (tanh form) gate, h = gelu(g) u (not with the softcaps)
