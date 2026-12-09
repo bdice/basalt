@@ -135,6 +135,18 @@ int main() {
     PinFacts split_mmap = mmap;
     split_mmap.checkpoints = split.pinned;
     check(pinned_after_cache(split_mmap).total() == split.pinned, "a layer split with the file mapping: its whole pool");
+    // integrated unified-memory GPU: skip duplicate RAM mirror of lendable/KV-tail slots when every expert fits on GPU
+    PinFacts igpu_fit = lend;
+    igpu_fit.integrated = true;
+    igpu_fit.cache_room = 3000 * MiB;
+    igpu_fit.kv_tail_bytes = 300 * MiB;
+    check(pinned_after_cache(igpu_fit).experts == 0,
+          "integrated GPU with every expert resident pins no duplicate lendable/KV-tail mirror");
+    PinFacts igpu_spill = lend;
+    igpu_spill.integrated = true;
+    igpu_spill.lend_auto = true;
+    check(pinned_after_cache(igpu_spill).experts == 2800 * MiB,
+          "integrated GPU with spilled experts keeps the complement and lendable RAM estimate");
     // the loan's count rule, which the prompt path's planner uses too
     check(lend_slots_most(2000, 90) == 1800 && lend_slots_most(2000, 100) == 1872 && lend_slots_most(100, 90) < 0,
           "the loan's count: the share, the slots it leaves");

@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -217,6 +218,16 @@ int resident_plan(Context& context) {
     // below it the prompt path's lend region as before: the RAM decides how far down that goes, as it does today
     if (kv_tail_slots > 0)
         lend_from = lend_from >= 0 ? std::max<int64_t>(0, lend_from - kv_tail_slots) : xcache.slots() - kv_tail_slots;
+    // On an integrated unified-memory GPU (e.g. GB10 / DGX Spark), host RAM and VRAM share the same physical pool:
+    // when every expert already lives in unified GPU memory, pinning a duplicate RAM mirror of lendable/KV-tail slots
+    // doubles their footprint and steals free memory from prompt buffers and elastic KV.
+    if (basalt::core::current_device_integrated() && experts_in_vram && stages.empty() && lend_from >= 0) {
+        basalt::log::info("basalt generate", "integrated unified-memory GPU holds every expert in VRAM: skipping duplicate "
+                                             "RAM mirror of %lld lendable/KV-tail slots",
+                          (long long) (xcache.slots() - lend_from));
+        lend_from = -1;
+        if (o.prefill_auto_fit) auto_ceiling = std::min(auto_ceiling, kMaxAutoChunk);
+    }
     // ---- the start-up picks for the settings the user left out (peer-exclusive, resident RAM, pool affinity and
     // size): one pure rule over what this machine and pack have, so a given setting is never replaced.  The pool is
     // built here, with the picks.
