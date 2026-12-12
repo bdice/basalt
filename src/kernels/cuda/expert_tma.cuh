@@ -268,6 +268,15 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
     }
 }
 
+__device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
+}
+
+__device__ __forceinline__ void expect_tx(uint64_t* bar, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(smem_u32(bar)), "r"(bytes) : "memory");
+}
+
 }  // namespace tma
 
 /// Gate/up with the SwiGLU on the pipeline: writes h [entry][n_ff] (f16, xh_pos) as gate_up_kernel. X: the token rows,
@@ -324,6 +333,230 @@ __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout 
         if (tma::consume_item<false, C>(smem, full, empty, P, L, item % nblk, s, ph, nullptr, out) < 0) break;
 #else
     (void) P; (void) L; (void) H; (void) out;
+    __trap();
+#endif
+}
+
+// sm_121 1D bulk TMA kernels: each job loads one tile's activations once into shared memory and streams
+// rblks_per_job consecutive full-row weight slices (9-18 KiB each) with cp.async.bulk, keeping identical arithmetic to
+// gate_up_tma / down_tma while saturating LPDDR5X at ~225 GB/s.
+template<int K, int CW, int TT, int NS>
+struct BulkCfg {
+    static constexpr int ROWS = 16 * CW, NT = 32 * (CW + 1);
+    static constexpr int ROWB = K / 64 * 36;
+    static constexpr int W_SLOT = ROWS * ROWB;
+    static constexpr int AST = 2 * K + 16;
+    static constexpr int A_BUF = TT * AST;
+    static constexpr int SMEM = A_BUF + NS * W_SLOT + (2 * NS + 1) * 8 + 16;
+    static_assert(K % 64 == 0 && TT % 8 == 0 && TT <= 16 && W_SLOT % 16 == 0 && SMEM <= 100 * 1024, "bulk tile");
+};
+
+template<int K, class B>
+__global__ void __launch_bounds__(B::NT, 1) gate_up_bulk(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+                                                         uint16_t* __restrict__ H, int rblks_per_job) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr int CW = B::ROWS / 16, HALF = B::ROWS / 2, SLICE = HALF * B::ROWB, NS = (B::SMEM - B::A_BUF - 24) / B::W_SLOT;
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* Abuf = smem;
+    uint8_t* Wbuf = smem + B::A_BUF;
+    uint64_t* full = reinterpret_cast<uint64_t*>(Wbuf + NS * B::W_SLOT);
+    uint64_t* empty = full + NS;
+    uint64_t* abar = empty + NS;
+    __shared__ int s_hdr[3];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (tid == 0) {
+        for (int i = 0; i < NS; ++i) { tma::bar_init(full + i, 1); tma::bar_init(empty + i, CW); }
+        tma::bar_init(abar, 1);
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    pdl_wait();
+    pdl_launch_dependents();
+    __syncthreads();
+
+    const int nblk_total = (int) L.n_ff / HALF;
+    const int jobs_per_tile = nblk_total / rblks_per_job;
+    int s = 0;
+    uint32_t ph = 0, aph = 0;
+    for (int job = blockIdx.x;; job += gridDim.x) {
+        const int tile = job / jobs_per_tile, rb0 = (job % jobs_per_tile) * rblks_per_job;
+        if (warp == CW) find_tile<8>(P, tile, s_hdr);
+        __syncthreads();
+        const int gi = s_hdr[0], e0 = s_hdr[1], n = s_hdr[2];
+        if (gi < 0) break;
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+        if (tid == 0) {
+            tma::expect_tx(abar, (uint32_t) (n * 2 * K));
+            for (int t = 0; t < n; ++t)
+                tma::bulk_g2s(Abuf + t * B::AST, X + (size_t) P.tok[e0 + t] * K, 2 * K, abar);
+        }
+        tma::bar_wait(abar, aph);
+        aph ^= 1u;
+        __syncthreads();
+
+        if (warp == CW) {
+            for (int r = 0; r < rblks_per_job; ++r) {
+                tma::bar_wait(empty + s, ph ^ 1u);
+                if (lane == 0) {
+                    tma::expect_tx(full + s, B::W_SLOT);
+                    tma::bulk_g2s(Wbuf + s * B::W_SLOT, blob + (size_t) (rb0 + r) * SLICE, SLICE, full + s);
+                    tma::bulk_g2s(Wbuf + s * B::W_SLOT + SLICE, blob + L.up_off + (size_t) (rb0 + r) * SLICE, SLICE, full + s);
+                }
+                if (++s == NS) { s = 0; ph ^= 1u; }
+            }
+        } else {
+            const int g = lane >> 2, c = lane & 3;
+            const int ra = 8 * warp + g, rb_l = HALF + 8 * warp + g;
+            const float s0 = expert_scale<kNvfp4>(blob, L, 0), s1 = expert_scale<kNvfp4>(blob, L, 1);
+            for (int r = 0; r < rblks_per_job; ++r) {
+                tma::bar_wait(full + s, ph);
+                const uint8_t* W = Wbuf + s * B::W_SLOT;
+                float acc[4][4] = {};
+#pragma unroll
+                for (int h = 0; h < K / 64; ++h) {
+                    uint32_t pa[8], pb[8];
+                    decode_row<kNvfp4>(W + ra * B::ROWB, 0, h, c, pa);
+                    decode_row<kNvfp4>(W + rb_l * B::ROWB, 0, h, c, pb);
+                    const uint8_t* ar = Abuf + g * B::AST + 128 * h + 32 * c;
+                    const uint4 b0 = *reinterpret_cast<const uint4*>(ar), b1 = *reinterpret_cast<const uint4*>(ar + 16);
+#pragma unroll
+                    for (int m = 0; m < 4; ++m) {
+                        const uint32_t a[4] = {pa[2 * m], pb[2 * m], pa[2 * m + 1], pb[2 * m + 1]};
+                        const uint4& bb = (m >> 1) ? b1 : b0;
+                        if (m & 1) mma16816<false>(acc[m], a, bb.z, bb.w);
+                        else mma16816<false>(acc[m], a, bb.x, bb.y);
+                    }
+                }
+                tma::fence_reads();
+                __syncwarp();
+                if (lane == 0) tma::bar_arrive(empty + s);
+                if (++s == NS) { s = 0; ph ^= 1u; }
+                const int pos = xh_pos((rb0 + r) * HALF + 8 * warp + g);
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int t = 2 * c + p;
+                    if (t < n) {
+                        const float hv = swiglu(L, __fmul_rn(chains(acc, p), s0), __fmul_rn(chains(acc, 2 + p), s1));
+                        H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(hv));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void) P; (void) L; (void) X; (void) H; (void) rblks_per_job;
+    __trap();
+#endif
+}
+
+template<int K, class B>
+__global__ void __launch_bounds__(B::NT, 1) down_bulk(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
+                                                      float* __restrict__ out, int rblks_per_job) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr int CW = B::ROWS / 16, TT = B::A_BUF / B::AST, NS = (B::SMEM - B::A_BUF - 24) / B::W_SLOT;
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* Abuf = smem;
+    uint8_t* Wbuf = smem + B::A_BUF;
+    uint64_t* full = reinterpret_cast<uint64_t*>(Wbuf + NS * B::W_SLOT);
+    uint64_t* empty = full + NS;
+    uint64_t* abar = empty + NS;
+    __shared__ int s_hdr[3];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (tid == 0) {
+        for (int i = 0; i < NS; ++i) { tma::bar_init(full + i, 1); tma::bar_init(empty + i, CW); }
+        tma::bar_init(abar, 1);
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    pdl_wait();
+    pdl_launch_dependents();
+    __syncthreads();
+
+    const int nblk_total = (int) L.n_embd / B::ROWS;
+    const int jobs_per_tile = nblk_total / rblks_per_job;
+    int s = 0;
+    uint32_t ph = 0, aph = 0;
+    for (int job = blockIdx.x;; job += gridDim.x) {
+        const int tile = job / jobs_per_tile, rb0 = (job % jobs_per_tile) * rblks_per_job;
+        if (warp == CW) find_tile<TT>(P, tile, s_hdr);
+        __syncthreads();
+        const int gi = s_hdr[0], e0 = s_hdr[1], n = s_hdr[2];
+        if (gi < 0) break;
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+        if (tid == 0) {
+            tma::expect_tx(abar, (uint32_t) (n * 2 * K));
+            for (int t = 0; t < n; ++t)
+                tma::bulk_g2s(Abuf + t * B::AST, H + (size_t) (e0 + t) * K, 2 * K, abar);
+        }
+        tma::bar_wait(abar, aph);
+        aph ^= 1u;
+        __syncthreads();
+
+        if (warp == CW) {
+            for (int r = 0; r < rblks_per_job; ++r) {
+                tma::bar_wait(empty + s, ph ^ 1u);
+                if (lane == 0) {
+                    tma::expect_tx(full + s, B::W_SLOT);
+                    tma::bulk_g2s(Wbuf + s * B::W_SLOT, blob + L.down_off + (size_t) (rb0 + r) * B::W_SLOT, B::W_SLOT, full + s);
+                }
+                if (++s == NS) { s = 0; ph ^= 1u; }
+            }
+        } else {
+            const int g = lane >> 2, c = lane & 3;
+            const int ra = 16 * warp + 2 * g, rb_l = 16 * warp + 2 * g + 1;
+            const float s0 = expert_scale<kNvfp4>(blob, L, 2);
+            const auto run = [&](auto nbc) {
+                constexpr int NB = decltype(nbc)::value;
+                for (int r = 0; r < rblks_per_job; ++r) {
+                    tma::bar_wait(full + s, ph);
+                    const uint8_t* W = Wbuf + s * B::W_SLOT;
+                    float acc[NB][4][4] = {};
+#pragma unroll
+                    for (int h = 0; h < K / 64; ++h) {
+                        uint32_t pa[8], pb[8];
+                        decode_row<kNvfp4>(W + ra * B::ROWB, 0, h, c, pa);
+                        decode_row<kNvfp4>(W + rb_l * B::ROWB, 0, h, c, pb);
+                        uint4 b[NB][2];
+#pragma unroll
+                        for (int nb = 0; nb < NB; ++nb) {
+                            const uint8_t* ar = Abuf + (nb * 8 + g) * B::AST + 128 * h + 32 * c;
+                            b[nb][0] = *reinterpret_cast<const uint4*>(ar);
+                            b[nb][1] = *reinterpret_cast<const uint4*>(ar + 16);
+                        }
+#pragma unroll
+                        for (int m = 0; m < 4; ++m) {
+                            const uint32_t a[4] = {pa[2 * m], pb[2 * m], pa[2 * m + 1], pb[2 * m + 1]};
+#pragma unroll
+                            for (int nb = 0; nb < NB; ++nb) {
+                                const uint4& bb = b[nb][m >> 1];
+                                if (m & 1) mma16816<false>(acc[nb][m], a, bb.z, bb.w);
+                                else mma16816<false>(acc[nb][m], a, bb.x, bb.y);
+                            }
+                        }
+                    }
+                    tma::fence_reads();
+                    __syncwarp();
+                    if (lane == 0) tma::bar_arrive(empty + s);
+                    if (++s == NS) { s = 0; ph ^= 1u; }
+                    const int pos = (rb0 + r) * B::ROWS + 16 * warp + 2 * g;
+#pragma unroll
+                    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            const int t = nb * 8 + 2 * c + p;
+                            if (t < n) {
+                                const float2 v = make_float2(__fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s0));
+                                *reinterpret_cast<float2*>(out + (size_t) P.dst[e0 + t] * L.n_embd + pos) = v;
+                            }
+                        }
+                }
+            };
+            if (((n + 7) >> 3) == 1) run(std::integral_constant<int, 1>{});
+            else if constexpr (TT >= 16) run(std::integral_constant<int, 2>{});
+        }
+        __syncthreads();
+    }
+#else
+    (void) P; (void) L; (void) H; (void) out; (void) rblks_per_job;
     __trap();
 #endif
 }

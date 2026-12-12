@@ -67,6 +67,10 @@ constexpr int kMidGateUp = 1024;
 using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 constexpr int kWideDown = 1024;
+// sm_121 streams full contiguous rows with 1D cp.async.bulk TMA while reusing one tile's
+// activations across consecutive row blocks (rb = 2 for small windows, 4 for wider ones).
+using GateUpBulk = xt::BulkCfg<kHidden, 1, 8, 2>;
+using DownBulk = xt::BulkCfg<kFf, 4, 16, 2>;
 
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
 // over three stages (more items: a few experts' rows still fill the card), then 128 rows by 8, 128 rows by 16 over two
@@ -156,6 +160,21 @@ int grid_of(const void* kern, int items) {
     return items < resident ? items : resident;
 }
 
+// whether the current device is compute capability 12.1 (sm_121), cached per thread/device
+bool is_sm121() {
+    static thread_local int cached_dev = -1, matched = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (cached_dev != dev) {
+        int major = 0, minor = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        matched = ok && major == 12 && minor == 1 ? 1 : 0;
+        cached_dev = dev;
+    }
+    return matched != 0;
+}
+
 template<class C>
 int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS); }
 
@@ -164,6 +183,15 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
     auto* kern = xt::gate_up_tma<kHidden, C>;
     launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
                plan_of(p), layout_of(e), xh, h);
+}
+
+template<class B>
+void gate_up_bulk_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
+    auto* kern = xt::gate_up_bulk<kHidden, B>;
+    const int rb = p.pairs <= 128 ? 2 : 4;
+    const int jobs = xt::max_tiles(p.pairs, e.n_expert, 8) * (2 * kFf / B::ROWS / rb);
+    launch_pdl(kern, dim3((unsigned) grid_of<B>((const void*) kern, jobs)), dim3(B::NT), (size_t) B::SMEM, s, plan_of(p),
+               layout_of(e), xh, h, rb);
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
@@ -192,7 +220,12 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
-    if (p.pairs < kWideGateUp) {
+    if (is_sm121()) {
+        const int words = rows * kHidden / 2;
+        launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+        if (p.pairs <= kMidGateUp) gate_up_bulk_one<GateUpBulk>(e, p, xh, h, s);
+        else gate_up_one<GateUpMid>(e, p, xh, h, s);
+    } else if (p.pairs < kWideGateUp) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
         const int words = rows * kHidden / 2;
@@ -211,6 +244,14 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
     launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, items)), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p),
                layout_of(e), h, y);
 }
+template<class B>
+void down_bulk_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    auto* kern = xt::down_bulk<kFf, B>;
+    constexpr int rb = 4;
+    const int jobs = xt::max_tiles(p.pairs, e.n_expert, 16) * (kHidden / B::ROWS / rb);
+    launch_pdl(kern, dim3((unsigned) grid_of<B>((const void*) kern, jobs)), dim3(B::NT), (size_t) B::SMEM, s, plan_of(p),
+               layout_of(e), h, y, rb);
+}
 }  // namespace
 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
@@ -225,7 +266,8 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
-    if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
+    if (is_sm121()) down_bulk_one<DownBulk>(e, p, h, y, (cudaStream_t) stream);
+    else if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
     else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
     check("moe down_tile");
 }
