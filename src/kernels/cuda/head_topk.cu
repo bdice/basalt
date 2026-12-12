@@ -162,20 +162,20 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
                     cp_async_ca(destination, hidden + k_begin + k8 * 8, 0);
             }
         };
-        // a K tile's plane bytes (i8p.cuh): a 128-value tile is its own 128 bytes; a 64-value half takes its nibble bytes,
-        // then its bits 6..7, then its bits 0..1, the same arrangement at half the width
+        // a K tile's plane bytes (i8p.cuh: [0..1023] nibbles, [1024..1535] bits 6..7, [1536..2047] bits 0..1)
         const auto stage_codes = [&](int k_tile) {
             const int k_begin = k_tile * kBlockK;
-            constexpr int kChunks = kBlockRows * (kBlockK / 16);
+            constexpr int kRowChunks = kBlockK / 16;
+            constexpr int kNibChunks = kRowChunks / 2;
+            constexpr int kTopEnd = kNibChunks + kRowChunks / 4;
+            constexpr int kChunks = kBlockRows * kRowChunks;
             for (int item = tid; item < kChunks; item += kThreads) {
-                const int local_row = item / (kBlockK / 16);
-                const int chunk = item - local_row * (kBlockK / 16);
+                const int local_row = item / kRowChunks;
+                const int chunk = item - local_row * kRowChunks;
                 const int row = max(head_row(row_ids, min(row_begin + local_row, valid_rows - 1)), 0);
-                int offset = k_begin + chunk * 16;
-                if constexpr (kBlockK == 64) {
-                    const int tile = k_begin & ~127, half = (k_begin >> 6) & 1;
-                    offset = tile + (chunk < 2 ? 32 * half + 16 * chunk : chunk == 2 ? 64 + 16 * half : 96 + 16 * half);
-                }
+                const int offset = chunk < kNibChunks ? k_begin / 2 + chunk * 16
+                                 : chunk < kTopEnd    ? 1024 + k_begin / 4 + (chunk - kNibChunks) * 16
+                                                      : 1536 + k_begin / 4 + (chunk - kTopEnd) * 16;
                 cp_async_cg(&mainloop.codes[local_row][chunk * 16], weight_codes + (int64_t) row * kHidden + offset);
             }
         };
@@ -394,8 +394,11 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
             const int row = max(head_row(row_ids, row_begin + local_row), 0);
             for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
                 const int swizzled_chunk = chunk ^ (local_row & 7);
+                const int offset = chunk < 16 ? group_k0 / 2 + chunk * 16
+                                 : chunk < 24 ? 1024 + group_k0 / 4 + (chunk - 16) * 16
+                                              : 1536 + group_k0 / 4 + (chunk - 24) * 16;
                 cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
-                            weight_codes + (int64_t) row * kHidden + group_k0 + chunk * 16);
+                            weight_codes + (int64_t) row * kHidden + offset);
             }
         }
     };
@@ -423,14 +426,14 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
             static_assert(kRows * (kBlockK / 32) % (kWarps * 32) == 0, "blocks a thread");
 #pragma unroll
             for (int item = tid; item < kRows * (kBlockK / 32); item += kWarps * 32) {
-            const int local_row = item / (kBlockK / 32), b = item % (kBlockK / 32), tile = b / 4, j = b % 4;
+            const int local_row = item / (kBlockK / 32), b = item % (kBlockK / 32);
             const auto at = [&](int logical) {
                 return &code_shared[local_row][(((logical >> 4) ^ (local_row & 7)) << 4) + (logical & 15)];
             };
             i8p::Block blk;
-            blk.nib = *reinterpret_cast<const uint4*>(at(128 * tile + 16 * j));
-            blk.top = *reinterpret_cast<const uint2*>(at(128 * tile + 64 + 8 * j));
-            blk.low = *reinterpret_cast<const uint2*>(at(128 * tile + 96 + 8 * j));
+            blk.nib = *reinterpret_cast<const uint4*>(at(16 * b));
+            blk.top = *reinterpret_cast<const uint2*>(at(256 + 8 * b));
+            blk.low = *reinterpret_cast<const uint2*>(at(384 + 8 * b));
             uint32_t q[8];
             i8p::codes(blk, q);
             __syncwarp();

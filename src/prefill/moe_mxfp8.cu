@@ -1,6 +1,7 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -168,6 +169,7 @@ struct GemmArgs {
     const int32_t *bounds, *blk_off, *ids, *dst_ids;
     float* dst;
     uint16_t* dst_f16;
+    uint16_t* dst_bf16;
     int64_t ld_dst;
     int n, w_cols, half;
     float gate_softcap, up_softcap;
@@ -367,7 +369,9 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 for (int r = 0; r < 4; ++r) {
                     const int col = rb * kBR + warp_n * 32 + r * 8 + 2 * tig;
                     const float v0 = acc[mt][r][2 * h], v1 = acc[mt][r][2 * h + 1];
-                    if (a.dst_f16)
+                    if (a.dst_bf16)
+                        *reinterpret_cast<__nv_bfloat162*>(a.dst_bf16 + out_row * a.ld_dst + col) = __floats2bfloat162_rn(v0, v1);
+                    else if (a.dst_f16)
                         *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
                     else
                         *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
@@ -490,6 +494,7 @@ void run(const Product& p, void* stream) {
     a.dst_ids = p.dst_ids;
     a.dst = p.dst;
     a.dst_f16 = p.dst_f16;
+    a.dst_bf16 = p.dst_bf16;
     a.ld_dst = p.ld_dst;
     a.n = p.n;
     a.w_cols = (int) p.w_cols;

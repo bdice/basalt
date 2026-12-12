@@ -54,6 +54,7 @@ struct PinFacts {
     // the resident RAM copy of the experts (--resident-experts), and whether its pages are locked
     bool experts_in_ram = false;
     bool pin = false;
+    bool integrated = false;       // integrated unified-memory GPU (host RAM and VRAM share one physical pool)
     uint64_t expert_bytes = 0;     // every expert
     uint64_t cache_room = 0;       // the VRAM the cache may take
     std::vector<int64_t> profile_blobs;   // the profile's experts' bytes, hottest first: what a start fills the tiers with
@@ -100,12 +101,17 @@ inline PinBytes pinned_after_cache(const PinFacts& f) {
     const size_t n = ranked_fill(bl, 0, f.cache_room);
     const size_t n_peer = f.peer_exclusive ? ranked_fill(bl, n, f.peer_room) : 0;
     const uint64_t outside = less(f.expert_bytes, blob_sum(bl, 0, n + n_peer));
-    size_t tail = 0;
-    for (uint64_t covered = 0; tail < n && covered < f.kv_tail_bytes; ++tail)
-        covered += ((uint64_t) bl[n - 1 - tail] + 255) / 256 * 256;
-    const int64_t loan = f.prompt_lends ? std::max<int64_t>(lend_slots_most((int64_t) n, f.lend_auto ? kMaxLendPct : 100), 0) : 0;
-    const size_t back = std::min(n, (size_t) loan + tail);
-    const uint64_t lent = blob_sum(bl, n - back, n);
+    // On an integrated unified-memory GPU, host RAM and VRAM are the same physical pool: when every expert fits on the
+    // GPU (outside == 0), mirroring lendable/KV-tail slots in pinned RAM doubles their footprint and shrinks VRAM.
+    uint64_t lent = 0;
+    if (!(f.integrated && outside == 0)) {
+        size_t tail = 0;
+        for (uint64_t covered = 0; tail < n && covered < f.kv_tail_bytes; ++tail)
+            covered += ((uint64_t) bl[n - 1 - tail] + 255) / 256 * 256;
+        const int64_t loan = f.prompt_lends ? std::max<int64_t>(lend_slots_most((int64_t) n, f.lend_auto ? kMaxLendPct : 100), 0) : 0;
+        const size_t back = std::min(n, (size_t) loan + tail);
+        lent = blob_sum(bl, n - back, n);
+    }
     const uint64_t ram = f.resident_budget > 0 ? f.resident_budget
                        : f.ram_known         ? less(f.pinnable, f.ram_reserve + f.checkpoints)
                                              : f.expert_bytes;

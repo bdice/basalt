@@ -18,7 +18,7 @@ namespace {
 // the products of n experts whose blob addresses `t` holds: rows bounds[0] .. bounds[n] (device, absolute rows of the
 // layer; at most max_rows of them), gate/up reading token src[row] of the activation planes
 void mx8_products(const Mx8Ptrs& p, const mxfp8::BlobTable& t, const int32_t* bounds, int64_t max_rows, const int32_t* src,
-                  int64_t tokens, int64_t rows_total, size_t down_off, float* dm, cudaStream_t cs) {
+                  int64_t tokens, int64_t rows_total, size_t down_off, float* dm, bool dm_bf16, cudaStream_t cs) {
     const int n = t.n;
     mxfp8::write_table(t, p.blobs, cs);
     mxfp8::plan_blocks(bounds, n, p.blk_off, cs);
@@ -50,7 +50,8 @@ void mx8_products(const Mx8Ptrs& p, const mxfp8::BlobTable& t, const int32_t* bo
     dn.bounds = bounds;
     dn.blk_off = p.blk_off;
     dn.blocks = blocks;
-    dn.dst = dm;
+    if (dm_bf16) dn.dst_bf16 = reinterpret_cast<uint16_t*>(dm);
+    else dn.dst = dm;
     dn.ld_dst = N;
     mxfp8::run(dn, cs);
 }
@@ -99,7 +100,7 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         core::progress_beat();
-        mx8_products(p, t, off_dev + e0, T * K, m.src_dev, T, T * K, f.down_off, m.Dm, m.cs);
+        mx8_products(p, t, off_dev + e0, T * K, m.src_dev, T, T * K, f.down_off, m.Dm, true, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
             cudaEventRecord(m.used[rel], m.cs);
@@ -120,7 +121,7 @@ void Prefill::Run::Chunk::Experts::Group::mx8_flush() {
     for (int i = 0; i < fp4_n; ++i) t.blob[i] = fp4_blob[i];
     // prepare_products' absolute bounds of the walk's experts: the group's rows are contiguous
     const int64_t rows = m.bounds_host[fp4_j0 + (size_t) fp4_n] - m.bounds_host[fp4_j0];
-    mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, lay.fmt[(size_t) l].down_off, m.Dm, m.cs);
+    mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, lay.fmt[(size_t) l].down_off, m.Dm, false, m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
         cudaEventRecord(m.used[rel_slot], m.cs);

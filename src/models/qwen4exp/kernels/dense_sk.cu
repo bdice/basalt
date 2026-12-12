@@ -339,6 +339,188 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
     }
 }
 
+template <int CH>
+struct CSteps {
+    using C = Chain<CH>;
+    static constexpr int N = C::NC;
+    __host__ __device__ static constexpr int c(int i) {
+        int j = i;
+        for (int q = 0; q < C::Q; ++q) {
+            const int len = (C::NC - 1 - q) / C::Q + 1;
+            if (j < len) return q + j * C::Q;
+            j -= len;
+        }
+        return 0;
+    }
+    __host__ __device__ static constexpr int q_of(int i) {
+        int j = i;
+        for (int q = 0; q < C::Q; ++q) {
+            const int len = (C::NC - 1 - q) / C::Q + 1;
+            if (j < len) return q;
+            j -= len;
+        }
+        return 0;
+    }
+    __host__ __device__ static constexpr bool is_first(int i) { return c(i) < C::Q; }
+    __host__ __device__ static constexpr bool is_last(int i) { return c(i) + C::Q >= C::NC; }
+};
+
+// Contiguous 512-byte-per-row tensor-core kernel for sm_121: each warp loads full 512-byte
+// chunks (all four h quarters contiguous in memory) via cp.async while keeping exact dense_sk arithmetic order.
+template <int CH, int BM, int BN, int WM, int WN, int ST>
+__global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_c512_kernel(
+    const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+    const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
+    const uint8_t* __restrict__ x, int ncols) {
+    using C = Chain<CH>;
+    using CS = CSteps<CH>;
+    constexpr int NT = 32 * WM * WN, K = C::K, NB = C::NB, TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 8;
+    constexpr int SPAN = 4 * kQ81B, CSPAN = 4 * SPAN;
+    static_assert(TM % 16 == 0 && TN % 8 == 0 && (BM * 32) % NT == 0, "c512 tile geometry");
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* const sa = smem;                       // [ST][4 h][BM][128], swizzled
+    uint8_t* const sb = smem + ST * 4 * BM * 128;   // [ST][BN][CSPAN]
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
+    const int wr = warp / WN, wc = warp % WN;
+    const int r0 = blockIdx.x * BM;
+    const bool second = r0 >= n0;
+    const int row0 = second ? r0 - n0 : r0, n_out = second ? n1 : n0;
+    const uint8_t* wm = second ? w1 : w0;
+    const int tok0 = blockIdx.y * BN;
+    const uint8_t* wrow = wm + (size_t) row0 * K;
+    const int nvalid = min(BN, ncols - tok0);
+
+    auto load_a = [&](int st, int i) {
+        const int off = CS::c(i) * 512;
+        uint8_t* d_base = sa + st * 4 * BM * 128;
+#pragma unroll
+        for (int u = 0; u < BM * 32 / NT; ++u) {
+            const int e = tid + u * NT, r = e >> 5, k16 = e & 31, h = k16 >> 3, j = k16 & 7;
+            cp16(d_base + h * BM * 128 + sw(r, j), wrow + (size_t) r * K + off + k16 * 16);
+        }
+    };
+    auto load_b = [&](int st, int i) {
+        const uint8_t* src = x + ((size_t) tok0 * NB + 16 * CS::c(i)) * kQ81B;
+        uint8_t* d = sb + st * BN * CSPAN;
+        for (int e = tid; e < BN * (CSPAN / 16); e += NT) {
+            const int n = e / (CSPAN / 16), j = e - n * (CSPAN / 16);
+            cp16z(d + n * CSPAN + j * 16, src + (size_t) (n < nvalid ? n : 0) * NB * kQ81B + j * 16, n < nvalid);
+        }
+    };
+#pragma unroll
+    for (int st = 0; st < ST - 1 && st < CS::N; ++st) load_a(st, st);
+    pdl_wait();
+    pdl_launch_dependents();
+#pragma unroll
+    for (int st = 0; st < ST - 1 && st < CS::N; ++st) {
+        load_b(st, st);
+        cp_commit();
+    }
+
+    float acc[4][MI][NI][4], vh[4][MI][NI][4];
+    const float bias = __int_as_float(kMmaBias);
+#pragma unroll 1
+    for (int i = 0; i < CS::N; ++i) {
+        cp_wait<ST - 2>();
+        __syncthreads();
+        {
+            const int nx = i + ST - 1;
+            if (nx < CS::N) {
+                load_a(nx % ST, nx);
+                load_b(nx % ST, nx);
+            }
+            cp_commit();
+        }
+        const int st = i % ST;
+        const bool first_c = CS::is_first(i), last_c = CS::is_last(i), q0 = CS::q_of(i) == 0;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (first_c) {
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+                    for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) acc[h][mi][ni][e] = 0.0f;
+            }
+            const uint8_t* A = sa + (st * 4 + h) * BM * 128;
+            const uint8_t* B = sb + st * BN * CSPAN + (wc * TN + g) * CSPAN + h * SPAN;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t a[MI][4];
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi) {
+                    const int r = wr * TM + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                    ldsm_x4(a[mi], A + sw(r, 2 * k + (lane >> 4)));
+                }
+#pragma unroll
+                for (int ni = 0; ni < NI; ++ni) {
+                    const uint8_t* bt = B + ni * 8 * CSPAN + k * kQ81B;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(bt + 4 + 4 * q4);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(bt + 20 + 4 * q4);
+                    const uint8_t* bs = B + (ni * 8 + 2 * q4 - g) * CSPAN + k * kQ81B;
+                    const float s0 = __half2float(*reinterpret_cast<const __half*>(bs));
+                    const float s1 = __half2float(*reinterpret_cast<const __half*>(bs + CSPAN));
+#pragma unroll
+                    for (int mi = 0; mi < MI; ++mi) {
+                        int d[4] = {kMmaBias, kMmaBias, kMmaBias, kMmaBias};
+                        mma_s8(d, a[mi], b0, b1);
+                        acc[h][mi][ni][0] = fmaf(s0, __int_as_float(d[0]) - bias, acc[h][mi][ni][0]);
+                        acc[h][mi][ni][1] = fmaf(s1, __int_as_float(d[1]) - bias, acc[h][mi][ni][1]);
+                        acc[h][mi][ni][2] = fmaf(s0, __int_as_float(d[2]) - bias, acc[h][mi][ni][2]);
+                        acc[h][mi][ni][3] = fmaf(s1, __int_as_float(d[3]) - bias, acc[h][mi][ni][3]);
+                    }
+                }
+            }
+            if (last_c) {
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+                    for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                            vh[h][mi][ni][e] = q0 ? acc[h][mi][ni][e] : vh[h][mi][ni][e] + acc[h][mi][ni][e];
+            }
+        }
+    }
+    cp_wait<0>();
+    float* y = second ? y1 : y0;
+    const float* rs = reinterpret_cast<const float*>(wm + (size_t) n_out * K);
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi) {
+        const int r = row0 + wr * TM + mi * 16 + g;
+        const float rs0 = __ldg(rs + r), rs1 = __ldg(rs + r + 8);
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+            const int t = tok0 + wc * TN + ni * 8 + 2 * q4;
+            if (t < ncols) {
+                y[(size_t) t * n_out + r] = __fmul_rn((vh[0][mi][ni][0] + vh[1][mi][ni][0]) + (vh[2][mi][ni][0] + vh[3][mi][ni][0]), rs0);
+                y[(size_t) t * n_out + r + 8] = __fmul_rn((vh[0][mi][ni][2] + vh[1][mi][ni][2]) + (vh[2][mi][ni][2] + vh[3][mi][ni][2]), rs1);
+            }
+            if (t + 1 < ncols) {
+                y[(size_t) (t + 1) * n_out + r] = __fmul_rn((vh[0][mi][ni][1] + vh[1][mi][ni][1]) + (vh[2][mi][ni][1] + vh[3][mi][ni][1]), rs0);
+                y[(size_t) (t + 1) * n_out + r + 8] = __fmul_rn((vh[0][mi][ni][3] + vh[1][mi][ni][3]) + (vh[2][mi][ni][3] + vh[3][mi][ni][3]), rs1);
+            }
+        }
+    }
+}
+
+template <int CH, int BM, int BN, int WM, int WN, int ST>
+void launch_mma_c512(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+    constexpr int bytes = ST * (4 * BM * 128 + BN * 16 * kQ81B);
+    static_assert(bytes <= 99 * 1024, "the stages fit a CTA's shared memory");
+    constexpr int kMaxDevices = 16;
+    static std::atomic<bool> done[kMaxDevices];
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (bytes > 48 * 1024 && (dev < 0 || dev >= kMaxDevices || !done[dev].load(std::memory_order_acquire))) {
+        (void) cudaFuncSetAttribute(dense_sk_mma_c512_kernel<CH, BM, BN, WM, WN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
+    }
+    launch_pdl(dense_sk_mma_c512_kernel<CH, BM, BN, WM, WN, ST>, dim3((unsigned) ((n0 + n1) / BM), (unsigned) ((ncols + BN - 1) / BN)),
+               dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
+}
+
 template <int CH, int BM, int BN, int WM, int WN, int ST>
 void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int bytes = ST * (BM * 128 + BN * 4 * kQ81B);
@@ -361,6 +543,20 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
                s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }
 
+bool is_sm121() {
+    static thread_local int cached_dev = -1, matched = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (cached_dev != dev) {
+        int major = 0, minor = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        matched = ok && major == 12 && minor == 1 ? 1 : 0;
+        cached_dev = dev;
+    }
+    return matched != 0;
+}
+
 // tiles of eight columns in one launch, then the last tile of fewer (its own launch)
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
@@ -369,6 +565,13 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
+    // On sm_121, contiguous 512-byte chunk loads per row eliminate strided dp4a/128B weight fetches
+    // across 1..32 columns while preserving bit-identical arithmetic.
+    if (is_sm121() && ncols <= 32 && n0 % 16 == 0 && n1 % 16 == 0) {
+        if (ncols <= 8) launch_mma_c512<CH, 16, 8, 1, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        else launch_mma_c512<CH, 16, 32, 1, 2, 3>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        return;
+    }
     if (ncols > kMmaWideFrom && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
         if (rows >= 4096 && by128) {
             if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);

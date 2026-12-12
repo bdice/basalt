@@ -151,26 +151,34 @@ template <class C> __device__ __forceinline__ void consumers_sync() {
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
-// A stage's [BR][128] weight tile of the int8 head's bit planes (a 128-value tile of a row keeps its 128 bytes) decoded in
-// place into the int8 codes: four adjacent lanes a row, each its block of 32 values; a row's reads end before its writes.
+// A stage's [BR][128] weight tile of the int8 head's bit planes (loaded by 3 TMA transfers: [BR][64] nibbles, then
+// [BR][32] top bits, then [BR][32] low bits) decoded in place into 128B-swizzled int8 codes.
 template <class C>
 __device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
     static_assert((C::BR * 4) % (C::NT - 32) == 0, "every lane runs the same rounds");
-    for (int it = tid; it < C::BR * 4; it += C::NT - 32) {
+    constexpr int kRounds = (C::BR * 4) / (C::NT - 32);
+    uint32_t q[kRounds][8];
+#pragma unroll
+    for (int u = 0; u < kRounds; ++u) {
+        const int it = tid + u * (C::NT - 32);
         const int row = it >> 2, j = it & 3;
         basalt::kernels::i8p::Block b;
-        b.nib = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
-        b.top = *reinterpret_cast<const uint2*>(ws + sw(row, 64 + 8 * j));
-        b.low = *reinterpret_cast<const uint2*>(ws + sw(row, 96 + 8 * j));
-        uint32_t q[8];
-        basalt::kernels::i8p::codes(b, q);
-        __syncwarp();
-        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
-        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
+        b.nib = *reinterpret_cast<const uint4*>(ws + row * 64 + 16 * j);
+        b.top = *reinterpret_cast<const uint2*>(ws + C::BR * 64 + row * 32 + 8 * j);
+        b.low = *reinterpret_cast<const uint2*>(ws + C::BR * 96 + row * 32 + 8 * j);
+        basalt::kernels::i8p::codes(b, q[u]);
+    }
+    consumers_sync<C>();
+#pragma unroll
+    for (int u = 0; u < kRounds; ++u) {
+        const int it = tid + u * (C::NT - 32);
+        const int row = it >> 2, j = it & 3;
+        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j)) = make_uint4(q[u][0], q[u][1], q[u][2], q[u][3]);
+        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j + 16)) = make_uint4(q[u][4], q[u][5], q[u][6], q[u][7]);
     }
 }
 
-template <class C>
+template <class C, bool Planes = false>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
@@ -244,7 +252,13 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                     mb_wait(empty + st, 1u ^ ((n / C::ST) & 1u));
                     mb_expect(full + st, (C::BT + C::BR) * BK);
                     tma2d(act + st * C::BT * BK, &p.tm[0], (pc.kt0 + kt) * BK, pc.tok0, full + st);
-                    tma2d(wt + st * C::BR * BK, &p.tm[1 + pc.si], (pc.kt0 + kt) * BK, pc.row0, full + st);
+                    if constexpr (Planes) {
+                        tma2d(wt + st * C::BR * BK, &p.tm[1], (pc.kt0 + kt) * (BK / 2), pc.row0, full + st);
+                        tma2d(wt + st * C::BR * BK + C::BR * (BK / 2), &p.tm[2], (pc.kt0 + kt) * (BK / 4), pc.row0, full + st);
+                        tma2d(wt + st * C::BR * BK + C::BR * (3 * BK / 4), &p.tm[3], (pc.kt0 + kt) * (BK / 4), pc.row0, full + st);
+                    } else {
+                        tma2d(wt + st * C::BR * BK, &p.tm[1 + pc.si], (pc.kt0 + kt) * BK, pc.row0, full + st);
+                    }
                 }
             });
         }
@@ -287,7 +301,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             }
             const unsigned char* as = act + st * C::BT * BK;
             const unsigned char* ws = wt + st * C::BR * BK;
-            if (p.seg[pc.si].planes) {   // every consumer decodes its share of the stage, then all of them read it
+            if constexpr (Planes) {   // every consumer decodes its share of the stage, then all of them read it
                 decode_planes<C>(wt + st * C::BR * BK, tid);
                 consumers_sync<C>();
             }
@@ -544,6 +558,21 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     }
     std::memcpy(out, &m, sizeof m);
 }
+void tmap_plane(TmaDesc* out, const void* base, int64_t rows, int64_t plane_cols, int64_t stride_bytes, int box_cols,
+                int box_rows) {
+    const EncodeFn f = encode_fn();
+    CUtensorMap m{};
+    const cuuint64_t dim[2] = {(cuuint64_t) plane_cols, (cuuint64_t) rows}, str[1] = {(cuuint64_t) stride_bytes};
+    const cuuint32_t box[2] = {(cuuint32_t) box_cols, (cuuint32_t) box_rows}, es[2] = {1, 1};
+    if (f == nullptr || f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
+                          CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+        basalt::log::error("basalt", "i8 gemm: plane tensor map for a [%lld x %lld] matrix", (long long) rows,
+                           (long long) plane_cols);
+        std::exit(1);
+    }
+    std::memcpy(out, &m, sizeof m);
+}
 
 int sm_count() {
     static std::atomic<int> n{0};
@@ -618,11 +647,21 @@ template <class C>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
             int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
     static std::atomic<bool> raised[64];
+    static std::atomic<bool> raised_p[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "i8 gemm: device %d out of range", dev); std::exit(1); }
-    if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(gemm_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+    const bool any_planes = nseg == 1 && seg[0].planes;
+    if (any_planes) {
+        if (!raised_p[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(gemm_kernel<C, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+                basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
+                std::exit(1);
+            }
+            raised_p[dev].store(true, std::memory_order_release);
+        }
+    } else if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(gemm_kernel<C, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
             basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
             std::exit(1);
         }
@@ -633,7 +672,14 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
+        if (any_planes) {
+            const uint8_t* wb = static_cast<const uint8_t*>(s.w);
+            tmap_plane(&p.tm[1], wb, s.rows, w_cols / 2, w_cols, BK / 2, C::BR);
+            tmap_plane(&p.tm[2], wb + w_cols / 2, s.rows, w_cols / 4, w_cols, BK / 4, C::BR);
+            tmap_plane(&p.tm[3], wb + 3 * w_cols / 4, s.rows, w_cols / 4, w_cols, BK / 4, C::BR);
+        } else {
+            tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
+        }
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
                     tiles, p.part_ld, wide_stores(s, epi), s.planes ? 1 : 0};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
@@ -659,7 +705,8 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     }
     p.persist = persist;
     const int64_t grid = persist ? std::min<int64_t>(p.tiles, sm_count()) : (int64_t) p.tiles * splits + sk.ctas;
-    gemm_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
+    if (any_planes) gemm_kernel<C, true><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
+    else gemm_kernel<C, false><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
     ck("gemm");
     if (sk.ctas > 0) {
         const int64_t t0 = (int64_t) sk.tok0 * C::BT, nt = tokens - t0, n = nt * (seg[0].rows / 2);

@@ -218,6 +218,7 @@ int cache_size(Context& context) {
             PinFacts pf;
             pf.experts_in_ram = o.resident_cpu_experts;
             pf.pin = o.resident_pin;
+            pf.integrated = basalt::core::current_device_integrated();
             pf.expert_bytes = expert_total_bytes;
             pf.cache_room = (uint64_t) std::max<int64_t>((int64_t) free_b - base_b, 0);
             pf.profile_blobs.reserve(profile.size());

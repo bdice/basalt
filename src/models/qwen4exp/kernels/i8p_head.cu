@@ -24,6 +24,7 @@ namespace {
 
 constexpr int WARP = 32, WPB = 8, NT = WARP * WPB;
 constexpr int kCols = 8;            // the widest window the warp-a-row kernels take
+constexpr int kWideCols = 32;       // the widest window the contiguous-row tensor-core pass takes
 constexpr int VHIST = 1024;         // bins per column of the disjoint-chunk maximum histogram
 constexpr float VBIN = 8.0f;        // bins per logit unit, centred on zero
 constexpr int VTARGET = 2048;       // target disjoint warp-chunk maxima in the histogram (independent of SM count)
@@ -316,6 +317,151 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     if (tid == 0) vs->done = 0u;
 }
 
+__device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                       uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Wide-window (9..32 columns) exact tensor-core pass over row-split bit planes ([1024B nib | 512B top | 512B low]):
+// BR = 16 rows/CTA loaded contiguously via __ldcs (2048B/row), 2 K-split warps x 4 column warps, coalesced epilogue.
+__global__ void __launch_bounds__(NT, 2) i8p_mma_exact_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
+                                                              const int8_t* x, const float* xs, float* __restrict__ y,
+                                                              int n_out, int ncols) {
+    constexpr int BR = 16;
+    constexpr int kRowStride = i8p::kRowBytes + 16;   // +4 banks mod 32: eliminates 8-way smem bank conflicts
+
+    __shared__ __align__(16) uint8_t sw_buf[BR][kRowStride];
+    __shared__ union {
+        int i[4][8][17];
+        float f[4][8][17];
+    } ep;
+    __shared__ float sa[kWideCols];
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row0 = (int) blockIdx.x * BR, stride = (int) gridDim.x * BR;
+
+    auto load_16 = [&](int row_base) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int lr = warp * 2 + s;
+            const int r = min(row_base + lr, n_out - 1);
+            const uint4* src = reinterpret_cast<const uint4*>(w + (size_t) r * i8p::kRowBytes);
+            uint4* dst = reinterpret_cast<uint4*>(sw_buf[lr]);
+            dst[lane] = __ldcs(src + lane);
+            dst[32 + lane] = __ldcs(src + 32 + lane);
+            dst[64 + lane] = __ldcs(src + 64 + lane);
+            dst[96 + lane] = __ldcs(src + 96 + lane);
+        }
+    };
+
+    if (row0 < n_out) load_16(row0);
+    pdl_wait();
+    if (tid < ncols) sa[tid] = xs[tid];
+    __syncthreads();
+
+    const int wk = warp >> 2, wc = warp & 3;
+    const int g = lane >> 2, q4 = lane & 3;
+    const int col_b = wc * 8 + g;
+    const int8_t* xb = x + (size_t) (col_b < ncols ? col_b : 0) * i8p::kIn + wk * 1024 + 4 * q4;
+    const int col0 = wc * 8 + 2 * q4, col1 = col0 + 1;
+    const float sa0 = col0 < ncols ? sa[col0] : 0.0f, sa1 = col1 < ncols ? sa[col1] : 0.0f;
+    const int nib_sh = (q4 & 1) << 2, b2_sh = q4 << 1, p_lo = q4 >> 1;
+    const int blk0 = wk * 32;
+    const uint8_t* p0 = sw_buf[g];
+    const uint8_t* p1 = sw_buf[g + 8];
+
+    for (int row_base = row0; row_base < n_out; row_base += stride) {
+        if (row_base > row0) {
+            load_16(row_base);
+            __syncthreads();
+        }
+        int acc[4] = {0, 0, 0, 0};
+#pragma unroll 4
+        for (int b = 0; b < 32; ++b) {
+            const int blk = blk0 + b;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xb + 32 * b);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xb + 32 * b + 16);
+
+            const uint32_t n00 = *reinterpret_cast<const uint32_t*>(p0 + 16 * blk + 4 * p_lo);
+            const uint32_t n02 = *reinterpret_cast<const uint32_t*>(p0 + 16 * blk + 4 * (p_lo + 2));
+            const uint32_t t00 = *reinterpret_cast<const uint32_t*>(p0 + 1024 + 8 * blk);
+            const uint32_t t01 = *reinterpret_cast<const uint32_t*>(p0 + 1024 + 8 * blk + 4);
+            const uint32_t l00 = *reinterpret_cast<const uint32_t*>(p0 + 1536 + 8 * blk);
+            const uint32_t l01 = *reinterpret_cast<const uint32_t*>(p0 + 1536 + 8 * blk + 4);
+            uint32_t a0 = ((n00 >> nib_sh) & 0x0F0F0F0Fu) | (((t00 >> b2_sh) & 0x03030303u) << 4);
+            uint32_t a2 = ((n02 >> nib_sh) & 0x0F0F0F0Fu) | (((t01 >> b2_sh) & 0x03030303u) << 4);
+            a0 = ((a0 << 2) | ((l00 >> b2_sh) & 0x03030303u)) ^ 0x80808080u;
+            a2 = ((a2 << 2) | ((l01 >> b2_sh) & 0x03030303u)) ^ 0x80808080u;
+
+            const uint32_t n10 = *reinterpret_cast<const uint32_t*>(p1 + 16 * blk + 4 * p_lo);
+            const uint32_t n12 = *reinterpret_cast<const uint32_t*>(p1 + 16 * blk + 4 * (p_lo + 2));
+            const uint32_t t10 = *reinterpret_cast<const uint32_t*>(p1 + 1024 + 8 * blk);
+            const uint32_t t11 = *reinterpret_cast<const uint32_t*>(p1 + 1024 + 8 * blk + 4);
+            const uint32_t l10 = *reinterpret_cast<const uint32_t*>(p1 + 1536 + 8 * blk);
+            const uint32_t l11 = *reinterpret_cast<const uint32_t*>(p1 + 1536 + 8 * blk + 4);
+            uint32_t a1 = ((n10 >> nib_sh) & 0x0F0F0F0Fu) | (((t10 >> b2_sh) & 0x03030303u) << 4);
+            uint32_t a3 = ((n12 >> nib_sh) & 0x0F0F0F0Fu) | (((t11 >> b2_sh) & 0x03030303u) << 4);
+            a1 = ((a1 << 2) | ((l10 >> b2_sh) & 0x03030303u)) ^ 0x80808080u;
+            a3 = ((a3 << 2) | ((l11 >> b2_sh) & 0x03030303u)) ^ 0x80808080u;
+
+            mma_s8(acc, a0, a1, a2, a3, b0, b1);
+        }
+
+        if (wk == 1) {
+            ep.i[wc][2 * q4][g] = acc[0];
+            ep.i[wc][2 * q4 + 1][g] = acc[1];
+            ep.i[wc][2 * q4][g + 8] = acc[2];
+            ep.i[wc][2 * q4 + 1][g + 8] = acc[3];
+        }
+        __syncthreads();
+        if (wk == 0) {
+            acc[0] += ep.i[wc][2 * q4][g];
+            acc[1] += ep.i[wc][2 * q4 + 1][g];
+            acc[2] += ep.i[wc][2 * q4][g + 8];
+            acc[3] += ep.i[wc][2 * q4 + 1][g + 8];
+            const int r0 = row_base + g, r1 = r0 + 8;
+            const float sw0 = r0 < n_out ? __ldg(sw + r0) : 0.0f;
+            const float sw1 = r1 < n_out ? __ldg(sw + r1) : 0.0f;
+            ep.f[wc][2 * q4][g] = i8_value(acc[0], sa0, sw0);
+            ep.f[wc][2 * q4 + 1][g] = i8_value(acc[1], sa1, sw0);
+            ep.f[wc][2 * q4][g + 8] = i8_value(acc[2], sa0, sw1);
+            ep.f[wc][2 * q4 + 1][g + 8] = i8_value(acc[3], sa1, sw1);
+            __syncwarp();
+            const int sr = lane & 15, sc_half = lane >> 4;
+            const int out_r = row_base + sr;
+            if (out_r < n_out) {
+#pragma unroll
+                for (int cp = 0; cp < 4; ++cp) {
+                    const int lc = cp * 2 + sc_half;
+                    const int gc = wc * 8 + lc;
+                    if (gc < ncols) y[(size_t) gc * n_out + out_r] = ep.f[wc][lc][sr];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+int wide_exact_grid() {
+    static std::atomic<int> g[64];
+    const int dev = opt_in_device("i8p head wide");
+    int v = g[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        v = g[dev].load(std::memory_order_relaxed);
+        if (v == 0) {
+            int sms = 0, a = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_mma_exact_kernel, NT, 0);
+            v = (sms > 0 ? sms : 1) * (a > 0 ? a : 1);
+            g[dev].store(v, std::memory_order_release);
+        }
+    }
+    return v;
+}
+
 // One resident wave of each kernel: the screen's for eight columns at every column count (its blocks, so its
 // thresholds, do not depend on the window's width), the exact pass's for its own column count.
 template <int NC>
@@ -461,6 +607,9 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
     if (ncols <= kCols)
         launch_cols((const uint8_t*) planes, row_scales(planes, n_out), x, y, n_out, n_out, nullptr, ncols, nullptr, nullptr,
                     (cudaStream_t) stream);
+    else if (ncols <= kWideCols)
+        launch_pdl(i8p_mma_exact_kernel, dim3((unsigned) wide_exact_grid()), dim3(NT), 0, (cudaStream_t) stream,
+                   (const uint8_t*) planes, row_scales(planes, n_out), x.codes, x.scales, y, n_out, ncols);
     else {   // a wider window on the int8 tensor cores: prefill/i8_gemm's product, its stages decoded from the planes
         const basalt::prefill::i8::Segment seg{planes, n_out, y, n_out, nullptr, true};
         basalt::prefill::i8::gemm_segmented(&seg, 1, n_in, w8a8_act(x_key, n_in, ncols), ncols,
