@@ -151,6 +151,8 @@ private:
     /// Rows past a window's: a prompt chunk's, on the tensor cores and the experts staged (a batch window's are decode rows).
     bool prompt_rows(int rows) const { return rows > (in_batch_ ? kBatchRows : kRows); }
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
+    // relu2 of x [rows][m.K] then the product: a decode window quantizes in the same launch as the activation.
+    void mx8_relu2(Work& w, const Mx8& m, float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     /// `slots` (null: this session's rows): the batch window's row i belongs to slots[i], whose caches and states it reads and
