@@ -52,6 +52,9 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 of x [rows][n_in] (n_in a multiple of 32) as q8_1 blocks into xq, the bits native_quantize_q8_1 gives relu2's
 /// output: the product that reads it skips the quantize launch.
 void relu2_q8_1(const float* x, void* xq, int rows, int n_in, float cap, void* stream);
+/// A Q4_0 copy (blocks of a half scale and 32 4-bit codes, 18 bytes a block, rows in order) of the MXFP8 matrix w
+/// [rows][K] (K a multiple of 128): the drafter's cheaper output head.
+void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
