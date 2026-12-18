@@ -98,9 +98,10 @@ __global__ void __launch_bounds__(kThreads) replicate_kernel(const float* __rest
     }
 }
 
-__global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __restrict__ streams, const float* __restrict__ logit,
-                                                              const float* __restrict__ w, float eps, int width,
-                                                              float* __restrict__ out) {
+// A read of the streams through its norm: a block a row.
+__device__ __forceinline__ void read_norm_row(const float* __restrict__ streams, const float* __restrict__ logit,
+                                              const float* __restrict__ w, float eps, int width,
+                                              float* __restrict__ out) {
     const int r = blockIdx.x;
     float f[kStreams];
 #pragma unroll
@@ -119,10 +120,25 @@ __global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __rest
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * w[i];
 }
 
+// One or two reads of the same streams: the grid's y picks which, so a block's two reads share a launch. Each side calls
+// the body with the kernel's own pointers, so the compiler keeps knowing the loads and the stores do not alias.
+__global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __restrict__ streams, const float* __restrict__ logit_a,
+                                                              const float* __restrict__ w_a, float* __restrict__ out_a,
+                                                              const float* __restrict__ logit_b, const float* __restrict__ w_b,
+                                                              float* __restrict__ out_b, float eps, int width) {
+    if (blockIdx.y == 0) read_norm_row(streams, logit_a, w_a, eps, width, out_a);
+    else read_norm_row(streams, logit_b, w_b, eps, width, out_b);
+}
+
+// A column of a row a thread, so a row's update is not one block's chain of loads and stores. The update is update[r]
+// (+ addend[r] first, when there is one: the sum a separate add would have stored).
 __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ streams, const float* __restrict__ update,
+                                                          const float* __restrict__ addend,
                                                           const float* __restrict__ wl, const float* __restrict__ rl,
                                                           float max_forget, int width) {
-    const int r = blockIdx.x;
+    const int r = blockIdx.y;
+    const int i = blockIdx.x * kThreads + threadIdx.x;
+    if (i >= width) return;
     float wr[kStreams], ret[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
@@ -130,12 +146,10 @@ __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ str
         ret[s] = 1.0f - max_forget * sigmoidf(-rl[s]);
     }
     float* x = streams + (size_t) r * kStreams * width;
-    const float* u = update + (size_t) r * width;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
-        const float v = u[i];
+    const size_t at = (size_t) r * width + i;
+    const float v = addend ? addend[at] + update[at] : update[at];
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) x[(size_t) s * width + i] = x[(size_t) s * width + i] * ret[s] + v * wr[s];
-    }
+    for (int s = 0; s < kStreams; ++s) x[(size_t) s * width + i] = x[(size_t) s * width + i] * ret[s] + v * wr[s];
 }
 
 __device__ __forceinline__ float relu2_value(const float x, const float cap) {
@@ -161,20 +175,42 @@ __global__ void add_kernel(const float* __restrict__ a, const float* __restrict_
         y[i] = a[i] + b[i];
 }
 
+// A row's routed outputs combined: the slots' weighted sum, then normed. A thread owns up to kLatentCols columns, loads
+// every slot's value of them before summing in slot order, and keeps the sums in registers across the block's reduction,
+// so a row is one round of loads and not a chain of them.
+constexpr int kLatentCols = 4, kLatentSlots = 16;
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
                                                                    float eps, float* __restrict__ out) {
     const int r = blockIdx.x;
-    float* o = out + (size_t) r * width;
-    float ss = 0.f;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
-        float v = 0.f;
-        for (int j = 0; j < k; ++j) v += w[(size_t) r * k + j] * e[((size_t) r * k + j) * width + i];
-        o[i] = v;
-        ss += v * v;
+    const float* er = e + (size_t) r * k * width;
+    float wv[kLatentSlots], ev[kLatentCols][kLatentSlots], nv[kLatentCols];
+#pragma unroll
+    for (int j = 0; j < kLatentSlots; ++j) wv[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+#pragma unroll
+    for (int c = 0; c < kLatentCols; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        nv[c] = i < width ? norm[i] : 0.f;
+#pragma unroll
+        for (int j = 0; j < kLatentSlots; ++j) ev[c][j] = (j < k && i < width) ? er[(size_t) j * width + i] : 0.f;
+    }
+    float v[kLatentCols], ss = 0.f;
+#pragma unroll
+    for (int c = 0; c < kLatentCols; ++c) {
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < kLatentSlots; ++j)
+            if (j < k) s += wv[j] * ev[c][j];
+        v[c] = s;
+        if (threadIdx.x + c * kThreads < width) ss += s * s;
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
+    float* o = out + (size_t) r * width;
+#pragma unroll
+    for (int c = 0; c < kLatentCols; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i < width) o[i] = v[c] * inv * nv[c];
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -262,16 +298,17 @@ __global__ void gdp_conv_commit_seg_kernel(const float* __restrict__ in, int64_t
 
 // A row's DeltaProduct inputs made ready for the scan, in place: each head's q and each step's k L2-normed (a warp a
 // vector, 4 values a lane, the reduction order the scan's own norms had), the decay input to the decay and the step
-// inputs to their betas.
+// inputs to their betas. A warp takes one vector and a thread one scalar of the row, so the row's vectors are not a
+// warp's chain of loads, reductions and stores; the grid's x spans the vectors.
 constexpr int kPrepThreads = 256;
 __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restrict__ conv, float* __restrict__ ab, int64_t ld_ab,
                                                                 const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                                                                 int heads, int n) {
-    const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r = blockIdx.y, lane = threadIdx.x & 31;
+    const int vec = blockIdx.x * (kPrepThreads / 32) + (threadIdx.x >> 5), nvec = heads * (1 + n);
     const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + heads * n * kGdpV;
-    float* cr = conv + (size_t) r * cols;
-    for (int vec = warp; vec < heads * (1 + n); vec += kPrepThreads / 32) {   // q of each head, then k of each (head, step)
-        float* x = cr + (size_t) vec * kGdpK;
+    if (vec < nvec) {   // q of each head, then k of each (head, step)
+        float* x = conv + (size_t) r * cols + (size_t) vec * kGdpK;
         float v[4], ss = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -282,8 +319,9 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
 #pragma unroll
         for (int i = 0; i < 4; ++i) x[lane + 32 * i] = v[i] * inv;
     }
-    float* abr = ab + (size_t) r * ld_ab;
-    for (int i = threadIdx.x; i < heads * (1 + n); i += kPrepThreads) {
+    const int i = blockIdx.x * kPrepThreads + threadIdx.x;
+    if (i < nvec) {
+        float* abr = ab + (size_t) r * ld_ab;
         const float x = abr[i];
         abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
     }
@@ -475,14 +513,24 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
 void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
                void* stream) {
     if (rows <= 0) return;
-    read_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, logit, w, eps, width, out);
+    read_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, logit, w, out, nullptr, nullptr, nullptr, eps,
+                                                                  width);
     check("read_norm");
 }
 
-void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
-                   int rows, int width, void* stream) {
+void read_norm2(const float* streams, const float* logit_a, const float* w_a, float* out_a, const float* logit_b,
+                const float* w_b, float* out_b, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    write_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, update, write, retain, max_forget, width);
+    read_norm_kernel<<<dim3(rows, 2), kThreads, 0, (cudaStream_t) stream>>>(streams, logit_a, w_a, out_a, logit_b, w_b, out_b,
+                                                                           eps, width);
+    check("read_norm2");
+}
+
+void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
+                   int rows, int width, void* stream, const float* addend) {
+    if (rows <= 0) return;
+    write_kernel<<<dim3((width + kThreads - 1) / kThreads, rows), kThreads, 0, (cudaStream_t) stream>>>(
+        streams, update, addend, write, retain, max_forget, width);
     check("write_streams");
 }
 
@@ -502,6 +550,10 @@ void relu2_q8_1(const float* x, void* xq, int rows, int n_in, float cap, void* s
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream) {
     if (rows <= 0) return;
+    if (k > kLatentSlots || width > kLatentCols * kThreads)
+        throw std::invalid_argument("mistral5 latent_combine: " + std::to_string(k) + " slots of " + std::to_string(width) +
+                                    " exceed the kernel's " + std::to_string(kLatentSlots) + " of " +
+                                    std::to_string(kLatentCols * kThreads));
     latent_combine_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, w, k, width, norm, eps, out);
     check("latent_combine");
 }
@@ -576,7 +628,9 @@ void gdp_conv_commit(const float* in, int64_t ld, const GdpSlots& slots, int row
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream) {
     if (rows <= 0) return;
-    gdp_prep_kernel<<<rows, kPrepThreads, 0, (cudaStream_t) stream>>>(conv, ab, ld_ab, a_log, dt_bias, s.heads, s.n);
+    const int nvec = s.heads * (1 + s.n);
+    gdp_prep_kernel<<<dim3((nvec + kPrepThreads / 32 - 1) / (kPrepThreads / 32), rows), kPrepThreads, 0, (cudaStream_t) stream>>>(
+        conv, ab, ld_ab, a_log, dt_bias, s.heads, s.n);
     check("gdp_prep");
 }
 

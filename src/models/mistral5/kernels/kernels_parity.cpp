@@ -159,6 +159,45 @@ void test_residual() {
             }
     expect(rel_err(host(d_st, rs.size()), rs, 1e-2) < 1e-5, "write_streams");
 
+    // Two reads of the same streams in one launch are each the read_norm of its own, bit for bit.
+    {
+        auto lg2 = rnd(kStreams, -2, 2, 21), w2 = rnd(W, 0.5f, 1.5f, 22);
+        float *d_lg2 = dev(lg2), *d_w2 = dev(w2);
+        float *ra = zeros<float>((size_t) R * W), *rb = zeros<float>((size_t) R * W);
+        float *oa = zeros<float>((size_t) R * W), *ob = zeros<float>((size_t) R * W);
+        read_norm(d_st, d_lg, d_w, eps, R, W, ra, nullptr);
+        read_norm(d_st, d_lg2, d_w2, eps, R, W, rb, nullptr);
+        read_norm2(d_st, d_lg, d_w, oa, d_lg2, d_w2, ob, eps, R, W, nullptr);
+        expect(host(oa, (size_t) R * W) == host(ra, (size_t) R * W), "read_norm2 first read is bitwise read_norm");
+        expect(host(ob, (size_t) R * W) == host(rb, (size_t) R * W), "read_norm2 second read is bitwise read_norm");
+    }
+    // a row that is not a multiple of the block's width has every column updated once
+    {
+        const int Wn = 1000;
+        auto sn = rnd((size_t) 3 * kStreams * Wn, -2, 2, 23), un = rnd((size_t) 3 * Wn, -1, 1, 24);
+        float *d_sn = dev(sn), *d_un = dev(un);
+        write_streams(d_sn, d_un, d_wl, d_rl, mf, 3, Wn, nullptr);
+        std::vector<double> rn(sn.size());
+        for (int r = 0; r < 3; ++r)
+            for (int s = 0; s < kStreams; ++s)
+                for (int i = 0; i < Wn; ++i) {
+                    const size_t at = ((size_t) r * kStreams + s) * Wn + i;
+                    rn[at] = sn[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * un[(size_t) r * Wn + i];
+                }
+        expect(rel_err(host(d_sn, rn.size()), rn, 1e-2) < 1e-5, "write_streams a row not a multiple of the block");
+    }
+
+    // write_streams with an addend is the add followed by the write_streams, bit for bit
+    {
+        auto ad = rnd((size_t) R * W, -1, 1, 25);
+        auto st2 = rnd((size_t) R * kStreams * W, -2, 2, 26);
+        float *d_ad = dev(ad), *d_s1 = dev(st2), *d_s2 = dev(st2), *d_sum = zeros<float>((size_t) R * W);
+        add(d_ad, d_up, d_sum, (int64_t) R * W, nullptr);
+        write_streams(d_s1, d_sum, d_wl, d_rl, mf, R, W, nullptr);
+        write_streams(d_s2, d_up, d_wl, d_rl, mf, R, W, nullptr, d_ad);
+        expect(host(d_s2, st2.size()) == host(d_s1, st2.size()), "write_streams with an addend is bitwise the add then the write");
+    }
+
     // relu2
     auto x = rnd(4096, -30, 30, 7);
     float *d_x = dev(x), *d_y = zeros<float>(x.size());
@@ -217,6 +256,26 @@ void test_residual() {
     }
     expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
 
+    // the ends of the kernel's shape: a width that is not a multiple of the block, the most columns and slots, a single
+    // slot of a few columns
+    for (const auto& [K2, L2] : {std::pair<int, int>{3, 1000}, {16, 1024}, {1, 5}}) {
+        auto e2 = rnd((size_t) R * K2 * L2, -1, 1, 11), w2 = rnd((size_t) R * K2, 0, 1, 12), n2 = rnd(L2, 0.5f, 1.5f, 13);
+        float *d_e2 = dev(e2), *d_w2 = dev(w2), *d_n2 = dev(n2), *d_o2 = zeros<float>((size_t) R * L2);
+        latent_combine(d_e2, d_w2, R, K2, L2, d_n2, eps, d_o2, nullptr);
+        std::vector<double> ref((size_t) R * L2);
+        for (int r = 0; r < R; ++r) {
+            double ss = 0;
+            for (int i = 0; i < L2; ++i) {
+                double v = 0;
+                for (int j = 0; j < K2; ++j) v += (double) w2[(size_t) r * K2 + j] * e2[((size_t) r * K2 + j) * L2 + i];
+                ref[(size_t) r * L2 + i] = v;
+                ss += v * v;
+            }
+            for (int i = 0; i < L2; ++i) ref[(size_t) r * L2 + i] *= n2[i] / std::sqrt(ss / L2 + eps);
+        }
+        expect(rel_err(host(d_o2, ref.size()), ref, 1e-2) < 1e-4, "latent_combine at the ends of its shape");
+    }
+
     // mtp_concat
     auto he = rnd((size_t) R * W, -1, 1, 11), hh = rnd((size_t) R * W, -3, 3, 12);
     float *d_he = dev(he), *d_hh = dev(hh), *d_cat = zeros<float>((size_t) R * 2 * W);
@@ -265,6 +324,22 @@ void test_gdp() {
             cref[(size_t) r * C + c] = a * sig(a);
         }
     expect(rel_err(conv, cref, 1e-2) < 1e-5, "gdp_conv");
+
+    // gdp_prep: one call over the rows is bitwise the rows one at a time, on the shape above and the release's 24 heads
+    for (const int Hp : {H, 24}) {
+        GdpShape gs;
+        gs.heads = Hp;
+        const int Cp = gs.conv_cols(), ABp = Hp * (1 + gs.n);
+        auto cv = rnd((size_t) R * Cp, -3, 3, 28), abv = rnd((size_t) R * ABp, -2, 2, 29);
+        auto alp = rnd(Hp, -1, 1, 30), dtp = rnd(Hp, -1, 1, 31);
+        float *c_all = dev(cv), *c_one = dev(cv), *a_all = dev(abv), *a_one = dev(abv), *d_alp = dev(alp), *d_dtp = dev(dtp);
+        gdp_prep(c_all, a_all, ABp, d_alp, d_dtp, R, gs, nullptr);
+        for (int r = 0; r < R; ++r)
+            gdp_prep(c_one + (size_t) r * Cp, a_one + (size_t) r * ABp, ABp, d_alp, d_dtp, 1, gs, nullptr);
+        expect(host(c_all, cv.size()) == host(c_one, cv.size()) && host(a_all, abv.size()) == host(a_one, abv.size()),
+               "gdp_prep rows one at a time are bitwise the call");
+        for (void* p : {(void*) c_all, (void*) c_one, (void*) a_all, (void*) a_one, (void*) d_alp, (void*) d_dtp}) cudaFree(p);
+    }
 
     // the scan: FP64 reference from the GPU's conv rows
     std::vector<double> S(S0.begin(), S0.end()), oref((size_t) R * H * kGdpV);
