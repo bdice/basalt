@@ -66,7 +66,8 @@ bool PromptPath::init(std::string& err) {
     return true;
 }
 
-// The bytes of the buffers alloc_all takes (the staging apart).
+// The prompt's room budget, apart from staging. Budget a full FP32 product even when the tile writes directly to
+// MXFP8: the loan size determines which experts stay on the card, and moving them changes decode rounding.
 uint64_t PromptPath::work_bytes(int rows) const {
     const Geometry& g = m_.geo();
     const int64_t R = rows, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
@@ -96,7 +97,6 @@ bool PromptPath::alloc_all(std::string& err) {
     tok_ = (int32_t*) a((size_t) P * 4), dst_ = (int32_t*) a((size_t) P * 4), exp_ = (int32_t*) a((size_t) P * 4);
     xq_lat_ = a(prefill::mxfp8::act_bytes(R, LT)), xq_h_ = a(prefill::mxfp8::act_bytes(P, F));
     blk_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    h_ = (float*) a((size_t) P * F * 4);
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
@@ -326,13 +326,14 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     up.blk_off = blk_;
     up.blocks = prefill::mxfp8::max_blocks(P, NE);
     up.ids = tok_;
-    up.dst = h_;
     up.ld_dst = F;
     up.w_mxfp4 = true;
+    up.q_act = xq_h_;   // the squared ReLU of the soft-capped products, quantized as they leave the tile
+    up.q_rows = P;
+    up.q_cap = g.clamp;
     prefill::mxfp8::run(up, st);
-    relu2(h_, h_, (int64_t) P * F, g.clamp, st);
-    prefill::mxfp8::quantize_tokens(h_, P, F, F, xq_h_, st);
     prefill::mxfp8::Product dn = up;
+    dn.q_act = nullptr;
     dn.blobs = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
     dn.w_rows = LT;
     dn.w_cols = F;

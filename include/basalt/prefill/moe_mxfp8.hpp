@@ -32,6 +32,9 @@ void quantize_rows(const float* x, const int32_t* ids, int64_t rows, int64_t col
 /// n_ff values (n_ff a multiple of 128): gate [rows][2 n_ff] (gate, then up) when up is null, else gate and up [rows][n_ff].
 void swiglu_clamped_quantize(const float* gate, const float* up, int64_t rows, int64_t n_ff, float limit, void* act,
                              void* stream);
+/// The squared ReLU of a soft-capped input, max(cap * tanh(x / cap), 0)^2, of `rows` FP32 rows (`ld` floats apart, cols a
+/// multiple of 128) quantized into planes: the bits of that activation followed by quantize_tokens, in one pass.
+void relu2_quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, float cap, void* act, void* stream);
 /// Quantizes FP32 rows [*first, *end) of x (`ld` floats apart; first and end on the device, end - first <= max_rows)
 /// into the same rows of planes holding `act_rows` rows: the rows a product wrote, where the host does not know them.
 void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t act_rows, const int32_t* first,
@@ -69,6 +72,10 @@ struct Product {
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    void* q_act = nullptr;              ///< with w_mxfp4 and ids: relu2_quantize(dst, q_rows, w_rows, w_rows, q_cap) in the product's
+                                        ///< pass, into act planes (act_bytes(q_rows, w_rows)); `dst` is not written
+    int64_t q_rows = 0;
+    float q_cap = 0.0f;
 };
 
 void run(const Product& p, void* stream);
