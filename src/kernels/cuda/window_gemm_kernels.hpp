@@ -12,6 +12,7 @@ const Kernel& f8(int kw, int nt);
 const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
 const Kernel& nvfp4(int nt);
+const Kernel& nvfp4_sm121(int nt);
 const Kernel& nvfp4_swiglu(int nt);
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1> Kernel make_kernel() {

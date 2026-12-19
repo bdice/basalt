@@ -262,13 +262,30 @@ int f8_warps(const Call& c) {
     return c.K % 256 == 0 ? 4 : 2;
 }
 
+bool sm121_wgemm_fast_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_SM121_WGEMM");
+        if (e && e[0] == '0') return false;
+        const char* f = std::getenv("BASALT_SM121_FAST");
+        if (f && f[0] == '0') return false;
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+               prop.major == 12 && prop.minor == 1;
+    }();
+    return on;
+}
+
 const Kernel& kernel_for(const Call& c, int nt) {
     const bool swiglu = c.epi == Epilogue::SwiGLU;
     if (c.fmt != Format::Nvfp4 && swiglu) refuse("an FP8 or BF16 SwiGLU pair", c);
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
-    return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
+    if (swiglu) return detail::nvfp4_swiglu(nt);
+    // On sm_121, CH=128/ST=3 (13.8 KiB smem, 4 blocks/SM) eliminates wave tails and improves dual-stream SM co-residency
+    // on decode shapes with K <= 4096 while keeping CH=256/ST=4 for deeper K (e.g. 12288) and k_chunk() queries (K == 0).
+    return (c.K > 0 && c.K <= 4096 && sm121_wgemm_fast_enabled()) ? detail::nvfp4_sm121(nt) : detail::nvfp4(nt);
 }
 
 }  // namespace
