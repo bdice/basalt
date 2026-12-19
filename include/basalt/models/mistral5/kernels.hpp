@@ -159,6 +159,9 @@ void gdp_conv(const float* proj, int64_t ld, const float* w, const GdpSlots& slo
 void gdp_conv_commit(const float* in, int64_t ld, const GdpSlots& slots, int rows, const GdpShape& s, void* stream);
 /// Record each slot's prepared decay/beta rows into rec_ab[s] when non-null (for later partial-window settle()).
 void gdp_record_ab(const float* ab, int64_t ld_ab, const GdpSlots& slots, const GdpShape& s, void* stream);
+/// Fused gdp_conv + gdp_prep (+ rec_ab recording when slots.rec_ab[s] is non-null) over several slots.
+void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const GdpSlots& slots, float* ab, int64_t ld_ab,
+                   const float* a_log, const float* dt_bias, int rows, const GdpShape& s, float* out, void* stream);
 /// gdp_scan over the rows of several slots: each segment's rows in order from its slot's state to the state it leaves.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const GdpSlots& slots, int rows, const GdpShape& s, float* out,
               void* stream);

@@ -608,13 +608,12 @@ bool Session::settle_gdp(int64_t pos, std::string& err, cudaStream_t on, Work& w
         const uint64_t gs_par = (gs_ == gs_alt_) ? 1 : 0;
         const std::vector<uint64_t> skey{(uint64_t) (&w == &w_ ? 0 : 1), gs_par, (uint64_t) n};
         const auto run_rb = [&] {
-            cudaMemsetAsync(w.ab, 0, (size_t) n * abw * 4, on);
             for (const BlockWeights& b : m_.blocks())
                 if (b.b.kind == Kind::Gdp) {
                     float* conv = w.conv;
-                    gdp_conv(rec_in_ + (size_t) b.state * kRows * cc, cc, b.gdp.conv, gconv_ + (size_t) b.state * (gs.conv - 1) * cc,
-                             n, gs, conv, on);
-                    gdp_prep(conv, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, n, gs, on);
+                    gdp_conv_prep(rec_in_ + (size_t) b.state * kRows * cc, cc, b.gdp.conv,
+                                  gconv_ + (size_t) b.state * (gs.conv - 1) * cc, nullptr, abw, b.gdp.a_log, b.gdp.dt_bias, n, gs,
+                                  conv, on);
                     gdp_scan(conv, rec_ab_ + (size_t) b.state * kRows * abw, abw, gs_ + (size_t) b.state * sf,
                              gs_ + (size_t) b.state * sf, n, gs, nullptr, on);
                 }

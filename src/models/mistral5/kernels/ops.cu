@@ -426,18 +426,23 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
     }
 }
 
-// Fused gdp_conv + gdp_prep for contiguous prefill chunks: computes 4-tap conv + SiLU in registers, L2-norms q/k
-// immediately before writing conv once (eliminating a full read+write DRAM pass), and transforms ab in place.
+// Fused gdp_conv + gdp_prep: computes 4-tap conv + SiLU in registers, L2-norms q/k immediately before writing conv once
+// (eliminating a full read+write DRAM pass), transforms ab in place (when ab != nullptr), and records prepared ab into
+// slots.rec_ab when present. Bitwise identical to separate gdp_conv + gdp_prep (+ gdp_record_ab).
 constexpr int kConvPrepThreads = 256;
 __global__ void __launch_bounds__(kConvPrepThreads)
     gdp_conv_prep_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
-                         const float* __restrict__ state, float* __restrict__ ab, int64_t ld_ab,
+                         const float* __restrict__ state1, const __grid_constant__ GdpSlots slots,
+                         float* __restrict__ ab, int64_t ld_ab,
                          const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads, int n, int taps,
                          float* __restrict__ out) {
     const int r = blockIdx.y, lane = threadIdx.x & 31;
     const int wid = blockIdx.x * (kConvPrepThreads / 32) + (threadIdx.x >> 5);
     const int nqk = heads * (1 + n), nv = heads * n, nwarps = nqk + nv;
     const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + nv * kGdpV;
+    const int sg = slots.segs ? seg_of(slots.segs, slots.nseg, r) : 0;
+    const int row0 = slots.segs ? slots.segs[sg].row0 : 0;
+    const float* state = slots.segs ? slots.conv_state[sg] : state1;
     if (wid < nqk) {
         const int base = wid * kGdpK;
         float val[4], ss = 0.f;
@@ -446,8 +451,8 @@ __global__ void __launch_bounds__(kConvPrepThreads)
             const int c = base + lane + 32 * i;
             float acc = 0.f;
             for (int j = 0; j < taps; ++j) {
-                const int t = r - (taps - 1) + j;
-                const float x = t >= 0 ? proj[(size_t) t * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
+                const int t = r - row0 - (taps - 1) + j;
+                const float x = t >= 0 ? proj[(size_t) (row0 + t) * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
                 acc += w[(size_t) c * taps + j] * x;
             }
             const float v = acc / (1.0f + expf(-acc));
@@ -464,18 +469,22 @@ __global__ void __launch_bounds__(kConvPrepThreads)
             const int c = base + lane + 32 * i;
             float acc = 0.f;
             for (int j = 0; j < taps; ++j) {
-                const int t = r - (taps - 1) + j;
-                const float x = t >= 0 ? proj[(size_t) t * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
+                const int t = r - row0 - (taps - 1) + j;
+                const float x = t >= 0 ? proj[(size_t) (row0 + t) * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
                 acc += w[(size_t) c * taps + j] * x;
             }
             out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
         }
     }
     const int ti = blockIdx.x * kConvPrepThreads + threadIdx.x;
-    if (ti < nqk) {
+    if (ab && ti < nqk) {
         float* abr = ab + (size_t) r * ld_ab;
         const float x = abr[ti];
-        abr[ti] = ti < heads ? expf(-expf(a_log[ti]) * softplusf(x + dt_bias[ti])) : 1.0f / (1.0f + expf(-x));
+        const float y = ti < heads ? expf(-expf(a_log[ti]) * softplusf(x + dt_bias[ti])) : 1.0f / (1.0f + expf(-x));
+        abr[ti] = y;
+        if (slots.segs && slots.rec_ab) {
+            if (float* rec = slots.rec_ab[sg]) rec[(size_t) (r - row0) * nqk + ti] = y;
+        }
     }
 }
 
@@ -989,8 +998,18 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     if (rows <= 0) return;
     const int nwarps = s.heads * (1 + 2 * s.n);
     const dim3 grid((unsigned) ((nwarps + kConvPrepThreads / 32 - 1) / (kConvPrepThreads / 32)), (unsigned) rows);
-    gdp_conv_prep_kernel<<<grid, kConvPrepThreads, 0, (cudaStream_t) stream>>>(proj, ld, w, state, ab, ld_ab, a_log, dt_bias,
-                                                                               s.heads, s.n, s.conv, out);
+    gdp_conv_prep_kernel<<<grid, kConvPrepThreads, 0, (cudaStream_t) stream>>>(proj, ld, w, state, GdpSlots{}, ab, ld_ab, a_log,
+                                                                               dt_bias, s.heads, s.n, s.conv, out);
+    check("gdp_conv_prep");
+}
+
+void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const GdpSlots& slots, float* ab, int64_t ld_ab,
+                   const float* a_log, const float* dt_bias, int rows, const GdpShape& s, float* out, void* stream) {
+    if (rows <= 0) return;
+    const int nwarps = s.heads * (1 + 2 * s.n);
+    const dim3 grid((unsigned) ((nwarps + kConvPrepThreads / 32 - 1) / (kConvPrepThreads / 32)), (unsigned) rows);
+    gdp_conv_prep_kernel<<<grid, kConvPrepThreads, 0, (cudaStream_t) stream>>>(proj, ld, w, nullptr, slots, ab, ld_ab, a_log,
+                                                                               dt_bias, s.heads, s.n, s.conv, out);
     check("gdp_conv_prep");
 }
 

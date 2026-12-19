@@ -83,7 +83,8 @@ void Session::stage_draft_caches(Session* const* slots, int n) {
         hs[i] = Seg{i, 1};
         hm[i] = slots[i]->mtp_cache_;
     }
-    cudaMemcpyAsync(btab_.base, h, btab_.bytes, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(btab_.segs, hs, (size_t) n * sizeof(Seg), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(btab_.mtp_caches, hm, (size_t) n * sizeof(SdsaCache), cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
@@ -351,15 +352,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, Session
         float* in = rec_in_ + (size_t) b.state * kRows * cc;
         float* conv = w.conv;   // not kept: a partly kept window makes it again from `in` (settle)
         cudaMemcpy2DAsync(in, (size_t) cc * 4, w.proj, (size_t) P * 4, (size_t) cc * 4, (size_t) rows, cudaMemcpyDeviceToDevice, stream_);
-        gdp_conv(in, cc, b.gdp.conv, cst, rows, s, conv, stream_);
-        gdp_prep(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);   // the records keep the prepared rows
+        gdp_conv_prep(in, cc, b.gdp.conv, cst, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, conv, stream_);
         gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
     } else if (slots) {   // each segment its own slot's states, all rows in one launch a step
         const GdpSlots gs = batch_gdp(b.state, rows);
-        gdp_conv(w.proj, P, b.gdp.conv, gs, rows, s, w.conv, stream_);
+        gdp_conv_prep(w.proj, P, b.gdp.conv, gs, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, w.conv, stream_);
         gdp_conv_commit(w.proj, P, gs, rows, s, stream_);
-        gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
-        gdp_record_ab(ab, abw, gs, s, stream_);
         gdp_scan(w.conv, ab, abw, gs, rows, s, w.go, stream_);
     } else {
         gdp_conv_prep(w.proj, P, b.gdp.conv, cst, ab, ld_ab, b.gdp.a_log, b.gdp.dt_bias, rows, s, w.conv, stream_);

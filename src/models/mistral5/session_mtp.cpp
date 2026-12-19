@@ -118,6 +118,12 @@ void Session::draft_chain_batch(int rows, int n, int64_t keys) {
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;
+    static const bool decode_overlap = [] {
+        const char* e = std::getenv("MISTRAL5_DECODE_OVERLAP");
+        return !e || e[0] != '0';
+    }();
+    const bool use_aux = decode_overlap && !m_.experts()->off_card() && w.aux_xq != nullptr && aux_stream_ != nullptr &&
+                         !mt.moe.lat_down.q.fp4 && !mt.moe.lat_up.q.fp4;
     for (int j = 0; j < n; ++j) {
         const int32_t* pos = bs.draft_pos + (size_t) j * kBatchRows;
         const int32_t* tok = bs.draft_tok + (size_t) j * kBatchRows;
@@ -128,11 +134,18 @@ void Session::draft_chain_batch(int rows, int n, int64_t keys) {
         mx8(w, mt.eh, w.ffh, rows, x);
         bk::rms_norm_rows(x, mt.moe.norm, rows, E, eps, w.xr, stream_);
         bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, stream_);
+        if (use_aux) {
+            cudaEventRecord(aux_fork_, stream_);
+            cudaStreamWaitEvent(aux_stream_, aux_fork_, 0);
+            moe_decode_aux(w, mt.moe, w.xr, rows, w.routed);
+            cudaEventRecord(aux_join_, aux_stream_);
+        }
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, &self, -1);
         add(x, w.upd, res, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, rows, w.upd);
-        moe(w, mt.moe, w.xr, rows, true, w.routed);
+        if (use_aux) cudaStreamWaitEvent(stream_, aux_join_, 0);
+        else moe(w, mt.moe, w.xr, rows, true, w.routed);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         add(w.upd, res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
@@ -233,7 +246,8 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             hs[i] = Seg{i, 1};
             hm[i] = hist_ss[i]->mtp_cache_;
         }
-        cudaMemcpyAsync(btab_.base, h, btab_.bytes, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(btab_.segs, hs, (size_t) nh * sizeof(Seg), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(btab_.mtp_caches, hm, (size_t) nh * sizeof(SdsaCache), cudaMemcpyHostToDevice, stream_);
         cudaEventRecord(stage_ev_[slot], stream_);
         const auto run_hist = [&] {
             embed_rows(m_.embedding(), bw.io, nh, E, bw.xr, stream_);
