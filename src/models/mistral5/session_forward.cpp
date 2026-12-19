@@ -105,6 +105,17 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
         return;
     }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (m.q4 || m.q4k) {
+        const size_t xq_row_b = (size_t) (m.K / 32) * 36;
+        for (int r0 = 0; r0 < rows; r0 += 8) {
+            const int n = std::min(8, rows - r0);
+            const void* xq = static_cast<const uint8_t*>(w.xq) + (size_t) r0 * xq_row_b;
+            float* yr = y + (size_t) r0 * m.rows;
+            if (m.q4) bk::native_q4_0_mmvq(m.q4, xq, yr, (int) m.K, (int) m.rows, n, stream_);
+            else bk::native_q4_k_mmvq(m.q4k, xq, yr, (int) m.K, (int) m.rows, n, stream_);
+        }
+        return;
+    }
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
@@ -264,7 +275,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    if (!prompt_rows(rows) && mw.lat_up.mx8.w) mx8(w, mw.lat_up.mx8, w.latn, rows, out);
+    else bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
 // A window's routed experts: the router, the latent projection and what leaves the card (the doorbell), then the card's own
@@ -276,7 +288,12 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    if (mw.lat_down.mx8.w && w.lat_xq) {
+        if (!ring) bk::native_quantize_q8_1(x, w.lat_xq, E, rows, stream_);
+        bk::native_mxfp8_mmvq(mw.lat_down.mx8.w, w.lat_xq, w.lat, E, LT, rows, stream_);
+    } else {
+        bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    }
     decode_send(w, mw, rows, ring);
 }
 
@@ -328,7 +345,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
     void* xq = prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
+    static const bool prompt_overlap = [] {
+        const char* e = std::getenv("MISTRAL5_SHORTCUT_OVERLAP");
+        return !e || e[0] != '0';
+    }();
     const bool fork = !prompt_rows(rows);
+    const bool prompt_fork = prompt_overlap && prompt_rows(rows) && prompt_ != nullptr && prompt_->aux_ready();
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
@@ -355,7 +377,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             continue;
         }
         if (b.moe.layer >= 0) {
-            step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
+            void* lat_xq = (!prompt_rows(rows) && b.moe.lat_down.mx8.w) ? w.lat_xq : nullptr;
+            step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             if (fork) {   // the card's own experts beside the mixer
                 // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
                 // product fills every SM for a while, and a kernel forked behind it waits for that. The route ends with
@@ -372,6 +395,19 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
+            } else if (prompt_fork) {
+                cudaStream_t aux = prompt_->aux_stream();
+                cudaEventRecord(prompt_->fork_ev(), stream_);
+                cudaStreamWaitEvent(aux, prompt_->fork_ev(), 0);
+                bk::RouterArgs ra;
+                ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale,
+                ra.gate = bk::RouterGate::Sigmoid;
+                prompt_->aux_route(w.xr, rows, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat);
+                prompt_->latent(w.lat, rows, aux);
+                prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
+                latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps, w.latn, aux);
+                prompt_->aux_bf16(b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
+                cudaEventRecord(prompt_->join_ev(), aux);
             } else {
                 moe_start(w, b.moe, w.xr, rows, true);
             }
@@ -385,9 +421,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
-        const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-        moe_finish(w, b.moe, rows, true, w.routed, warm);
+        if (prompt_fork) {
+            cudaStreamWaitEvent(stream_, prompt_->join_ev(), 0);
+        } else {
+            const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
+            const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+            moe_finish(w, b.moe, rows, true, w.routed, warm);
+        }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0) {

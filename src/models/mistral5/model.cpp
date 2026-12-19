@@ -227,7 +227,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint16_t*>(p), rows, K};
+    m = {static_cast<const uint16_t*>(p), rows, K, {}};
     weight_bytes_ += t->bytes;
     return true;
 }
@@ -547,6 +547,89 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
+    }
+    {
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDeviceProperties(&prop, device_) == cudaSuccess && prop.major == 12 && prop.minor == 1;
+        const char* q4_env = std::getenv("MISTRAL5_TRUNK_Q4");
+        const std::string q4_mode = q4_env ? std::string(q4_env) : (is_sm121 ? "all" : "off");
+        const char* mse_env = std::getenv("MISTRAL5_MSE_CLIP");
+        const bool mse_clip = !mse_env || mse_env[0] != '0';
+        const bool use_q4k = q4_mode == "q4k";
+        const bool use_q40 = q4_mode == "all" || q4_mode == "q40";
+        if (use_q40 || use_q4k) {
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t total_bytes = 0;
+            int converted = 0;
+            auto conv = [&](Mx8& m) -> bool {
+                if (!m.w) return true;
+                if (use_q4k && m.K % 256 == 0) {
+                    const uint64_t qb = (uint64_t) m.rows * (uint64_t) (m.K / 256) * 144;
+                    void* dst = device_buf(qb);
+                    if (!dst) return false;
+                    mx8_to_q4_k(m.w, dst, m.rows, m.K, mse_clip, nullptr);
+                    m.q4k = dst;
+                    total_bytes += qb;
+                    ++converted;
+                    return true;
+                }
+                if (m.K % 128 != 0) return true;
+                const uint64_t qb = (uint64_t) m.rows * (uint64_t) (m.K / 32) * 18;
+                void* dst = device_buf(qb);
+                if (!dst) return false;
+                mx8_to_q4_0(m.w, dst, m.rows, m.K, mse_clip, nullptr);
+                m.q4 = dst;
+                total_bytes += qb;
+                ++converted;
+                return true;
+            };
+            for (BlockWeights& b : blocks_) {
+                if (b.b.kind == Kind::Gdp && (!conv(b.gdp.in) || !conv(b.gdp.out)))
+                    return {model::Status::Error, "mistral5: out of device memory for 4-bit GDP"};
+                if (b.b.kind == Kind::Mlp && (!conv(b.up) || !conv(b.down)))
+                    return {model::Status::Error, "mistral5: out of device memory for 4-bit MLP"};
+                if (b.moe.layer >= 0 && (!conv(b.moe.sh_up) || !conv(b.moe.sh_down)))
+                    return {model::Status::Error, "mistral5: out of device memory for 4-bit shared expert"};
+            }
+            if (!conv(head_)) return {model::Status::Error, "mistral5: out of device memory for 4-bit head"};
+            if (dmap_ && !conv(dhead_)) return {model::Status::Error, "mistral5: out of device memory for 4-bit draft head"};
+            if (mtp_ && (!conv(mtp_w_.eh) || !conv(mtp_w_.moe.sh_up) || !conv(mtp_w_.moe.sh_down)))
+                return {model::Status::Error, "mistral5: out of device memory for 4-bit MTP"};
+            if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
+                return {model::Status::Error, std::string("mistral5: 4-bit conversion failed: ") + cudaGetErrorString(e)};
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            basalt::log::info("basalt mistral5", "MISTRAL5_TRUNK_Q4=%s (mse_clip=%d): converted %d matrices (%.2f GiB) on card in %.1f ms",
+                              q4_mode.c_str(), (int) mse_clip, converted, (double) total_bytes / (double) kGiB, ms);
+        }
+        const char* lat_env = std::getenv("MISTRAL5_LATENT");
+        const std::string lat_mode = lat_env ? std::string(lat_env) : (is_sm121 ? "mx8" : "bf16");
+        if (lat_mode == "mx8") {
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t total_bytes = 0;
+            int converted = 0;
+            auto conv_lat = [&](Bf16& m) -> bool {
+                if (!m.w || m.K % 128 != 0) return true;
+                const uint64_t mb = mx8_bytes(m.rows, m.K);
+                uint8_t* dst = static_cast<uint8_t*>(device_buf(mb));
+                if (!dst) return false;
+                bf16_to_mx8(m.w, dst, m.rows, m.K, nullptr);
+                m.mx8 = {dst, m.rows, m.K};
+                total_bytes += mb;
+                ++converted;
+                return true;
+            };
+            for (BlockWeights& b : blocks_) {
+                if (b.moe.layer >= 0 && (!conv_lat(b.moe.lat_down) || !conv_lat(b.moe.lat_up)))
+                    return {model::Status::Error, "mistral5: out of device memory for MXFP8 latent"};
+            }
+            if (mtp_ && (!conv_lat(mtp_w_.moe.lat_down) || !conv_lat(mtp_w_.moe.lat_up)))
+                return {model::Status::Error, "mistral5: out of device memory for MXFP8 MTP latent"};
+            if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
+                return {model::Status::Error, std::string("mistral5: MXFP8 latent conversion failed: ") + cudaGetErrorString(e)};
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            basalt::log::info("basalt mistral5", "MISTRAL5_LATENT=mx8: converted %d matrices (%.1f MiB) on card in %.1f ms",
+                              converted, (double) total_bytes / (1024.0 * 1024.0), ms);
+        }
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {

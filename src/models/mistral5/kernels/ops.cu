@@ -8,6 +8,8 @@
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -916,6 +918,206 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
         (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_gate_norm");
+}
+
+namespace {
+
+__device__ __forceinline__ float decode_mx8_elem(const uint8_t* blk, int idx_in_128) {
+    const uint32_t u = blk[idx_in_128 >> 5];
+    const float scale = u == 0xFFu ? 0.0f : u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+    __nv_fp8_e4m3 c;
+    c.__x = blk[4 + idx_in_128];
+    const float v = (float) c * scale;
+    return isfinite(v) ? v : 0.0f;
+}
+
+template <bool kMseClip>
+__global__ void mx8_to_q4_0_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ q, int64_t blocks, int kb) {
+    const int lane = threadIdx.x & 31;
+    const int64_t b = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (b >= blocks) return;
+    const int64_t row = b / kb;
+    const int j = (int) (b % kb);
+    const uint8_t* blk = w + (row * (kb >> 2) + (j >> 2)) * 132;
+    const float v = decode_mx8_elem(blk, (j & 3) * 32 + lane);
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+    float d = 0.0f;
+    if constexpr (kMseClip) {
+        const uint32_t m = __ballot_sync(0xFFFFFFFFu, fabsf(v) == amax);
+        const float signed_max = __shfl_sync(0xFFFFFFFFu, v, __ffs(m) - 1);
+        const float base_d = signed_max / -8.0f;
+        const float shrinks[7] = {1.0f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f};
+        float best_err = 1e38f;
+#pragma unroll
+        for (int si = 0; si < 7; ++si) {
+            const float cand_d = __half2float(__float2half(base_d * shrinks[si]));
+            const float id = cand_d != 0.0f ? 1.0f / cand_d : 0.0f;
+            const int qi = max(0, min(15, (int) floorf(v * id + 8.5f)));
+            const float diff = v - (float) (qi - 8) * cand_d;
+            float err = diff * diff;
+            for (int o = 16; o > 0; o >>= 1) err += __shfl_xor_sync(0xFFFFFFFFu, err, o);
+            if (err < best_err) { best_err = err; d = cand_d; }
+        }
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const int x0 = max(0, min(15, (int) floorf(v * id + 8.5f)));
+        const int x1 = __shfl_sync(0xFFFFFFFFu, x0, (lane + 16) & 31);
+        uint8_t* out = q + b * 18;
+        if (lane < 16) out[2 + lane] = (uint8_t) (x0 | (x1 << 4));
+        if (lane == 0) *reinterpret_cast<__half*>(out) = __float2half(d);
+    } else {
+        const uint32_t m = __ballot_sync(0xFFFFFFFFu, fabsf(v) == amax);
+        const float signed_max = __shfl_sync(0xFFFFFFFFu, v, __ffs(m) - 1);
+        d = signed_max / -8.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const float hi = __shfl_sync(0xFFFFFFFFu, v, (lane + 16) & 31);
+        uint8_t* out = q + b * 18;
+        if (lane < 16) {
+            const int x0 = min(15, (int) (v * id + 8.5f));
+            const int x1 = min(15, (int) (hi * id + 8.5f));
+            out[2 + lane] = (uint8_t) (x0 | (x1 << 4));
+        }
+        if (lane == 0) *reinterpret_cast<__half*>(out) = __float2half(d);
+    }
+}
+
+// One block (8 warps = 256 threads) per 256-value Q4_K super-block (144 bytes): 8 sub-blocks of 32 values.
+template <bool kMseClip>
+__global__ void mx8_to_q4_k_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ q, int64_t sblocks, int ksb) {
+    const int64_t sb = (int64_t) blockIdx.x;
+    if (sb >= sblocks) return;
+    const int sub = threadIdx.x >> 5;   // 0..7
+    const int lane = threadIdx.x & 31;  // 0..31
+    const int64_t row = sb / ksb;
+    const int sbi = (int) (sb % ksb);
+    const uint8_t* blk = w + (row * (int64_t) (ksb * 2) + sbi * 2 + (sub >> 2)) * 132;
+    const float v = decode_mx8_elem(blk, (sub & 3) * 32 + lane);
+
+    float vmin = v, vmax = v;
+    for (int o = 16; o > 0; o >>= 1) {
+        vmin = fminf(vmin, __shfl_xor_sync(0xFFFFFFFFu, vmin, o));
+        vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFu, vmax, o));
+    }
+    const float wmin = fminf(vmin, 0.0f), wmax = fmaxf(vmax, 0.0f);
+    float sub_d = (wmax - wmin) / 15.0f;
+    float sub_m = -wmin;
+    if constexpr (kMseClip) {
+        const float shrinks[7] = {1.0f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f};
+        float best_err = 1e38f;
+#pragma unroll
+        for (int si = 0; si < 7; ++si) {
+            const float lo = wmin * shrinks[si], hi = wmax * shrinks[si];
+            const float cd = (hi - lo) / 15.0f;
+            const float cm = -lo;
+            const float id = cd > 0.0f ? 1.0f / cd : 0.0f;
+            const int qi = max(0, min(15, (int) rintf((v + cm) * id)));
+            const float diff = v - ((float) qi * cd - cm);
+            float err = diff * diff;
+            for (int o = 16; o > 0; o >>= 1) err += __shfl_xor_sync(0xFFFFFFFFu, err, o);
+            if (err < best_err) { best_err = err; sub_d = cd; sub_m = cm; }
+        }
+    }
+    __shared__ float sd[8], sm[8];
+    __shared__ uint8_t qsc[8], qmn[8];
+    __shared__ uint8_t qvals[8][32];
+    if (lane == 0) { sd[sub] = sub_d; sm[sub] = sub_m; }
+    __syncthreads();
+
+    __shared__ float dall_s, dmin_s;
+    if (threadIdx.x == 0) {
+        float max_d = 0.0f, max_m = 0.0f;
+        for (int i = 0; i < 8; ++i) { max_d = fmaxf(max_d, sd[i]); max_m = fmaxf(max_m, sm[i]); }
+        const __half hd = __float2half(max_d / 63.0f);
+        const __half hm = __float2half(max_m / 63.0f);
+        dall_s = __half2float(hd);
+        dmin_s = __half2float(hm);
+        uint8_t* out = q + sb * 144;
+        *reinterpret_cast<__half2*>(out) = make_half2(hd, hm);
+        const float id = dall_s > 0.0f ? 1.0f / dall_s : 0.0f;
+        const float im = dmin_s > 0.0f ? 1.0f / dmin_s : 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            qsc[i] = (uint8_t) min(63, max(0, (int) rintf(sd[i] * id)));
+            qmn[i] = (uint8_t) min(63, max(0, (int) rintf(sm[i] * im)));
+        }
+        uint8_t* sc = out + 4;
+        for (int i = 0; i < 4; ++i) {
+            sc[i]     = (uint8_t) ((qsc[i] & 63) | ((qsc[i + 4] >> 4) << 6));
+            sc[i + 4] = (uint8_t) ((qmn[i] & 63) | ((qmn[i + 4] >> 4) << 6));
+            sc[i + 8] = (uint8_t) ((qsc[i + 4] & 0xF) | ((qmn[i + 4] & 0xF) << 4));
+        }
+    }
+    __syncthreads();
+
+    const float eff_d = dall_s * (float) qsc[sub];
+    const float eff_m = dmin_s * (float) qmn[sub];
+    const float inv_d = eff_d > 0.0f ? 1.0f / eff_d : 0.0f;
+    qvals[sub][lane] = (uint8_t) max(0, min(15, (int) rintf((v + eff_m) * inv_d)));
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        const int il = threadIdx.x >> 5;   // 0..3
+        const int l = threadIdx.x & 31;    // 0..31
+        uint8_t* qs = q + sb * 144 + 16;
+        qs[32 * il + l] = (uint8_t) (qvals[2 * il][l] | (qvals[2 * il + 1][l] << 4));
+    }
+}
+
+__global__ void bf16_to_mx8_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ dst, int64_t blocks128, int k128) {
+    const int lane = threadIdx.x & 31;
+    const int sub = (threadIdx.x >> 5) & 3;
+    const int64_t b = (int64_t) blockIdx.x * (blockDim.x >> 7) + (threadIdx.x >> 7);
+    if (b >= blocks128) return;
+    const int64_t row = b / k128;
+    const int g = (int) (b % k128);
+    const uint16_t h = src[(row * (int64_t) k128 + g) * 128 + sub * 32 + lane];
+    float v = __uint_as_float((uint32_t) h << 16);
+    if (!isfinite(v)) v = 0.0f;
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+    uint8_t ue8m0 = 0;
+    float inv = 0.0f;
+    if (amax > 0.0f) {
+        const int e = (int) ceilf(log2f(amax / 448.0f));
+        const int clamped = max(-126, min(127, e));
+        ue8m0 = (uint8_t) (clamped + 127);
+        inv = __uint_as_float((uint32_t) (127 - clamped) << 23);
+    }
+    uint8_t* out = dst + b * 132;
+    if (lane == 0) out[sub] = ue8m0;
+    out[4 + sub * 32 + lane] = (uint8_t) __nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+}
+
+}  // namespace
+
+void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse_clip, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) throw std::invalid_argument("mistral5 mx8_to_q4_0: K must be a multiple of 128");
+    const int64_t blocks = rows * (K / 32);
+    if (mse_clip)
+        mx8_to_q4_0_kernel<true><<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            w, static_cast<uint8_t*>(q4_0), blocks, (int) (K / 32));
+    else
+        mx8_to_q4_0_kernel<false><<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            w, static_cast<uint8_t*>(q4_0), blocks, (int) (K / 32));
+    check("mx8_to_q4_0");
+}
+
+void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 256 != 0) throw std::invalid_argument("mistral5 mx8_to_q4_k: K must be a multiple of 256");
+    const int64_t sblocks = rows * (K / 256);
+    if (mse_clip)
+        mx8_to_q4_k_kernel<true><<<(unsigned) sblocks, 256, 0, (cudaStream_t) stream>>>(
+            w, static_cast<uint8_t*>(q4_k), sblocks, (int) (K / 256));
+    else
+        mx8_to_q4_k_kernel<false><<<(unsigned) sblocks, 256, 0, (cudaStream_t) stream>>>(
+            w, static_cast<uint8_t*>(q4_k), sblocks, (int) (K / 256));
+    check("mx8_to_q4_k");
+}
+
+void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) throw std::invalid_argument("mistral5 bf16_to_mx8: K must be a multiple of 128");
+    const int64_t blocks128 = rows * (K / 128);
+    bf16_to_mx8_kernel<<<(unsigned) ((blocks128 + 1) / 2), 256, 0, (cudaStream_t) stream>>>(w, mx8, blocks128, (int) (K / 128));
+    check("bf16_to_mx8");
 }
 
 }  // namespace basalt::models::mistral5

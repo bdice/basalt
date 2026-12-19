@@ -354,8 +354,39 @@ void native_shexp_q6k(const float* x, void* x_q8_1, const void* w_gate, const vo
     launch_check();
 }
 
+static bool sm121_q40_fast_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_SM121_FAST");
+        if (e && e[0] == '0') return false;
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+               prop.major == 12 && prop.minor == 1;
+    }();
+    return on;
+}
+
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+    if (sm121_q40_fast_enabled() && ncols >= 5 && ncols <= 8 && n_in % 32 == 0 && n_out >= 1024) {
+        validate_shape(n_in, ncols, 32);
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        const dim3 grid(unsigned((n_out + 3) / 4)), threads(32, 4);
+        const auto* w = static_cast<const Q40Block*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        switch (ncols) {
+        case 5: launch_pdl(native_q40_warp1r_exact_kernel<5>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+        case 6: launch_pdl(native_q40_warp1r_exact_kernel<6>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+        case 7: launch_pdl(native_q40_warp1r_exact_kernel<7>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+        default: launch_pdl(native_q40_warp1r_exact_kernel<8>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+        }
+        launch_check();
+        return;
+    }
     small_mmvq<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 

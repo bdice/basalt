@@ -54,6 +54,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
+    w.lat_xq = a(q8_bytes(RW, E));
     w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
@@ -432,12 +433,15 @@ bool Session::settle(int64_t pos, std::string& err) {
             std::vector<int32_t> next;
             for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
             const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
-            if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
-                if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-            } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
-                return false;
+            const bool first = from == win_pos_ - 1;   // the row before the window first: its state is h_last_
+            if (!history_queue(from, (int) (to - from), next.data(), first, first ? tap_ : h)) {
+                if (first) {
+                    cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
+                    if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
+                } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
+                    return false;
+                }
             }
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);

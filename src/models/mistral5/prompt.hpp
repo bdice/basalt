@@ -108,10 +108,20 @@ public:
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Shortcut MoE dual-stream prefill overlap: runs route + latent + experts + latent_combine + lat_up on aux_stream()
+    /// concurrently with GDP/SDSA mixer + shared_expert on the main stream (requires disjoint eb_.xq_h / sh_xq_h_).
+    cudaStream_t aux_stream() const { return aux_; }
+    cudaEvent_t fork_ev() const { return fork_ev_; }
+    cudaEvent_t join_ev() const { return join_ev_; }
+    bool aux_ready() const { return aux_ != nullptr && aux_xb_ != nullptr && aux_blas_ != nullptr && aux_blas_ws_ != nullptr && sh_xq_h_ != nullptr; }
+    void aux_route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
+                   const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat);
+    void aux_bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
+    void gemm_aux_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
@@ -123,7 +133,8 @@ private:
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+    cudaStream_t aux_ = nullptr;
+    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr, fork_ev_ = nullptr, join_ev_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
@@ -133,9 +144,13 @@ private:
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
     void* xq_ = nullptr;                             // MXFP8 planes of a product's input
+    void* sh_xq_h_ = nullptr;                        // MXFP8 hidden planes for shared/dense MLP (disjoint from eb_.xq_h)
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
+    uint16_t* aux_xb_ = nullptr;                     // Shortcut MoE aux stream BF16 input rows
     void* blas_ = nullptr;                           // cublasHandle_t
+    void* aux_blas_ = nullptr;                       // Shortcut MoE aux stream cublasHandle_t
     void* blas_ws_ = nullptr;
+    void* aux_blas_ws_ = nullptr;
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card

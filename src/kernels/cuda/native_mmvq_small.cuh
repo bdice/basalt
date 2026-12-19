@@ -143,6 +143,54 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
     return d * sumi;
 }
 
+// Bit-exact 1-warp-per-row Q4_0 multi-column kernel for ncols 5..8 on SM121: preserves the exact 4-chain
+// (stride-64 block) FP32 accumulation order of native_mmvq_multi_kernel (bitdiff=0, 100% width-invariant across T=1..8)
+// while eliminating cross-warp shared memory, __syncthreads(), and idle-warp tail iterations.
+template <int NCOLS>
+__launch_bounds__(128, 3)
+__global__ void native_q40_warp1r_exact_kernel(const Q40Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                               float* __restrict__ y, int n_in, int n_out) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int warp = int(threadIdx.y), lane = int(threadIdx.x);
+    const int row = int(blockIdx.x) * 4 + warp;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / 32;
+    const int iqs = 2 * (lane & 1);
+    const Q40Block* wr = w + std::size_t(row) * blocks_per_row;
+    float c0[NCOLS] = {}, c1[NCOLS] = {}, c2[NCOLS] = {}, c3[NCOLS] = {};
+    auto accum = [&](int kbx, float (&c)[NCOLS]) {
+        const float d = wr[kbx].d;
+        const int va = load_int_b2(wr[kbx].qs, iqs), vb = load_int_b2(wr[kbx].qs, iqs + 1);
+        const int lo0 = va & 0x0f0f0f0f, hi0 = (va >> 4) & 0x0f0f0f0f;
+        const int lo1 = vb & 0x0f0f0f0f, hi1 = (vb >> 4) & 0x0f0f0f0f;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * blocks_per_row + kbx;
+            const int* q8 = reinterpret_cast<const int*>(xb->qs);
+            const int x0 = __ldg(q8 + iqs), x1 = __ldg(q8 + iqs + 1);
+            const int x4 = __ldg(q8 + iqs + 4), x5 = __ldg(q8 + iqs + 5);
+            const float2 ds = __half22float2(__ldg(&xb->ds));
+            int s = 0;
+            s = DP4A(lo0, x0, s); s = DP4A(hi0, x4, s);
+            s = DP4A(lo1, x1, s); s = DP4A(hi1, x5, s);
+            c[j] += d * (s * ds.x - 4.0f * ds.y);
+        }
+    };
+    const int k0 = lane >> 1;
+    for (int base = 0; base < blocks_per_row; base += 64) {
+        if (base + k0 < blocks_per_row) accum(base + k0, c0);
+        if (base + 16 + k0 < blocks_per_row) accum(base + 16 + k0, c1);
+        if (base + 32 + k0 < blocks_per_row) accum(base + 32 + k0, c2);
+        if (base + 48 + k0 < blocks_per_row) accum(base + 48 + k0, c3);
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float s = warp_sum(((c0[j] + c1[j]) + c2[j]) + c3[j]);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = s;
+    }
+}
+
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
 // the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
 template<typename Weight, int Qi, bool SmallK>

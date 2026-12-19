@@ -293,4 +293,9 @@ void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* st
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
 
+/// On-card quantizers for SM121 bandwidth-bound decode (mse_clip applies per-group 7-point MSE range shrinking).
+void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse_clip, void* stream);
+void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream);
+void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream);
+
 }  // namespace basalt::models::mistral5

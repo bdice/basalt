@@ -33,6 +33,7 @@ struct TierExperts::Impl {
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    bool all_on_card = false;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
@@ -210,6 +211,7 @@ struct TierExperts::Impl {
     // The tier's placement into the tables; false when an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err) {
         bool changed = !tables;
+        bool all_dev = true;
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
@@ -225,6 +227,7 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[base + e] != t;
                 if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
                 h_tab[base + e] = t;
+                if (t == 0) all_dev = false;
                 on_card[base + e] = t != 0;
                 on_peer[base + e] = !s.dev && s.peer;
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
@@ -233,6 +236,7 @@ struct TierExperts::Impl {
                 blob[base + e] = hb;
             }
         }
+        all_on_card = all_dev;
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
         if (changed) {
             const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, 2 * tab_n() * sizeof(unsigned long long),
@@ -384,18 +388,21 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.learn_layers = g.n_moe;
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
-        basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
-                          tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
+        if (p.all_on_card)
+            basalt::log::info("basalt mistral5", "experts: all on the card (doorbell standby)");
+        else
+            basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
+                              tier.pool()->workers());
     }
     return out;
 }
 
-bool TierExperts::off_card() const { return impl_->off; }
+bool TierExperts::off_card() const { return impl_->off && !impl_->all_on_card; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
-    if (!p.off) return true;
+    if (!off_card()) return true;
     if (failed(err)) return false;
     p.wake();
     return p.ready(stream, err, true);
@@ -452,7 +459,7 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
 
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!off_card()) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
     for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
@@ -460,7 +467,7 @@ void TierExperts::issue_copies() {
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!off_card()) return;
     p.log_rows = rows;
     if (p.direct_on) {
         if (std::string e; !p.pd->settle(e)) p.fail(e);

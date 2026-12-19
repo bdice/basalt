@@ -28,15 +28,18 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// An MXFP8 matrix (type 46) [rows][K] on the card, with optional SM121 4-bit decode copies (Q4_0 or Q4_K).
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    const void* q4 = nullptr;
+    const void* q4k = nullptr;
 };
-/// A BF16 matrix [rows][K] on the card.
+/// A BF16 matrix [rows][K] on the card, with an optional MXFP8 decode copy (MISTRAL5_LATENT=mx8).
 struct Bf16 {
     const uint16_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    Mx8 mx8;
 };
 /// A block's port on the residual streams: its read logits, its write logits and its retention logits (kStreams each).
 struct Ports {

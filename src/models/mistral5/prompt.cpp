@@ -42,11 +42,14 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
+    if (aux_) cudaStreamSynchronize(aux_);
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, fork_ev_, join_ev_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    if (aux_blas_) cublasDestroy((cublasHandle_t) aux_blas_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
+    if (aux_) cudaStreamDestroy(aux_);
     if (copy_) cudaStreamDestroy(copy_);
     const auto& peers = m_.tier()->peers();
     for (size_t c = 0; c < bounce_.st.size(); ++c) {
@@ -114,11 +117,12 @@ bool PromptPath::open_bounce(std::string& err) {
 }
 
 bool PromptPath::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&aux_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &fork_ev_, &join_ev_})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
             return false;
@@ -128,13 +132,17 @@ bool PromptPath::init(std::string& err) {
         err = "cannot pin the prompt's staging";
         return false;
     }
-    cublasHandle_t h = nullptr;
-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+    cublasHandle_t h = nullptr, ah = nullptr;
+    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS || cublasCreate(&ah) != CUBLAS_STATUS_SUCCESS) {
+        if (h) cublasDestroy(h);
+        if (ah) cublasDestroy(ah);
         err = "cannot open cuBLAS for the prompt path";
         return false;
     }
     blas_ = h;
+    aux_blas_ = ah;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    cublasSetMathMode(ah, CUBLAS_DEFAULT_MATH);
     return open_bounce(err);
 }
 
@@ -149,7 +157,8 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
-    sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
+    sum += 2 * (uint64_t) R * g.n_embd * 2 + 2 * kBlasWorkspace;
+    sum += ExpertBufs::hidden_bytes(g, rows) + mx::act_bytes(R, g.n_ff);
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -171,13 +180,16 @@ cudaError_t PromptPath::alloc_all() {
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
-    eb_.xq_h = w_->proj;
+    eb_.xq_h = a(ExpertBufs::hidden_bytes(g, rows_));
+    sh_xq_h_ = a(mx::act_bytes(R, g.n_ff));
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
+    aux_xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+    aux_blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -194,6 +206,9 @@ void PromptPath::free_all() {
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
+    sh_xq_h_ = nullptr;
+    aux_xb_ = nullptr;
+    aux_blas_ws_ = nullptr;
     pass_streams_.clear();
     pass_io_.clear();
     hold_ = false;
@@ -522,11 +537,12 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mx::Product u = one(up, xq_, rows);
-    u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
+    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    u.relu2_act = h_act;   // H [rows][up.rows] in MXFP8 planes straight from the product
     u.relu2_rows = rows;
     u.relu2_cap = m_.geo().clamp;
     mx::run(u, st);
-    mx::Product d = one(down, eb_.xq_h, rows);
+    mx::Product d = one(down, h_act, rows);
     d.dst = y;
     d.ld_dst = down.rows;
     mx::run(d, st);
@@ -562,6 +578,35 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     bf16_lo(x, xb_, n, st);
     gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
+}
+
+void PromptPath::gemm_aux_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate) {
+    const cublasHandle_t h = (cublasHandle_t) aux_blas_;
+    cublasSetStream(h, aux_);
+    cublasSetWorkspace(h, aux_blas_ws_, kBlasWorkspace);
+    const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
+                                          aux_xb_, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt aux_bf16: cuBLAS status " + std::to_string((int) e));
+}
+
+void PromptPath::aux_bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
+    if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt aux_bf16: K past the model width");
+    bk::f32_to_bf16_bulk(x, aux_xb_, (int64_t) rows * K, aux_);
+    gemm_aux_xb(w, n_out, K, rows, y, ld_y, false);
+}
+
+void PromptPath::aux_route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
+                           const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat) {
+    const Geometry& g = m_.geo();
+    const int64_t E = g.n_embd, n = (int64_t) rows * E;
+    bk::f32_to_bf16_bulk(x, aux_xb_, n, aux_);
+    gemm_aux_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false);
+    gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false);
+    bf16_lo(x, aux_xb_, n, aux_);
+    gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true);
+    bk::router_select(rlog, bias, rows, ra, ids, rw, aux_);
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
