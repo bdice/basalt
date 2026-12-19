@@ -55,6 +55,8 @@ public:
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP4 TMA tensor cores (NVFP4_PLANES).
+    void fp4(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
     /// The routed experts of MoE layer `l`: latent rows `lat` [rows][n_latent], choices `ids` [rows][k] into `out`
@@ -85,7 +87,8 @@ private:
     int32_t* bounds1_h_ = nullptr;                   // pinned [kBoundsSlots * 2]
     int bounds1_slot_ = 0;
     int bounds1_rows_ = -1;
-    void* xq_ = nullptr;                             // q8_1 or MXFP8 planes of a product's input
+    void* xq_ = nullptr;                             // q8_1, MXFP8 or NVFP4 planes of a product's input
+    float* fp4_gs_ = nullptr;                        // per-token FP32 scales for fp4_dense
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
     void* blas_ws_ = nullptr;
     void* sort_scr_ = nullptr;

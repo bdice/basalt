@@ -52,9 +52,13 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 of x [rows][n_in] (n_in a multiple of 32) as q8_1 blocks into xq, the bits native_quantize_q8_1 gives relu2's
 /// output: the product that reads it skips the quantize launch.
 void relu2_q8_1(const float* x, void* xq, int rows, int n_in, float cap, void* stream);
+/// relu2 of x [n] packed directly as BF16 into y_bf16 (bitwise wgemm::pack of relu2).
+void relu2_bf16(const float* x, void* y_bf16, int64_t n, float cap, void* stream);
 /// A Q4_0 copy (blocks of a half scale and 32 4-bit codes, 18 bytes a block, rows in order) of the MXFP8 matrix w
 /// [rows][K] (K a multiple of 128): the drafter's cheaper output head.
 void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, void* stream);
+/// An MXFP8 copy (type 46: 132-byte blocks per 128 values) of a BF16 matrix w [rows][K] (K a multiple of 128).
+void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
@@ -132,14 +136,19 @@ struct GdpSlots {
     float* const* conv_state = nullptr;
     float* const* state = nullptr;
     float* const* state_out = nullptr;
+    float* const* rec_in = nullptr;
+    float* const* rec_ab = nullptr;
     int nseg = 0;
     int max_rows = 0;
 };
 /// gdp_conv over the rows of several slots: each segment's rows start from its slot's convolution state.
 void gdp_conv(const float* proj, int64_t ld, const float* w, const GdpSlots& slots, int rows, const GdpShape& s, float* out,
               void* stream);
-/// gdp_conv_commit of one layer for several slots: each slot's convolution state moved on by its rows.
+/// gdp_conv_commit of one layer for several slots: each slot's convolution state moved on by its rows, or (when rec_in[s] is
+/// non-null) its raw inputs recorded into rec_in[s] leaving conv_state[s] untouched for later settle().
 void gdp_conv_commit(const float* in, int64_t ld, const GdpSlots& slots, int rows, const GdpShape& s, void* stream);
+/// Record each slot's prepared decay/beta rows into rec_ab[s] when non-null (for later partial-window settle()).
+void gdp_record_ab(const float* ab, int64_t ld_ab, const GdpSlots& slots, const GdpShape& s, void* stream);
 /// gdp_scan over the rows of several slots: each segment's rows in order from its slot's state to the state it leaves.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const GdpSlots& slots, int rows, const GdpShape& s, float* out,
               void* stream);
@@ -150,6 +159,9 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 /// gdp_gate_norm with its output as q8_1 blocks into xq (the bits native_quantize_q8_1 gives it, rows of heads * kGdpV).
 void gdp_gate_norm_q8_1(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                         void* xq, void* stream);
+/// gdp_gate_norm packed directly as BF16 into y_bf16 (bitwise wgemm::pack of gdp_gate_norm).
+void gdp_gate_norm_bf16(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                        void* y_bf16, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 

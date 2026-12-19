@@ -8,6 +8,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
@@ -75,7 +76,8 @@ uint64_t PromptPath::work_bytes(int rows) const {
     Work w;
     uint64_t sum = 0;
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
-    sum += std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide));
+    sum += std::max({mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide), prefill::fp4_dense::act_bytes(R, wide)});
+    sum += (uint64_t) R * 4;
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
     sum += prefill::mxfp8::act_bytes(R, LT) + prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
@@ -89,7 +91,8 @@ bool PromptPath::alloc_all(std::string& err) {
     const int64_t wide = std::max<int64_t>({g.n_ff, F, (int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd});
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
-    xq_ = a(std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide)));
+    xq_ = a(std::max({mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide), prefill::fp4_dense::act_bytes(R, wide)}));
+    fp4_gs_ = (float*) a((size_t) R * 4);
     iota_ = (int32_t*) a((size_t) P * 4);
     bounds1_ = (int32_t*) a(8);
     sort_scr_ = a(bk::moe_sort_scratch((int) P, g.n_expert));
@@ -292,6 +295,11 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
     p.dst = y;
     p.ld_dst = m.rows;
     mmq_->run(p, st);
+}
+
+void PromptPath::fp4(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    prefill::fp4_dense::quantize(x, rows, m.K, m.K, xq_, fp4_gs_, st);
+    prefill::fp4_dense::product(m.fp4, m.fp4_scale, m.rows, m.K, xq_, fp4_gs_, rows, y, m.rows, false, st);
 }
 
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,

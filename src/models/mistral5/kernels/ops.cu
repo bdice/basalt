@@ -164,6 +164,11 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
         y[i] = relu2_value(x[i], cap);
 }
 
+__global__ void relu2_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n, float cap) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(relu2_value(x[i], cap)));
+}
+
 // A warp a q8_1 block of the squared ReLU's output.
 __global__ void relu2_q8_1_kernel(const float* __restrict__ x, Q81Out* __restrict__ y, int64_t blocks, float cap) {
     const int64_t b = (int64_t) blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
@@ -282,12 +287,18 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
 }
 
-// Thread per (channel, slot): the slot's last taps - 1 inputs after its rows (before the call: the state's).
+// Thread per (channel, slot): either record the slot's raw conv inputs for later settle() (when rec_in[slot] != nullptr)
+// or move the slot's convolution state on by its rows in place.
 __global__ void gdp_conv_commit_seg_kernel(const float* __restrict__ in, int64_t ld, const __grid_constant__ GdpSlots slots,
                                            int cols, int taps) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= cols) return;
     const Seg sg = slots.segs[blockIdx.y];
+    float* rec = slots.rec_in ? slots.rec_in[blockIdx.y] : nullptr;
+    if (rec) {
+        for (int t = 0; t < sg.rows; ++t) rec[(size_t) t * cols + c] = in[(size_t) (sg.row0 + t) * ld + c];
+        return;
+    }
     float* st = slots.conv_state[blockIdx.y];
     float keep[8];
     const int n = taps - 1;
@@ -296,6 +307,16 @@ __global__ void gdp_conv_commit_seg_kernel(const float* __restrict__ in, int64_t
         keep[i] = t >= 0 ? in[(size_t) (sg.row0 + t) * ld + c] : st[(size_t) (n + t) * cols + c];
     }
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
+}
+
+__global__ void gdp_record_ab_seg_kernel(const float* __restrict__ ab, int64_t ld_ab, const __grid_constant__ GdpSlots slots,
+                                         int abw) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= abw) return;
+    float* rec = slots.rec_ab ? slots.rec_ab[blockIdx.y] : nullptr;
+    if (!rec) return;
+    const Seg sg = slots.segs[blockIdx.y];
+    for (int t = 0; t < sg.rows; ++t) rec[(size_t) t * abw + i] = ab[(size_t) (sg.row0 + t) * ld_ab + i];
 }
 
 // A row's DeltaProduct inputs made ready for the scan, in place: each head's q and each step's k L2-normed (a warp a
@@ -406,11 +427,11 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
     for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
 }
 
-// A warp per (row, head): kGdpV values, 2 a lane. Q8: the output as q8_1 blocks (two a head) into yq, else fp32 into y.
-template <bool Q8>
+// A warp per (row, head): kGdpV values, 2 a lane. OutMode: 0=fp32 into y, 1=q8_1 into yq, 2=bf16 into yb.
+template <int OutMode>
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
-                                     Q81Out* __restrict__ yq) {
+                                     Q81Out* __restrict__ yq, uint16_t* __restrict__ yb) {
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     if (h >= heads) return;
@@ -427,8 +448,10 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const float o = t[i] * inv * w[h * kGdpV + lane + 32 * i];
-        if constexpr (Q8)
+        if constexpr (OutMode == 1)
             q8_1_store(o, lane, yq + ((size_t) r * heads + h) * 2 + i);
+        else if constexpr (OutMode == 2)
+            yb[((size_t) r * heads + h) * kGdpV + lane + 32 * i] = __bfloat16_as_ushort(__float2bfloat16_rn(o));
         else
             y[((size_t) r * heads + h) * kGdpV + lane + 32 * i] = o;
     }
@@ -578,6 +601,45 @@ void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, void* st
     check("mx8_to_q4_0");
 }
 
+namespace {
+// One warp per 32-value MXFP8 sub-block (4 sub-blocks per 132-byte block: scales[0..3], e4m3[4..131]).
+__global__ void bf16_to_mx8_kernel(const uint16_t* __restrict__ w, uint8_t* __restrict__ mx8, int64_t K, int64_t n_sub) {
+    const int64_t sb = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (sb >= n_sub) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t sub_per_row = K >> 5;
+    const int64_t row = sb / sub_per_row;
+    const int64_t sub_col = sb - row * sub_per_row;
+    const int64_t col = (sub_col << 5) + lane;
+    const float v = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(w)[row * K + col]);
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    uint32_t u = 0;
+    float inv = 0.0f;
+    if (amax > 0.0f) {
+        const float need = amax * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(need);
+        int exp = (int) ((bits >> 23) & 0xFFu);
+        if ((bits & 0x7FFFFFu) != 0) ++exp;
+        if (exp < 1) exp = 1;
+        if (exp > 254) exp = 254;
+        u = (uint32_t) exp;
+        inv = __uint_as_float((uint32_t) (254 - exp) << 23);
+    }
+    uint8_t* blk = mx8 + (row * (K >> 7) + (sub_col >> 2)) * 132;
+    if (lane == 0) blk[sub_col & 3] = (uint8_t) u;
+    const __nv_fp8_e4m3 c(v * inv);
+    blk[4 + ((sub_col & 3) << 5) + lane] = c.__x;
+}
+}  // namespace
+
+void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) throw std::invalid_argument("mistral5 bf16_to_mx8: K must be a positive multiple of 128");
+    const int64_t n_sub = rows * (K >> 5);
+    bf16_to_mx8_kernel<<<(unsigned) ((n_sub + 7) / 8), 256, 0, (cudaStream_t) stream>>>(w, mx8, K, n_sub);
+    check("bf16_to_mx8");
+}
+
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     relu2_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n, cap);
@@ -589,6 +651,12 @@ void relu2_q8_1(const float* x, void* xq, int rows, int n_in, float cap, void* s
     if (blocks <= 0) return;
     relu2_q8_1_kernel<<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, (Q81Out*) xq, blocks, cap);
     check("relu2_q8_1");
+}
+
+void relu2_bf16(const float* x, void* y_bf16, int64_t n, float cap, void* stream) {
+    if (n <= 0) return;
+    relu2_bf16_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, (uint16_t*) y_bf16, n, cap);
+    check("relu2_bf16");
 }
 
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
@@ -669,6 +737,14 @@ void gdp_conv_commit(const float* in, int64_t ld, const GdpSlots& slots, int row
     check("gdp_conv_commit");
 }
 
+void gdp_record_ab(const float* ab, int64_t ld_ab, const GdpSlots& slots, const GdpShape& s, void* stream) {
+    if (slots.nseg <= 0 || !slots.rec_ab) return;
+    const int abw = s.heads * (1 + s.n);
+    gdp_record_ab_seg_kernel<<<dim3((unsigned) ((abw + 255) / 256), (unsigned) slots.nseg), 256, 0, (cudaStream_t) stream>>>(
+        ab, ld_ab, slots, abw);
+    check("gdp_record_ab");
+}
+
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream) {
     if (rows <= 0) return;
@@ -708,17 +784,25 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const GdpSlots&
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* stream) {
     if (rows <= 0) return;
-    gdp_gate_norm_kernel<false><<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        x, gate, ld, w, eps, s.heads, y, nullptr);
+    gdp_gate_norm_kernel<0><<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+        x, gate, ld, w, eps, s.heads, y, nullptr, nullptr);
     check("gdp_gate_norm");
 }
 
 void gdp_gate_norm_q8_1(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                         void* xq, void* stream) {
     if (rows <= 0) return;
-    gdp_gate_norm_kernel<true><<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        x, gate, ld, w, eps, s.heads, nullptr, (Q81Out*) xq);
+    gdp_gate_norm_kernel<1><<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+        x, gate, ld, w, eps, s.heads, nullptr, (Q81Out*) xq, nullptr);
     check("gdp_gate_norm_q8_1");
+}
+
+void gdp_gate_norm_bf16(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                        void* y_bf16, void* stream) {
+    if (rows <= 0) return;
+    gdp_gate_norm_kernel<2><<<dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+        x, gate, ld, w, eps, s.heads, nullptr, nullptr, (uint16_t*) y_bf16);
+    check("gdp_gate_norm_bf16");
 }
 
 }  // namespace basalt::models::mistral5

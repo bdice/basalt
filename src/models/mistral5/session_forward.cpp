@@ -31,9 +31,11 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
-// A batch window's tokens and positions (one row a slot) and its slot tables to the card.
-// With `nseg` segments (a prompt's rows: one segment of all `rows`), the tables hold one entry a segment and not one a row.
-void Session::stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots, int nseg) {
+// A batch window's tokens, positions and slot tables to the card for general segments.
+// When `record` is true and segs[i].rows > 1, GDP state writes go to gs_win_ and raw conv / prepared ab inputs are
+// recorded into rec_in_ / rec_ab_ so settle() can roll back rejected draft rows identically to single-slot decode_window.
+void Session::stage_segs(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots, const Seg* segs,
+                         int nseg) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
@@ -42,20 +44,83 @@ void Session::stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int
         io[w.R + i] = (int32_t) pos[i];
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
-    // row i of the tables: segment i, its slot's convolution state, state and caches of every layer
     uint8_t* h = btab_h_ + (size_t) slot * btab_.bytes;
     const auto at = [&](const void* dev) { return h + ((const uint8_t*) dev - btab_.base); };
     Seg* hs = (Seg*) at(btab_.segs);
     float** hc = (float**) at(btab_.gconv);
     float** hg = (float**) at(btab_.gstate);
+    float** hgo = (float**) at(btab_.gstate_out);
+    float** hri = (float**) at(btab_.grecin);
+    float** hra = (float**) at(btab_.grecab);
+    SdsaCache* hk = (SdsaCache*) at(btab_.caches);
+    const GdpShape& gs = g_.gdp;
+    const size_t cc = (size_t) gs.conv_cols(), abw = (size_t) gs.heads * (1 + gs.n), sf = (size_t) gs.heads * kGdpV * kGdpK;
+    for (int i = 0; i < nseg; ++i) {
+        hs[i] = segs[i];
+        const bool rec = segs[i].rows > 1 && slots[i]->rec_ready_;
+        for (int l = 0; l < g_.gdp_layers(); ++l) {
+            const size_t idx = (size_t) l * kBatchRows + i;
+            hc[idx] = slots[i]->gconv_ + (size_t) l * (gs.conv - 1) * cc;
+            hg[idx] = slots[i]->gs_ + (size_t) l * sf;
+            hgo[idx] = rec ? slots[i]->gs_win_ + (size_t) l * sf : hg[idx];
+            hri[idx] = rec ? slots[i]->rec_in_ + (size_t) l * kRows * cc : nullptr;
+            hra[idx] = rec ? slots[i]->rec_ab_ + (size_t) l * kRows * abw : nullptr;
+        }
+        for (int l = 0; l < g_.sdsa_layers(); ++l) hk[(size_t) l * kBatchRows + i] = slots[i]->caches_[(size_t) l];
+    }
+    cudaMemcpyAsync(btab_.base, h, btab_.bytes, cudaMemcpyHostToDevice, stream_);
+    cudaEventRecord(stage_ev_[slot], stream_);
+}
+
+void Session::stage_draft_caches(Session* const* slots, int n) {
+    const int slot = (int) (stage_n_++ % kStage);
+    core::window_sync::host_sync(stage_ev_[slot]);
+    uint8_t* h = btab_h_ + (size_t) slot * btab_.bytes;
+    const auto at = [&](const void* dev) { return h + ((const uint8_t*) dev - btab_.base); };
+    Seg* hs = (Seg*) at(btab_.segs);
+    SdsaCache* hm = (SdsaCache*) at(btab_.mtp_caches);
+    for (int i = 0; i < n; ++i) {
+        hs[i] = Seg{i, 1};
+        hm[i] = slots[i]->mtp_cache_;
+    }
+    cudaMemcpyAsync(btab_.base, h, btab_.bytes, cudaMemcpyHostToDevice, stream_);
+    cudaEventRecord(stage_ev_[slot], stream_);
+}
+
+// A batch window's tokens and positions (one row a slot, or one segment of all `rows` for prompt_window) and its slot tables.
+void Session::stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots, int nseg) {
+    Seg segs[kBatchRows];
+    const int count = nseg ? nseg : rows;
+    for (int i = 0; i < count; ++i) segs[i] = nseg ? Seg{0, rows} : Seg{i, 1};
+    // prompt_window keeps rows in place (no records)
+    const int slot = (int) (stage_n_++ % kStage);
+    core::window_sync::host_sync(stage_ev_[slot]);
+    int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
+    for (int i = 0; i < rows; ++i) {
+        io[i] = tokens[i];
+        io[w.R + i] = (int32_t) pos[i];
+    }
+    cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    uint8_t* h = btab_h_ + (size_t) slot * btab_.bytes;
+    const auto at = [&](const void* dev) { return h + ((const uint8_t*) dev - btab_.base); };
+    Seg* hs = (Seg*) at(btab_.segs);
+    float** hc = (float**) at(btab_.gconv);
+    float** hg = (float**) at(btab_.gstate);
+    float** hgo = (float**) at(btab_.gstate_out);
+    float** hri = (float**) at(btab_.grecin);
+    float** hra = (float**) at(btab_.grecab);
     SdsaCache* hk = (SdsaCache*) at(btab_.caches);
     const GdpShape& gs = g_.gdp;
     const size_t cc = (size_t) gs.conv_cols(), sf = (size_t) gs.heads * kGdpV * kGdpK;
-    for (int i = 0; i < (nseg ? nseg : rows); ++i) {
-        hs[i] = nseg ? Seg{0, rows} : Seg{i, 1};
+    for (int i = 0; i < count; ++i) {
+        hs[i] = segs[i];
         for (int l = 0; l < g_.gdp_layers(); ++l) {
-            hc[(size_t) l * kBatchRows + i] = slots[i]->gconv_ + (size_t) l * (gs.conv - 1) * cc;
-            hg[(size_t) l * kBatchRows + i] = slots[i]->gs_ + (size_t) l * sf;
+            const size_t idx = (size_t) l * kBatchRows + i;
+            hc[idx] = slots[i]->gconv_ + (size_t) l * (gs.conv - 1) * cc;
+            hg[idx] = slots[i]->gs_ + (size_t) l * sf;
+            hgo[idx] = hg[idx];
+            hri[idx] = nullptr;
+            hra[idx] = nullptr;
         }
         for (int l = 0; l < g_.sdsa_layers(); ++l) hk[(size_t) l * kBatchRows + i] = slots[i]->caches_[(size_t) l];
     }
@@ -101,7 +166,10 @@ GdpSlots Session::batch_gdp(int state, int rows) const {
     GdpSlots g;
     g.segs = btab_.segs;
     g.conv_state = btab_.gconv + (size_t) state * kBatchRows;
-    g.state = g.state_out = btab_.gstate + (size_t) state * kBatchRows;
+    g.state = btab_.gstate + (size_t) state * kBatchRows;
+    g.state_out = btab_.gstate_out + (size_t) state * kBatchRows;
+    g.rec_in = btab_.grecin + (size_t) state * kBatchRows;
+    g.rec_ab = btab_.grecab + (size_t) state * kBatchRows;
     g.nseg = seg_n_ ? seg_n_ : rows;
     g.max_rows = seg_n_ ? seg_max_ : 1;
     return g;
@@ -110,7 +178,7 @@ GdpSlots Session::batch_gdp(int state, int rows) const {
 SdsaRows Session::batch_sdsa(int layer, int rows) const {
     SdsaRows r;
     r.segs = btab_.segs;
-    r.caches = btab_.caches + (size_t) layer * kBatchRows;
+    r.caches = layer < 0 ? btab_.mtp_caches : btab_.caches + (size_t) layer * kBatchRows;
     r.nseg = seg_n_ ? seg_n_ : rows;
     r.max_rows = seg_n_ ? seg_max_ : 1;
     return r;
@@ -146,7 +214,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t gs_par = (gs_ == gs_alt_) ? 1 : 0;
+            const uint64_t key = ((uint64_t) keys << 17) | (gs_par << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
@@ -189,6 +258,29 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
 }
 
 void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
+    if (m.q4 && !prompt_rows(rows) && rows <= 8) {
+        if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+        bk::native_q4_0_mmvq(m.q4, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
+    if (m.fp4) {
+        if (prompt_rows(rows)) {
+            prompt_->fp4(m, x, rows, y, stream_);
+            return;
+        }
+        if (quantize) bk::wgemm::pack(x, m.K, m.K, rows, w.wgemm_act, stream_);
+        bk::wgemm::Call c;
+        c.fmt = bk::wgemm::Format::Nvfp4;
+        c.K = m.K;
+        c.n = 1;
+        c.m[0].w = m.fp4;
+        c.m[0].rows = m.rows;
+        c.m[0].scale = m.fp4_scale;
+        c.m[0].y = y;
+        c.m[0].ld_y = m.rows;
+        bk::wgemm::gemm(c, w.wgemm_act, rows, w.wgemm_ws, stream_);
+        return;
+    }
     if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
         return;
@@ -203,7 +295,12 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
 }
 
 void Session::mx8_relu2(Work& w, const Mx8& m, float* x, int rows, float* y) {
-    if (rows > kRows) {
+    if (m.fp4 && !prompt_rows(rows)) {
+        relu2_bf16(x, w.wgemm_act, (int64_t) rows * m.K, g_.clamp, stream_);
+        mx8(w, m, x, rows, y, false);
+        return;
+    }
+    if (rows > kRows || m.fp4) {
         relu2(x, x, (int64_t) rows * m.K, g_.clamp, stream_);
         mx8(w, m, x, rows, y);
         return;
@@ -216,15 +313,14 @@ void Session::mx8_relu2(Work& w, const Mx8& m, float* x, int rows, float* y) {
 // time grows with its columns faster than the full head's, which stays flat to a full tile, so a wide window keeps the
 // full head), else from the full head. The verify path and the prompt call mx8 with the full head.
 void Session::draft_head(Work& w, const float* x, int rows, float* y) {
-    constexpr int kDraftQ4Rows = 6;
-    const void* q4 = m_.draft_head_q4();
     const Mx8& h = m_.head();
-    if (!q4 || rows > kDraftQ4Rows) {
-        mx8(w, h, x, rows, y);
+    const void* q4 = h.q4 ? h.q4 : m_.draft_head_q4();
+    if (q4 && rows <= 8) {
+        bk::native_quantize_q8_1(x, w.xq, (int) h.K, rows, stream_);
+        bk::native_q4_0_mmvq(q4, w.xq, y, (int) h.K, (int) h.rows, rows, stream_);
         return;
     }
-    bk::native_quantize_q8_1(x, w.xq, (int) h.K, rows, stream_);
-    bk::native_q4_0_mmvq(q4, w.xq, y, (int) h.K, (int) h.rows, rows, stream_);
+    mx8(w, h, x, rows, y);
 }
 
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
@@ -255,11 +351,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, Session
         gdp_conv(in, cc, b.gdp.conv, cst, rows, s, conv, stream_);
         gdp_prep(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);   // the records keep the prepared rows
         gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
-    } else if (slots) {   // each row its own slot's states, all rows in one launch a step
+    } else if (slots) {   // each segment its own slot's states, all rows in one launch a step
         const GdpSlots gs = batch_gdp(b.state, rows);
         gdp_conv(w.proj, P, b.gdp.conv, gs, rows, s, w.conv, stream_);
         gdp_conv_commit(w.proj, P, gs, rows, s, stream_);
         gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
+        gdp_record_ab(ab, abw, gs, s, stream_);
         gdp_scan(w.conv, ab, abw, gs, rows, s, w.go, stream_);
     } else {
         gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, stream_);
@@ -267,7 +364,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, Session
         gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
         gdp_scan(w.conv, ab, abw, st, st, rows, s, w.go, stream_);
     }
-    if (rows > kRows) {
+    if (b.gdp.out.fp4 && !prompt_rows(rows)) {
+        gdp_gate_norm_bf16(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.wgemm_act, stream_);
+        mx8(w, b.gdp.out, w.gn, rows, w.upd, false);
+    } else if (rows > kRows || b.gdp.out.fp4) {
         gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, stream_);
         mx8(w, b.gdp.out, w.gn, rows, w.upd);
     } else {
@@ -330,7 +430,8 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    if (mw.lat_down.q.w || mw.lat_down.q.fp4) mx8(w, mw.lat_down.q, x, rows, w.lat);
+    else bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     if (prompt_rows(rows)) {   // a prompt chunk: every expert on the card or staged
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
@@ -342,7 +443,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!prompt_rows(rows) && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    if (mw.lat_up.q.w || mw.lat_up.q.fp4) mx8(w, mw.lat_up.q, w.latn, rows, out);
+    else bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
 // A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish).
@@ -425,7 +527,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
                         st);
     }
     sampling_ = sp;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    bk::sample_tokens(head_logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;

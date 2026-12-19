@@ -20,15 +20,19 @@ constexpr int64_t kDefaultContext = 32768;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// An MXFP8 matrix (type 46) [rows][K] on the card, with optional NVFP4_PLANES / Q4_0 copies (MISTRAL5_NVFP4=1|2|3).
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    const uint8_t* fp4 = nullptr;
+    const float* fp4_scale = nullptr;
+    const void* q4 = nullptr;
 };
-/// A BF16 matrix [rows][K] on the card.
+/// A BF16 matrix [rows][K] on the card, with optional quantized copies (MISTRAL5_LATENT=mx8|fp4).
 struct Bf16 {
     const uint16_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    Mx8 q;
 };
 /// A block's port on the residual streams: its read logits, its write logits and its retention logits (kStreams each).
 struct Ports {

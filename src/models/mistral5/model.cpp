@@ -12,6 +12,8 @@
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
@@ -21,7 +23,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -127,7 +131,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint16_t*>(p), rows, K};
+    m = {static_cast<const uint16_t*>(p), rows, K, {}};
     weight_bytes_ += t->bytes;
     return true;
 }
@@ -429,6 +433,107 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         mx8_to_q4_0(head_.w, head_q4_, head_.rows, head_.K, nullptr);
         if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
             return {model::Status::Error, std::string("mistral5: the drafts' 4-bit output head failed to build: ") + cudaGetErrorString(e)};
+    }
+    if (const char* env = std::getenv("MISTRAL5_NVFP4"); env && (env[0] == '1' || env[0] == '2' || env[0] == '3')) {
+        const auto t0 = std::chrono::steady_clock::now();
+        kernels::wgemm::plan_device(device_);
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDeviceProperties(&prop, device_) == cudaSuccess && prop.major == 12 && prop.minor == 1;
+        uint64_t total_bytes = 0;
+        int converted = 0;
+        // Hybrid Q4_0 on wide bandwidth-bound matrices (gdp.in + head) is faster than wgemm NVFP4 at T<=8 on SM121 (GB10);
+        // gate on sm_121 so higher-SM GPUs keep pure NVFP4 tensor-core decode.
+        const bool hybrid_q4 = env[0] == '3' && is_sm121;
+        auto to_fp4 = [&](Mx8& m) -> bool {
+            if (!m.w || !kernels::nvfp4p::fits(m.rows, m.K) || m.K % 256 != 0) return true;
+            const size_t pb = kernels::nvfp4p::bytes(m.rows, m.K);
+            void* planes = device_buf(pb);
+            float* scale = (float*) device_buf(sizeof(float));
+            if (!planes || !scale) return false;
+            kernels::nvfp4p::from_mx8(m.w, m.rows, m.K, planes, scale, nullptr);
+            m.fp4 = (const uint8_t*) planes;
+            m.fp4_scale = scale;
+            total_bytes += pb + sizeof(float);
+            ++converted;
+            return true;
+        };
+        auto to_q4 = [&](Mx8& m) -> bool {
+            if (!m.w || m.K % 128 != 0) return true;
+            const uint64_t qb = (uint64_t) m.rows * (uint64_t) (m.K / 32) * 18;
+            void* dst = device_buf(qb);
+            if (!dst) return false;
+            mx8_to_q4_0(m.w, dst, m.rows, m.K, nullptr);
+            m.q4 = dst;
+            total_bytes += qb;
+            ++converted;
+            return true;
+        };
+        for (BlockWeights& b : blocks_) {
+            if (b.b.kind == Kind::Gdp) {
+                if (!to_fp4(b.gdp.in) || !to_fp4(b.gdp.out))
+                    return {model::Status::Error, "mistral5: out of device memory for NVFP4 GDP"};
+                if (hybrid_q4 && !to_q4(b.gdp.in))
+                    return {model::Status::Error, "mistral5: out of device memory for Q4_0 GDP"};
+            }
+            if (b.b.kind == Kind::Mlp && (!to_fp4(b.up) || !to_fp4(b.down)))
+                return {model::Status::Error, "mistral5: out of device memory for NVFP4 MLP"};
+            if (b.moe.layer >= 0 && (!to_fp4(b.moe.sh_up) || !to_fp4(b.moe.sh_down)))
+                return {model::Status::Error, "mistral5: out of device memory for NVFP4 shared expert"};
+        }
+        if (hybrid_q4) {
+            if (head_q4_) head_.q4 = head_q4_;
+            else if (!to_q4(head_)) return {model::Status::Error, "mistral5: out of device memory for Q4_0 head"};
+            if (!to_fp4(head_)) return {model::Status::Error, "mistral5: out of device memory for NVFP4 head"};
+        } else if (env[0] == '1' && !to_fp4(head_)) {
+            return {model::Status::Error, "mistral5: out of device memory for NVFP4 head"};
+        }
+        if (mtp_ && (!to_fp4(mtp_w_.eh) || !to_fp4(mtp_w_.moe.sh_up) || !to_fp4(mtp_w_.moe.sh_down)))
+            return {model::Status::Error, "mistral5: out of device memory for NVFP4 MTP"};
+        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
+            return {model::Status::Error, std::string("mistral5: NVFP4 conversion failed: ") + cudaGetErrorString(e)};
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        log::info("mistral5", "MISTRAL5_NVFP4=%c: converted %d matrices (%.2f GiB) on card in %.1f ms", env[0], converted,
+                  (double) total_bytes / (double) kGiB, ms);
+    }
+    if (const char* lenv = std::getenv("MISTRAL5_LATENT"); lenv && (std::string(lenv) == "mx8" || std::string(lenv) == "fp4")) {
+        const bool use_fp4 = std::string(lenv) == "fp4";
+        if (use_fp4) kernels::wgemm::plan_device(device_);
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t total_bytes = 0;
+        int converted = 0;
+        auto conv_lat = [&](Bf16& m) -> bool {
+            if (!m.w || m.K % 128 != 0) return true;
+            if (use_fp4) {
+                if (!kernels::nvfp4p::fits(m.rows, m.K) || m.K % 256 != 0) return true;
+                const size_t pb = kernels::nvfp4p::bytes(m.rows, m.K);
+                void* planes = device_buf(pb);
+                float* scale = (float*) device_buf(sizeof(float));
+                if (!planes || !scale) return false;
+                kernels::nvfp4p::from_bf16(m.w, m.rows, m.K, planes, scale, nullptr);
+                m.q = {nullptr, m.rows, m.K, (const uint8_t*) planes, scale};
+                total_bytes += pb + sizeof(float);
+            } else {
+                const uint64_t mb = mx8_bytes(m.rows, m.K);
+                uint8_t* dst = (uint8_t*) device_buf(mb);
+                if (!dst) return false;
+                bf16_to_mx8(m.w, dst, m.rows, m.K, nullptr);
+                m.q = {dst, m.rows, m.K, nullptr, nullptr};
+                total_bytes += mb;
+            }
+            ++converted;
+            return true;
+        };
+        for (BlockWeights& b : blocks_) {
+            if (b.moe.layer >= 0 && (!conv_lat(b.moe.lat_down) || !conv_lat(b.moe.lat_up)))
+                return {model::Status::Error, "mistral5: out of device memory for quantized latents"};
+        }
+        if (mtp_ && (!conv_lat(mtp_w_.moe.lat_down) || !conv_lat(mtp_w_.moe.lat_up)))
+            return {model::Status::Error, "mistral5: out of device memory for quantized MTP latents"};
+        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
+            return {model::Status::Error, std::string("mistral5: latent conversion failed: ") + cudaGetErrorString(e)};
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        log::info("mistral5", "MISTRAL5_LATENT=%s: converted %d matrices (%.1f MiB) on card in %.1f ms", lenv, converted,
+                  (double) total_bytes / (double) kMiB, ms);
     }
     {
         cublasHandle_t h = nullptr;

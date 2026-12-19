@@ -12,6 +12,7 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
@@ -41,6 +42,8 @@ struct Work {
     float *att = nullptr, *ffh = nullptr;
     void* xq = nullptr;                                         // q8_1 rows of the widest product input
     void* xp = nullptr;                                         // xq repacked for a batch window's products (kRows < rows <= kBatchRows)
+    void* wgemm_act = nullptr;                                  // bf16 packed activations for wgemm::Format::Nvfp4
+    kernels::wgemm::Workspace wgemm_ws;                         // split-K workspace for wgemm::Format::Nvfp4
     float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
     int32_t* ids = nullptr;
     void* exq = nullptr;
@@ -66,6 +69,15 @@ struct BatchScratch {
     uint64_t* draw_ids = nullptr;       // [2][kBatchRows]: each slot's draw seed, then its draw index (one call draws every slot)
     int32_t* picks = nullptr;           // [kBatchRows]: the picks of that call
     int32_t* picks_h = nullptr;         // pinned [kBatchRows]
+    // Batched MTP draft buffers (shared across sessions; windows run one at a time)
+    float* draft_hin = nullptr;         // [kBatchRows][E]
+    int32_t* draft_pos = nullptr;       // [kMaxDrafts][kBatchRows]
+    int32_t* draft_tok = nullptr;       // [kMaxDrafts + 1][kBatchRows]
+    float* draft_lp = nullptr;          // [kMaxDrafts][kBatchRows][kLogprobStride]
+    float* draft_lp_scr = nullptr;      // row_logprobs scratch for kBatchRows
+    int32_t* draft_pos_h = nullptr;     // pinned [kMaxDrafts][kBatchRows]
+    int32_t* draft_tok_h = nullptr;     // pinned [kMaxDrafts + 1][kBatchRows]
+    float* draft_lp_h = nullptr;        // pinned [kMaxDrafts][kBatchRows][kLogprobStride]
     std::vector<void*> bufs;
     ~BatchScratch();
 };
@@ -73,6 +85,8 @@ struct BatchScratch {
 uint64_t batch_scratch_bytes(const Geometry& g, int64_t context);
 /// Takes the batch window's scratch; false (and `err`) when the card cannot hold it.
 bool batch_scratch_init(BatchScratch& b, const Geometry& g, int64_t context, std::string& err);
+
+class Session;
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
@@ -89,6 +103,9 @@ struct Drafts {
     std::map<int, core::CapturedGraph> graphs;
     std::set<int> direct;
     int pending = 0;
+    Session* batch_owner = nullptr;
+    int batch_slot = -1;
+    bool batch_synced = true;
 };
 
 class Session final : public model::ModelSession {
@@ -115,11 +132,28 @@ public:
 
     // session_batch.cpp
     int batch_rows() const override { return m_.slots() > 1 ? kBatchRows : 0; }
-    int round_rows(int slots) const override { return slots > 1 ? std::min(slots, kBatchRows) : kRows; }
+    int round_rows(int slots) const override {
+        if (slots <= 1) return kRows;
+        if (m_.drafts() <= 0) return std::min(slots, kBatchRows);
+        const int cap = batch_spec_cap_ > 0 && slots >= 3 ? std::min(max_window(), batch_spec_cap_) : max_window();
+        return std::min(kBatchRows, slots * cap);
+    }
     model::Result decode_batch(model::ModelSession* const* sessions, const model::DecodeRequest* reqs, int n) override;
+
+    // session.cpp (prefix / conversation checkpoints & cross-slot cell copy)
+    size_t running_bytes() const override;
+    model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+    model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    size_t cells_bytes(int64_t positions) const override;
+    model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return true; }
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
 
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                              int count) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
 
     // session_prompt.cpp
@@ -137,11 +171,17 @@ private:
     void* alloc(size_t bytes, bool& ok);
     bool work_init(Work& w, int R, std::string& err);
     bool settle(int64_t pos, std::string& err);
+    bool settle_gdp(int64_t pos, std::string& err, cudaStream_t on, Work& w, int& kept_out);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     /// One row a slot: the tokens and positions of a batch window to the card.
     void stage_rows(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots, int nseg = 0);
+    /// General multi-row segments: each segment s covers segs[s] rows for slots[s], recording GDP state when segs[s].rows > 1.
+    void stage_segs(Work& w, const int32_t* tokens, const int64_t* pos, int rows, Session* const* slots, const Seg* segs,
+                    int nseg);
+    /// Stage MTP caches for a batched draft_batch over slots[0..n).
+    void stage_draft_caches(Session* const* slots, int n);
     bool prompt_window(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
     /// The slot tables of the batch window being run, as a launch's arguments: row i is one segment, its slot's states and caches.
     GdpSlots batch_gdp(int state, int rows) const;
@@ -179,6 +219,7 @@ private:
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n);
+    void draft_chain_batch(int rows, int n, int64_t keys);
 
     Mistral5Model& m_;
     const Geometry& g_;
@@ -190,7 +231,7 @@ private:
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
-    float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
+    float *gs_ = nullptr, *gs_win_ = nullptr, *gs_alt_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_ab_ = nullptr;   // a multi-row window's records (null until the first one: lean_)
     bool lean_ = false, rec_ready_ = true;
     bool whole_ = false;   // the window being run is kept whole as it goes (no records)
@@ -201,7 +242,13 @@ private:
     std::map<std::vector<uint64_t>, core::CapturedGraph> batch_graphs_;   // by keys' bound and rows: the slots are in tables
     std::set<std::vector<uint64_t>> batch_direct_;
     std::set<std::vector<uint64_t>> batch_nocapture_;   // keys whose graph did not fit in device memory: they run uncaptured
+    std::map<std::vector<uint64_t>, core::CapturedGraph> draft_batch_graphs_;
+    std::set<std::vector<uint64_t>> draft_batch_direct_;
+    std::set<std::vector<uint64_t>> draft_batch_nocapture_;
+    std::map<std::vector<uint64_t>, core::CapturedGraph> settle_graphs_;
+    std::map<uint64_t, core::CapturedGraph> mtp_hist_graphs_;
     float* logits_ = nullptr;                // [kRows][V]
+    float* head_logits_ = nullptr;           // active logits pointer (logits_ for solo, bs.logits + r0*V for batch)
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
@@ -209,6 +256,7 @@ private:
     int win_rows_ = 0;
     bool in_batch_ = false;                  // a batch window's body is running (or being captured)
     int seg_n_ = 0, seg_max_ = 0;            // a batch window of one multi-row segment (a prompt's rows): its segments and their most rows
+    int batch_spec_cap_ = 0;                 // MISTRAL5_BATCH_SPEC: cap window width per slot when >= 3 slots run concurrently
     // A batch window's slot tables on the card (rewritten with its staging, so a graph holds for any set of slots): a segment a
     // row, each DeltaProduct layer's convolution state and state of each row, each sparse layer's cache of each row.
     struct BatchTabs {
@@ -216,7 +264,11 @@ private:
         Seg* segs = nullptr;
         float** gconv = nullptr;
         float** gstate = nullptr;
+        float** gstate_out = nullptr;
+        float** grecin = nullptr;
+        float** grecab = nullptr;
         SdsaCache* caches = nullptr;
+        SdsaCache* mtp_caches = nullptr;
         size_t bytes = 0;
     } btab_;
     uint8_t* btab_h_ = nullptr;              // pinned: the tables of each staging slot

@@ -20,6 +20,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     stale_ = true;   // until the window is in
+    head_logits_ = logits_;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
@@ -56,7 +57,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
     int32_t t = 0;
-    const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
+    const core::HeadRows h{head_logits_, stream_, d_hist_, history_len_};
     if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
     token = t;
     return {};
@@ -66,7 +67,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
+    const core::HeadRows h{head_logits_, stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
@@ -74,7 +75,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (core::device_copy(out, head_logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
 }
@@ -119,6 +120,12 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         return {model::Status::Error, "mistral5: " + e};
     graphs_.clear();
     direct_.clear();
+    batch_graphs_.clear();
+    batch_direct_.clear();
+    draft_batch_graphs_.clear();
+    draft_batch_direct_.clear();
+    settle_graphs_.clear();
+    mtp_hist_graphs_.clear();
     ds_.graphs.clear();
     ds_.direct.clear();
     expert_slots = t->gpu_slots();

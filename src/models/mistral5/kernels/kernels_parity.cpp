@@ -9,7 +9,11 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/window_gemm.hpp"
+#include "basalt/prefill/fp4_dense.hpp"
 
 #include <cuda_runtime.h>
 
@@ -486,6 +490,83 @@ void test_gdp() {
         std::printf("bench gdp_gate_norm_q8_1, 8 rows x 24 heads: %.1f us\n",
                     time_us([&] { gdp_gate_norm_q8_1(f_x, f_g, KF, f_w, 1e-5f, RW, full, f_q, q8_stream()); }));
         for (void* p : {(void*) f_x, (void*) f_g, (void*) f_w, (void*) f_y, f_q}) cudaFree(p);
+    }
+
+    // Multi-row GdpSlots record/commit + separate state_out parity against single-slot decode_window + partial settle
+    {
+        constexpr int NS = 3;
+        const Seg hsegs[NS] = {{0, 1}, {1, 4}, {5, 3}};
+        const int TR = 8;
+        const size_t cs_n = (size_t) (s.conv - 1) * C, st_n = (size_t) H * kGdpV * kGdpK;
+        auto mproj = rnd((size_t) TR * ld, -1, 1, 91), mab = rnd((size_t) TR * ABW, -2, 2, 92);
+        float *d_mp = dev(mproj), *d_ma = dev(mab), *d_mc = zeros<float>((size_t) TR * C),
+              *d_mo = zeros<float>((size_t) TR * H * kGdpV);
+        std::vector<float*> cs_b(NS), st_b(NS), sto_b(NS), ri_b(NS, nullptr), ra_b(NS, nullptr);
+        std::vector<std::vector<float>> cs_init(NS), st_init(NS);
+        for (int i = 0; i < NS; ++i) {
+            cs_init[i] = rnd(cs_n, -1, 1, 100 + i);
+            st_init[i] = rnd(st_n, -0.2f, 0.2f, 110 + i);
+            cs_b[i] = dev(cs_init[i]);
+            st_b[i] = dev(st_init[i]);
+            sto_b[i] = hsegs[i].rows > 1 ? zeros<float>(st_n) : st_b[i];
+            if (hsegs[i].rows > 1) {
+                ri_b[i] = zeros<float>((size_t) hsegs[i].rows * C);
+                ra_b[i] = zeros<float>((size_t) hsegs[i].rows * ABW);
+            }
+        }
+        Seg* d_segs = dev(std::vector<Seg>(hsegs, hsegs + NS));
+        float **d_cs = dev(cs_b), **d_st = dev(st_b), **d_sto = dev(sto_b), **d_ri = dev(ri_b), **d_ra = dev(ra_b);
+        GdpSlots gs;
+        gs.segs = d_segs, gs.conv_state = d_cs, gs.state = d_st, gs.state_out = d_sto, gs.rec_in = d_ri, gs.rec_ab = d_ra;
+        gs.nseg = NS, gs.max_rows = 4;
+        gdp_conv(d_mp, ld, d_w, gs, TR, s, d_mc, nullptr);
+        gdp_conv_commit(d_mp, ld, gs, TR, s, nullptr);
+        gdp_prep(d_mc, d_ma, ABW, d_al, d_dt, TR, s, nullptr);
+        gdp_record_ab(d_ma, ABW, gs, s, nullptr);
+        gdp_scan(d_mc, d_ma, ABW, gs, TR, s, d_mo, nullptr);
+        const auto bout = host(d_mo, (size_t) TR * H * kGdpV);
+        for (int i = 0; i < NS; ++i) {
+            const int r0 = hsegs[i].row0, nr = hsegs[i].rows;
+            float *sc = dev(cs_init[i]), *ss = dev(st_init[i]), *sso = zeros<float>(st_n);
+            float *rc = zeros<float>((size_t) nr * C), *ra = dev(std::vector<float>(mab.begin() + (size_t) r0 * ABW,
+                                                                                   mab.begin() + (size_t) (r0 + nr) * ABW));
+            float* ro = zeros<float>((size_t) nr * H * kGdpV);
+            gdp_conv(d_mp + (size_t) r0 * ld, ld, d_w, sc, nr, s, rc, nullptr);
+            gdp_prep(rc, ra, ABW, d_al, d_dt, nr, s, nullptr);
+            gdp_scan(rc, ra, ABW, ss, sso, nr, s, ro, nullptr);
+            const auto ref_o = host(ro, (size_t) nr * H * kGdpV);
+            expect(std::equal(ref_o.begin(), ref_o.end(), bout.begin() + (size_t) r0 * H * kGdpV),
+                   "GdpSlots multi-row scan output is bitwise single-slot");
+            expect(host(sto_b[i], st_n) == host(sso, st_n), "GdpSlots state_out is bitwise single-slot");
+            if (nr == 1) {
+                gdp_conv_commit(d_mp + (size_t) r0 * ld, ld, 0, sc, 1, 1, s, nullptr);
+                expect(host(cs_b[i], cs_n) == host(sc, cs_n), "GdpSlots T=1 conv_state commits in place");
+            } else {
+                expect(host(cs_b[i], cs_n) == cs_init[i], "GdpSlots T>1 leaves conv_state untouched");
+                expect(host(st_b[i], st_n) == st_init[i], "GdpSlots T>1 leaves state untouched");
+                expect(host(ra_b[i], (size_t) nr * ABW) == host(ra, (size_t) nr * ABW), "GdpSlots rec_ab is bitwise");
+                // Simulate partial settle(kept = 2) using recorded rec_in and rec_ab
+                const int kept = 2;
+                float *sc_r = zeros<float>((size_t) nr * C), *sa_z = zeros<float>((size_t) nr * ABW);
+                gdp_conv(ri_b[i], C, d_w, cs_b[i], nr, s, sc_r, nullptr);
+                gdp_prep(sc_r, sa_z, ABW, d_al, d_dt, nr, s, nullptr);
+                gdp_scan(sc_r, ra_b[i], ABW, st_b[i], st_b[i], kept, s, nullptr, nullptr);
+                gdp_conv_commit(ri_b[i], C, 0, cs_b[i], 1, kept, s, nullptr);
+                gdp_scan(rc, ra, ABW, ss, ss, kept, s, nullptr, nullptr);
+                gdp_conv_commit(d_mp + (size_t) r0 * ld, ld, 0, sc, 1, kept, s, nullptr);
+                expect(host(st_b[i], st_n) == host(ss, st_n) && host(cs_b[i], cs_n) == host(sc, cs_n),
+                       "GdpSlots partial settle from records is bitwise single-slot");
+                cudaFree(sc_r), cudaFree(sa_z);
+            }
+            for (void* p : {(void*) sc, (void*) ss, (void*) sso, (void*) rc, (void*) ra, (void*) ro}) cudaFree(p);
+        }
+        for (int i = 0; i < NS; ++i) {
+            cudaFree(cs_b[i]), cudaFree(st_b[i]);
+            if (hsegs[i].rows > 1) cudaFree(sto_b[i]), cudaFree(ri_b[i]), cudaFree(ra_b[i]);
+        }
+        for (void* p : {(void*) d_mp, (void*) d_ma, (void*) d_mc, (void*) d_mo, (void*) d_segs, (void*) d_cs, (void*) d_st,
+                        (void*) d_sto, (void*) d_ri, (void*) d_ra})
+            cudaFree(p);
     }
 
     // microbench: a 2,048-row chunk of the release's 24 heads
@@ -1177,6 +1258,154 @@ void test_draft_head() {
     cudaFree(d_q);
 }
 
+void test_nvfp4_convert() {
+    namespace bk = basalt::kernels;
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    bk::wgemm::plan_device(0);
+    constexpr int64_t R = 18432, K = 3072;
+    const size_t mx_row = (size_t) (K / 128) * 132;
+    std::mt19937 rng(404);
+    std::vector<uint8_t> mx((size_t) R * mx_row);
+    for (int64_t r = 0; r < R; ++r)
+        for (int64_t b = 0; b < K / 128; ++b) {
+            uint8_t* p = mx.data() + (size_t) r * mx_row + (size_t) b * 132;
+            for (int s = 0; s < 4; ++s) p[s] = (uint8_t) (123 + (rng() % 5));
+            for (int k = 0; k < 128; ++k) {
+                uint8_t c = (uint8_t) (rng() & 0xFF);
+                if ((c & 0x7F) == 0x7F) c = 0;
+                p[4 + k] = c;
+            }
+        }
+    uint8_t *d_mx = dev(mx), *d_fp4 = zeros<uint8_t>(bk::nvfp4p::bytes(R, K));
+    float* d_sc = zeros<float>(1);
+    bk::nvfp4p::from_mx8(d_mx, R, K, d_fp4, d_sc, nullptr);
+    auto x = rnd((size_t) 16 * K, -1, 1, 405);
+    float *d_x = dev(x), *d_y_mx = zeros<float>((size_t) 16 * R), *d_y_fp4 = zeros<float>((size_t) 16 * R);
+    void* d_xq = zeros<uint8_t>((size_t) 16 * (K / 32) * 36);
+    void* d_act = zeros<uint8_t>(bk::wgemm::act_bytes(K));
+    bk::wgemm::Call c;
+    c.fmt = bk::wgemm::Format::Nvfp4;
+    c.K = K;
+    c.n = 1;
+    c.m[0].w = d_fp4;
+    c.m[0].rows = R;
+    c.m[0].scale = d_sc;
+    c.m[0].y = d_y_fp4;
+    c.m[0].ld_y = R;
+    size_t pf = 0, tk = 0;
+    bk::wgemm::workspace_need(c, pf, tk);
+    bk::wgemm::Workspace ws;
+    ws.partial = pf ? zeros<float>(pf) : nullptr;
+    ws.tickets = tk ? zeros<int32_t>(tk) : nullptr;
+    ws.partial_floats = pf;
+    ws.tickets_n = tk;
+    for (int T : {1, 4, 8, 16}) {
+        bk::native_quantize_q8_1(d_x, d_xq, (int) K, T, st);
+        bk::native_mxfp8_mmvq(d_mx, d_xq, d_y_mx, (int) K, (int) R, T, st);
+        bk::wgemm::pack(d_x, K, K, T, d_act, st);
+        bk::wgemm::gemm(c, d_act, T, ws, st);
+        cudaStreamSynchronize(st);
+        const auto ym = host(d_y_mx, (size_t) T * R), yf = host(d_y_fp4, (size_t) T * R);
+        double num = 0, den = 0;
+        for (size_t i = 0; i < ym.size(); ++i) {
+            const double d = (double) yf[i] - (double) ym[i];
+            num += d * d;
+            den += (double) ym[i] * ym[i];
+        }
+        const double l2 = std::sqrt(num / std::max(den, 1e-12));
+        expect(l2 < 0.12, "nvfp4p::from_mx8 + wgemm matches mxfp8 within 4-bit quant error");
+        const double us_mx = time_us([&] {
+            bk::native_quantize_q8_1(d_x, d_xq, (int) K, T, st);
+            bk::native_mxfp8_mmvq(d_mx, d_xq, d_y_mx, (int) K, (int) R, T, st);
+        }, 10);
+        const double us_fp4 = time_us([&] {
+            bk::wgemm::pack(d_x, K, K, T, d_act, st);
+            bk::wgemm::gemm(c, d_act, T, ws, st);
+        }, 10);
+        std::printf("bench GDP %lldx%lld T=%2d: MXFP8 %.1f us vs NVFP4 %.1f us (%.2fx, rel_l2=%.4f)\n",
+                    (long long) R, (long long) K, T, us_mx, us_fp4, us_mx / us_fp4, l2);
+    }
+    // Check fp4_dense prefill path too (T = 16)
+    void* d_pact = zeros<uint8_t>(basalt::prefill::fp4_dense::act_bytes(16, K));
+    float* d_pgs = zeros<float>(16);
+    basalt::prefill::fp4_dense::quantize(d_x, 16, K, K, d_pact, d_pgs, st);
+    basalt::prefill::fp4_dense::product(d_fp4, d_sc, R, K, d_pact, d_pgs, 16, d_y_fp4, R, false, st);
+    cudaStreamSynchronize(st);
+    const auto ym = host(d_y_mx, (size_t) 16 * R), yp = host(d_y_fp4, (size_t) 16 * R);
+    double num = 0, den = 0;
+    for (size_t i = 0; i < ym.size(); ++i) {
+        const double d = (double) yp[i] - (double) ym[i];
+        num += d * d;
+        den += (double) ym[i] * ym[i];
+    }
+    expect(std::sqrt(num / std::max(den, 1e-12)) < 0.16, "fp4_dense matches mxfp8 within W4A4 quant error");
+    // Check bf16_to_mx8 and nvfp4p::from_bf16 on lat_down (768x3072) and lat_up (3072x768)
+    for (auto [LR, LK] : std::vector<std::pair<int64_t, int64_t>>{{768, 3072}, {3072, 768}}) {
+        auto wf = rnd((size_t) LR * LK, -1, 1, 409);
+        std::vector<uint16_t> wb(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) {
+            uint32_t u;
+            std::memcpy(&u, &wf[i], 4);
+            wb[i] = (uint16_t) (u >> 16);
+        }
+        uint16_t* d_wb = dev(wb);
+        uint8_t* d_lmx = zeros<uint8_t>((size_t) LR * (LK / 128) * 132);
+        uint8_t* d_lfp4 = zeros<uint8_t>(bk::nvfp4p::bytes(LR, LK));
+        float* d_lsc = zeros<float>(1);
+        bf16_to_mx8(d_wb, d_lmx, LR, LK, st);
+        bk::nvfp4p::from_bf16(d_wb, LR, LK, d_lfp4, d_lsc, st);
+        float *d_yb = zeros<float>((size_t) 16 * LR), *d_ym = zeros<float>((size_t) 16 * LR), *d_yf = zeros<float>((size_t) 16 * LR);
+        bk::wgemm::Call lc;
+        lc.fmt = bk::wgemm::Format::Nvfp4;
+        lc.K = LK;
+        lc.n = 1;
+        lc.m[0] = {d_lfp4, LR, d_lsc, d_yf, LR};
+        size_t lpf = 0, ltk = 0;
+        bk::wgemm::workspace_need(lc, lpf, ltk);
+        bk::wgemm::Workspace lws{lpf ? zeros<float>(lpf) : nullptr, ltk ? zeros<int32_t>(ltk) : nullptr, lpf, ltk};
+        for (int T : {4, 8}) {
+            bk::bf16_gemv_fp32_mmvf_multi(d_x, LK, d_wb, d_yb, LR, LK, LR, T, st);
+            bk::native_quantize_q8_1(d_x, d_xq, (int) LK, T, st);
+            bk::native_mxfp8_mmvq(d_lmx, d_xq, d_ym, (int) LK, (int) LR, T, st);
+            bk::wgemm::pack(d_x, LK, LK, T, d_act, st);
+            bk::wgemm::gemm(lc, d_act, T, lws, st);
+            cudaStreamSynchronize(st);
+            const auto yb = host(d_yb, (size_t) T * LR), ym2 = host(d_ym, (size_t) T * LR), yf2 = host(d_yf, (size_t) T * LR);
+            auto rel = [](const std::vector<float>& a, const std::vector<float>& b) {
+                double n = 0, d = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double diff = (double) a[i] - (double) b[i];
+                    n += diff * diff;
+                    d += (double) b[i] * b[i];
+                }
+                return std::sqrt(n / std::max(d, 1e-12));
+            };
+            const double r_mx = rel(ym2, yb), r_fp4 = rel(yf2, yb);
+            expect(r_mx < 0.03, "bf16_to_mx8 matches bf16 within MXFP8 error");
+            expect(r_fp4 < 0.12, "nvfp4p::from_bf16 matches bf16 within NVFP4 error");
+            const double us_b = time_us([&] { bk::bf16_gemv_fp32_mmvf_multi(d_x, LK, d_wb, d_yb, LR, LK, LR, T, st); }, 20);
+            const double us_m = time_us([&] {
+                bk::native_quantize_q8_1(d_x, d_xq, (int) LK, T, st);
+                bk::native_mxfp8_mmvq(d_lmx, d_xq, d_ym, (int) LK, (int) LR, T, st);
+            }, 20);
+            const double us_f = time_us([&] {
+                bk::wgemm::pack(d_x, LK, LK, T, d_act, st);
+                bk::wgemm::gemm(lc, d_act, T, lws, st);
+            }, 20);
+            std::printf("bench LAT %lldx%lld T=%2d: BF16 %.1f us | MX8 %.1f us (%.2fx, l2=%.4f) | FP4 %.1f us (%.2fx, l2=%.4f)\n",
+                        (long long) LR, (long long) LK, T, us_b, us_m, us_b / us_m, r_mx, us_f, us_b / us_f, r_fp4);
+        }
+        for (void* p : {(void*) d_wb, (void*) d_lmx, (void*) d_lfp4, (void*) d_lsc, (void*) d_yb, (void*) d_ym, (void*) d_yf,
+                        (void*) lws.partial, (void*) lws.tickets})
+            if (p) cudaFree(p);
+    }
+    cudaStreamDestroy(st);
+    for (void* p : {(void*) d_mx, (void*) d_fp4, (void*) d_sc, (void*) d_x, (void*) d_y_mx, (void*) d_y_fp4, d_xq, d_act,
+                    (void*) ws.partial, (void*) ws.tickets, d_pact, (void*) d_pgs})
+        if (p) cudaFree(p);
+}
+
 }  // namespace
 
 int main() {
@@ -1196,6 +1425,7 @@ int main() {
         test_gdp_replay();
         test_vision();
         test_draft_head();
+        test_nvfp4_convert();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

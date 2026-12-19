@@ -11,12 +11,12 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC model tokenizer engine_session mistral5_kernels expert_tier tiers session_core kernels
-  kernels_cpu mmq prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+  kernels_cpu window_gemm mmq prefill_mxfp8 prefill_fp4 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
+  target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels window_gemm prefill_mxfp8 prefill_fp4 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)

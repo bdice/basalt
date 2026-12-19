@@ -82,6 +82,25 @@ struct F8Values {   // E4M3 codes [rows][K] times a scale per row
         return v * row_scales[i / K];
     }
 };
+struct Mx8Values {   // MXFP8 type 46: 132 bytes per 128 values (4 UE8M0 scales then 128 E4M3 codes)
+    const uint8_t* blocks;
+    __device__ __forceinline__ float operator()(int64_t i, int64_t K) const {
+        const int64_t row = i / K, col = i - row * K;
+        const uint8_t* blk = blocks + (row * (K >> 7) + (col >> 7)) * 132;
+        const uint32_t u = blk[(col >> 5) & 3];
+        const float s = u == 0xFFu ? 0.0f : u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+        const float v = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) blk[4 + (col & 127)], __NV_E4M3))) * s;
+        return isfinite(v) ? v : 0.0f;
+    }
+};
+struct Bf16Values {
+    const uint16_t* w;
+    __device__ __forceinline__ float operator()(int64_t i, int64_t) const {
+        const uint32_t u = (uint32_t) w[i] << 16;
+        const float v = __uint_as_float(u);
+        return isfinite(v) ? v : 0.0f;
+    }
+};
 template <class V>
 __global__ void amax_kernel(V val, int64_t n, int64_t K, unsigned* __restrict__ amax) {
     float m = 0.0f;
@@ -180,6 +199,22 @@ void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K
         std::exit(1);
     }
     round_planes(F8Values{(const uint8_t*) codes, row_scales}, rows, K, planes, scale, (cudaStream_t) stream);
+}
+
+void from_mx8(const void* mx8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
+    if (!fits(rows, K) || K % 128 != 0) {
+        basalt::log::error("basalt", "nvfp4p::from_mx8: %lld x %lld", (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    round_planes(Mx8Values{(const uint8_t*) mx8_blocks}, rows, K, planes, scale, (cudaStream_t) stream);
+}
+
+void from_bf16(const uint16_t* w, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
+    if (!fits(rows, K)) {
+        basalt::log::error("basalt", "nvfp4p::from_bf16: %lld x %lld", (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    round_planes(Bf16Values{w}, rows, K, planes, scale, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels::nvfp4p
