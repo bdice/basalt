@@ -132,6 +132,82 @@ __global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __rest
     else read_norm_row(streams, logit_b, w_b, eps, width, out_b);
 }
 
+__global__ void __launch_bounds__(kThreads) read_norm_bf16_kernel(const float* __restrict__ streams,
+                                                                   const float* __restrict__ logit, const float* __restrict__ w,
+                                                                   float eps, int width, uint16_t* __restrict__ out) {
+    const int r = blockIdx.x;
+    float f[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) f[s] = sigmoidf(logit[s]);
+    const float* x = streams + (size_t) r * kStreams * width;
+    uint16_t* o = out + (size_t) r * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float v = 0.f;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) v += f[s] * x[(size_t) s * width + i];
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float v = 0.f;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) v += f[s] * x[(size_t) s * width + i];
+        o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v * inv * w[i]));
+    }
+}
+
+template <bool kBf16>
+__global__ void __launch_bounds__(kThreads)
+    write_and_read_norm_kernel(float* __restrict__ streams, const float* __restrict__ update,
+                               const float* __restrict__ wl, const float* __restrict__ rl, float max_forget,
+                               const float* __restrict__ read_logit, const float* __restrict__ norm_w, float eps, int width,
+                               float* __restrict__ out_f32, uint16_t* __restrict__ out_bf16) {
+    const int r = blockIdx.x;
+    float wr[kStreams], ret[kStreams], rd[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        wr[s] = 2.0f * sigmoidf(wl[s]);
+        ret[s] = 1.0f - max_forget * sigmoidf(-rl[s]);
+        rd[s] = sigmoidf(read_logit[s]);
+    }
+    float* x = streams + (size_t) r * kStreams * width;
+    const float* u = update + (size_t) r * width;
+    float* of = out_f32 ? out_f32 + (size_t) r * width : nullptr;
+    uint16_t* ob = out_bf16 ? out_bf16 + (size_t) r * width : nullptr;
+    float vals[16];
+    int n_vals = 0;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float uv = u[i];
+        float v = 0.f;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const float ns = x[(size_t) s * width + i] * ret[s] + uv * wr[s];
+            x[(size_t) s * width + i] = ns;
+            v += rd[s] * ns;
+        }
+        if (n_vals < 16) vals[n_vals] = v;
+        ++n_vals;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    int k = 0;
+    for (int i = threadIdx.x; i < width; i += kThreads, ++k) {
+        float v;
+        if (k < 16) {
+            v = vals[k];
+        } else {
+            v = 0.f;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) v += rd[s] * x[(size_t) s * width + i];
+        }
+        const float y = v * inv * norm_w[i];
+        if constexpr (kBf16) ob[i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
+        else of[i] = y;
+    }
+}
+
 // A column of a row a thread, so a row's update is not one block's chain of loads and stores. The update is update[r]
 // (+ addend[r] first, when there is one: the sum a separate add would have stored).
 __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ streams, const float* __restrict__ update,
@@ -676,12 +752,33 @@ void read_norm(const float* streams, const float* logit, const float* w, float e
     check("read_norm");
 }
 
+void read_norm_bf16(const float* streams, const float* logit, const float* w, float eps, int rows, int width, void* out_bf16,
+                    void* stream) {
+    if (rows <= 0) return;
+    read_norm_bf16_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, logit, w, eps, width, (uint16_t*) out_bf16);
+    check("read_norm_bf16");
+}
+
 void read_norm2(const float* streams, const float* logit_a, const float* w_a, float* out_a, const float* logit_b,
                 const float* w_b, float* out_b, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
     read_norm_kernel<<<dim3(rows, 2), kThreads, 0, (cudaStream_t) stream>>>(streams, logit_a, w_a, out_a, logit_b, w_b, out_b,
                                                                            eps, width);
     check("read_norm2");
+}
+
+void write_and_read_norm(float* streams, const float* update, const float* write_logit, const float* retain_logit,
+                         float max_forget, const float* read_logit, const float* norm_w, float eps, int rows, int width,
+                         float* out_f32, void* out_bf16, void* stream) {
+    if (rows <= 0) return;
+    if (out_bf16)
+        write_and_read_norm_kernel<true><<<rows, kThreads, 0, (cudaStream_t) stream>>>(
+            streams, update, write_logit, retain_logit, max_forget, read_logit, norm_w, eps, width, nullptr,
+            (uint16_t*) out_bf16);
+    else
+        write_and_read_norm_kernel<false><<<rows, kThreads, 0, (cudaStream_t) stream>>>(
+            streams, update, write_logit, retain_logit, max_forget, read_logit, norm_w, eps, width, out_f32, nullptr);
+    check("write_and_read_norm");
 }
 
 void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,

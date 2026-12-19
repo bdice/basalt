@@ -37,9 +37,15 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
 /// out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * w: a block's read of the streams through its norm.
 void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
                void* stream);
+void read_norm_bf16(const float* streams, const float* logit, const float* w, float eps, int rows, int width, void* out_bf16,
+                    void* stream);
 /// Two read_norm calls of the same streams (a block's routed experts' input and its mixer's) in one launch.
 void read_norm2(const float* streams, const float* logit_a, const float* w_a, float* out_a, const float* logit_b,
                 const float* w_b, float* out_b, float eps, int rows, int width, void* stream);
+/// Fused write_streams + next read_norm (writes streams once and outputs the next normed vector in fp32 or bf16).
+void write_and_read_norm(float* streams, const float* update, const float* write_logit, const float* retain_logit,
+                         float max_forget, const float* read_logit, const float* norm_w, float eps, int rows, int width,
+                         float* out_f32, void* out_bf16, void* stream);
 /// streams[r][s] = streams[r][s] * (1 - max_forget sigmoid(-retain[s])) + 2 sigmoid(write[s]) update[r]; with an addend the
 /// update is addend[r] + update[r], as a separate add would have left it.
 void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,

@@ -454,6 +454,38 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     else bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
+void Session::moe_decode_aux(Work& w, const MoeWeights& mw, const float* x, int rows, float* out) {
+    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    cudaStream_t aux = aux_stream_;
+    auto run_lat = [&](const Bf16& p, const float* in, int64_t n_out, int64_t K, float* dst) {
+        if (p.q.w && !p.q.fp4) {
+            bk::native_quantize_q8_1(in, w.aux_xq, (int) K, rows, aux);
+            if (rows > kRows && w.aux_xp) {
+                bk::native_mxfp8_pack_act(w.aux_xq, w.aux_xp, (int) K, rows, aux);
+                bk::native_mxfp8_mmvq_packed(p.q.w, w.aux_xp, dst, (int) K, (int) n_out, rows, aux);
+            } else {
+                bk::native_mxfp8_mmvq(p.q.w, w.aux_xq, dst, (int) K, (int) n_out, rows, aux);
+            }
+        } else {
+            bk::bf16_gemv_fp32_mmvf_multi(in, K, p.w, dst, n_out, K, n_out, rows, aux);
+        }
+    };
+    bk::RouterArgs ra;
+    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, aux);
+    run_lat(mw.lat_down, x, LT, E, w.lat);
+    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, aux);
+    TierExperts& ex = *m_.experts();
+    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, aux);
+    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+    bk::native_expert_gateless(L, g_.clamp);
+    const int pairs = rows * k;
+    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
+                              w.ex_scr, w.ex_rows, aux);
+    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, aux);
+    run_lat(mw.lat_up, w.latn, E, LT, out);
+}
+
 // A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish).
 void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring) {
     const int LT = g_.n_latent, k = g_.n_used;
@@ -484,19 +516,33 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, Sessi
         const char* e = std::getenv("MISTRAL5_SHORTCUT_OVERLAP");
         return !e || e[0] != '0';
     }();
-    const bool use_aux = shortcut_overlap && prompt_rows(rows) && !slots;
+    static const bool decode_overlap = [] {
+        const char* e = std::getenv("MISTRAL5_DECODE_OVERLAP");
+        return !e || e[0] != '0';
+    }();
+    const bool is_prompt = prompt_rows(rows);
+    const bool use_prompt_aux = shortcut_overlap && is_prompt && !slots;
+    const bool use_decode_aux =
+        decode_overlap && !is_prompt && !m_.experts()->off_card() && w.aux_xq != nullptr && aux_stream_ != nullptr;
     for (const BlockWeights& b : m_.blocks()) {
         if (b.b.kind == Kind::Mlp) {
-            read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
-            mx8(w, b.up, w.xf, rows, w.ffh);
+            if (!is_prompt && b.up.fp4 && !b.up.q4) {
+                read_norm_bf16(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.wgemm_act, stream_);
+                mx8(w, b.up, w.xf, rows, w.ffh, false);
+            } else {
+                read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
+                mx8(w, b.up, w.xf, rows, w.ffh);
+            }
             mx8_relu2(w, b.down, w.ffh, rows, w.upd);
             write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
             continue;
         }
+        const bool layer_decode_aux =
+            use_decode_aux && b.moe.layer >= 0 && !b.moe.lat_down.q.fp4 && !b.moe.lat_up.q.fp4;
         if (b.moe.layer >= 0) {
             // the routed experts' input and the mixer's are two reads of the same streams: one launch for both
             read_norm2(w.streams, b.moe.read, b.moe.norm, w.xr, b.attn.read, b.attn_norm, w.xa, eps, rows, E, stream_);
-            if (use_aux) {
+            if (use_prompt_aux) {
                 cudaStream_t aux = prompt_->aux_stream();
                 cudaEventRecord(prompt_->fork_ev(), stream_);
                 cudaStreamWaitEvent(aux, prompt_->fork_ev(), 0);
@@ -512,6 +558,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, Sessi
                 if (b.moe.lat_up.q.w) prompt_->aux_mx8(b.moe.lat_up.q, w.latn, rows, w.routed);
                 else prompt_->aux_bf16(b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
                 cudaEventRecord(prompt_->join_ev(), aux);
+            } else if (layer_decode_aux) {
+                cudaEventRecord(aux_fork_, stream_);
+                cudaStreamWaitEvent(aux_stream_, aux_fork_, 0);
+                moe_decode_aux(w, b.moe, w.xr, rows, w.routed);
+                cudaEventRecord(aux_join_, aux_stream_);
             } else {
                 moe_start(w, b.moe, w.xr, rows, true);
             }
@@ -520,11 +571,27 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, Sessi
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, slots);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, slots, b.state);
-        write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
-        if (b.moe.layer < 0) continue;
-        read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
-        shared_expert(w, b.moe, w.xf, rows, w.upd);
-        if (use_aux) cudaStreamWaitEvent(stream_, prompt_->join_ev(), 0);
+        if (b.moe.layer < 0) {
+            write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
+            continue;
+        }
+        if (is_prompt) {
+            write_and_read_norm(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, b.ffn.read, b.ffn_norm, eps, rows,
+                                E, w.xf, nullptr, stream_);
+            shared_expert(w, b.moe, w.xf, rows, w.upd);
+        } else {
+            write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
+            if (b.moe.sh_up.fp4 && !b.moe.sh_up.q4) {
+                read_norm_bf16(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.wgemm_act, stream_);
+                mx8(w, b.moe.sh_up, w.xf, rows, w.ffh, false);
+                mx8_relu2(w, b.moe.sh_down, w.ffh, rows, w.upd);
+            } else {
+                read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
+                shared_expert(w, b.moe, w.xf, rows, w.upd);
+            }
+        }
+        if (use_prompt_aux) cudaStreamWaitEvent(stream_, prompt_->join_ev(), 0);
+        else if (layer_decode_aux) cudaStreamWaitEvent(stream_, aux_join_, 0);
         else moe_finish(w, b.moe, rows, true, w.routed);
         write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_, w.routed);
     }

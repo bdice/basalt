@@ -42,6 +42,8 @@ struct Work {
     float *att = nullptr, *ffh = nullptr;
     void* xq = nullptr;                                         // q8_1 rows of the widest product input
     void* xp = nullptr;                                         // xq repacked for a batch window's products (kRows < rows <= kBatchRows)
+    void* aux_xq = nullptr;                                     // q8_1 rows for Shortcut MoE dual-stream decode overlap
+    void* aux_xp = nullptr;                                     // aux_xq repacked for batch window dual-stream decode overlap
     void* wgemm_act = nullptr;                                  // bf16 packed activations for wgemm::Format::Nvfp4
     kernels::wgemm::Workspace wgemm_ws;                         // split-K workspace for wgemm::Format::Nvfp4
     float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
@@ -207,6 +209,7 @@ private:
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out);
+    void moe_decode_aux(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
     void decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
@@ -224,6 +227,8 @@ private:
     Mistral5Model& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t aux_stream_ = nullptr;
+    cudaEvent_t aux_fork_ = nullptr, aux_join_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     Work w_;                                  // a window's

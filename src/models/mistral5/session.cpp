@@ -50,6 +50,11 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.xq = a(q8_bytes(R, wide));
     w.xp = R > kRows && R <= kBatchRows ? a(bk::native_mxfp8_packed_bytes((int) ((wide + 127) / 128 * 128), R)) : nullptr;
     if (R <= kBatchRows) {
+        const int64_t aux_k = std::max<int64_t>(E, g.n_latent);
+        w.aux_xq = a(q8_bytes(R, aux_k));
+        w.aux_xp = R > kRows ? a(bk::native_mxfp8_packed_bytes((int) ((aux_k + 127) / 128 * 128), R)) : nullptr;
+    }
+    if (R <= kBatchRows) {
         w.wgemm_act = a(bk::wgemm::act_bytes(wide));
         size_t pf = 0, tk = 0;
         const std::pair<int64_t, int64_t> shapes[] = {
@@ -273,10 +278,13 @@ bool batch_scratch_init(BatchScratch& b, const Geometry& g, int64_t context, std
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (aux_stream_) cudaStreamSynchronize(aux_stream_);
     if (prompt_ != nullptr && m_.open_prompt() == prompt_) m_.set_open_prompt(nullptr);
     delete prompt_;
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (aux_fork_) cudaEventDestroy(aux_fork_);
+    if (aux_join_) cudaEventDestroy(aux_join_);
     graphs_.clear();
     batch_graphs_.clear();
     draft_batch_graphs_.clear();
@@ -285,6 +293,7 @@ Session::~Session() {
     ds_.graphs.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
+    if (aux_stream_) cudaStreamDestroy(aux_stream_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -330,7 +339,10 @@ bool Session::work_init(Work& w, int R, std::string& err) {
 }
 
 bool Session::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&aux_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&aux_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
