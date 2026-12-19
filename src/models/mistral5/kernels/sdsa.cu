@@ -460,13 +460,14 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
                                                               const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
                                                               int heads, int top_k, float scale,
                                                               const __grid_constant__ SdsaRows caches, int chunks,
-                                                              Part* __restrict__ parts, float* __restrict__ outs, int r0) {
+                                                              Part* __restrict__ parts, float* __restrict__ outs,
+                                                              float* __restrict__ direct_out, int r0) {
     const int r = r0 + blockIdx.y, c = blockIdx.x, rs = blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
-    const int64_t k0 = (int64_t) c * kAttnChunk;
+    const int64_t k0 = chunks == 1 ? 0 : (int64_t) c * kAttnChunk;
     if (k0 >= nk) return;
-    const int64_t k1 = min(nk, k0 + kAttnChunk);
+    const int64_t k1 = chunks == 1 ? nk : min(nk, k0 + kAttnChunk);
     const SdsaCache sc = cache_of(caches, r);
     const uint8_t* cache = sc.kv;
     const KvFmt f = sc.fmt;
@@ -582,6 +583,21 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
             }
         }
         __syncthreads();
+    }
+    if (direct_out) {
+        const float inv0 = g < heads ? 1.0f / sm.l[g] : 0.f;
+        const float inv1 = g + 8 < heads ? 1.0f / sm.l[g + 8] : 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+            if (g < heads)
+                *reinterpret_cast<float2*>(direct_out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
+                    make_float2(o[j][0] * inv0, o[j][1] * inv0);
+            if (g + 8 < heads)
+                *reinterpret_cast<float2*>(direct_out + ((size_t) r * heads + (g + 8)) * kSdsaHeadDim + d) =
+                    make_float2(o[j][2] * inv1, o[j][3] * inv1);
+        }
+        return;
     }
     const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;
 #pragma unroll
@@ -703,16 +719,22 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
                  float scale, const SdsaRows& c, int64_t max_keys, void* scratch, float* out, void* stream) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend: too many heads");
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (rows >= 64) {
+        attend_kernel<<<dim3(1u, (unsigned) rows), kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c, 1, nullptr,
+                                                                          nullptr, out, 0);
+        check("sdsa_attend");
+        return;
+    }
     const int chunks = attn_chunks(top_k, max_keys);
     const int slice = std::min(rows, kAttnSlice);
     Part* parts = static_cast<Part*>(scratch);
     float* outs = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) +
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
-    const cudaStream_t st = (cudaStream_t) stream;
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         attend_kernel<<<dim3((unsigned) chunks, (unsigned) n), kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                      c, chunks, parts, outs, r0);
+                                                                                      c, chunks, parts, outs, nullptr, r0);
         merge_kernel<<<(unsigned) n, kAttnThreads, 0, st>>>(pos, heads, top_k, chunks, parts, outs, out, r0);
     }
     check("sdsa_attend");

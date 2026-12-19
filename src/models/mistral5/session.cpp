@@ -40,7 +40,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
     w.proj = f(R * proj_width(g));
     w.conv = f((int64_t) R * g.gdp.conv_cols());
-    w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n));
+    w.ab = f((int64_t) R * (((int64_t) g.gdp.heads * (1 + g.gdp.n) + 15) / 16 * 16));
     w.go = f((int64_t) R * g.gdp.out_cols()), w.gn = f((int64_t) R * g.gdp.out_cols());
     w.xln = f(R * E), w.iq = f((int64_t) R * g.idx_heads * g.idx_dim), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = f((int64_t) R * g.idx_heads * g.idx_dim), w.qw = f((int64_t) R * kIdxMaxHeads);

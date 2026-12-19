@@ -337,11 +337,14 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, Session
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
+    const int64_t abw_pad = (abw + 15) / 16 * 16;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     mx8(w, b.gdp.in, w.xa, rows, w.proj);
     const bool rec = window && !whole_;   // a window kept whole moves the states on as a prompt slice's rows do
+    const bool pad_ab = !rec && !slots && prompt_rows(rows);
+    const int64_t ld_ab = pad_ab ? abw_pad : abw;
     float* ab = rec ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
-    bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
+    bf16(b.gdp.ab.w, ld_ab, E, w.xa, rows, ab, ld_ab);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (rec) {
@@ -359,10 +362,9 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, Session
         gdp_record_ab(ab, abw, gs, s, stream_);
         gdp_scan(w.conv, ab, abw, gs, rows, s, w.go, stream_);
     } else {
-        gdp_conv(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, stream_);
+        gdp_conv_prep(w.proj, P, b.gdp.conv, cst, ab, ld_ab, b.gdp.a_log, b.gdp.dt_bias, rows, s, w.conv, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
-        gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
-        gdp_scan(w.conv, ab, abw, st, st, rows, s, w.go, stream_);
+        gdp_scan(w.conv, ab, ld_ab, st, st, rows, s, w.go, stream_);
     }
     if (b.gdp.out.fp4 && !prompt_rows(rows)) {
         gdp_gate_norm_bf16(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.wgemm_act, stream_);
@@ -429,7 +431,12 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
+    if (prompt_rows(rows)) {
+        prompt_->bf16(mw.router.w, g_.n_expert, E, x, rows, w.rlog, g_.n_expert, stream_);
+        bk::router_select(w.rlog, mw.bias, rows, ra, w.ids, w.rw, stream_);
+    } else {
+        bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
+    }
     if (mw.lat_down.q.w || mw.lat_down.q.fp4) mx8(w, mw.lat_down.q, x, rows, w.lat);
     else bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     if (prompt_rows(rows)) {   // a prompt chunk: every expert on the card or staged
@@ -473,6 +480,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, Sessi
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
+    static const bool shortcut_overlap = [] {
+        const char* e = std::getenv("MISTRAL5_SHORTCUT_OVERLAP");
+        return !e || e[0] != '0';
+    }();
+    const bool use_aux = shortcut_overlap && prompt_rows(rows) && !slots;
     for (const BlockWeights& b : m_.blocks()) {
         if (b.b.kind == Kind::Mlp) {
             read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
@@ -484,7 +496,25 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, Sessi
         if (b.moe.layer >= 0) {
             // the routed experts' input and the mixer's are two reads of the same streams: one launch for both
             read_norm2(w.streams, b.moe.read, b.moe.norm, w.xr, b.attn.read, b.attn_norm, w.xa, eps, rows, E, stream_);
-            moe_start(w, b.moe, w.xr, rows, true);
+            if (use_aux) {
+                cudaStream_t aux = prompt_->aux_stream();
+                cudaEventRecord(prompt_->fork_ev(), stream_);
+                cudaStreamWaitEvent(aux, prompt_->fork_ev(), 0);
+                bk::RouterArgs ra;
+                ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale,
+                ra.gate = bk::RouterGate::Sigmoid;
+                prompt_->aux_bf16(b.moe.router.w, g_.n_expert, E, w.xr, rows, w.rlog, g_.n_expert);
+                bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, aux);
+                if (b.moe.lat_down.q.w) prompt_->aux_mx8(b.moe.lat_down.q, w.xr, rows, w.lat);
+                else prompt_->aux_bf16(b.moe.lat_down.w, g_.n_latent, E, w.xr, rows, w.lat, g_.n_latent);
+                prompt_->experts(b.moe.layer, w.lat, w.ids, rows, w.ex_rows, aux);
+                latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps, w.latn, aux);
+                if (b.moe.lat_up.q.w) prompt_->aux_mx8(b.moe.lat_up.q, w.latn, rows, w.routed);
+                else prompt_->aux_bf16(b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
+                cudaEventRecord(prompt_->join_ev(), aux);
+            } else {
+                moe_start(w, b.moe, w.xr, rows, true);
+            }
         } else {
             read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
         }
@@ -494,7 +524,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, Sessi
         if (b.moe.layer < 0) continue;
         read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
         shared_expert(w, b.moe, w.xf, rows, w.upd);
-        moe_finish(w, b.moe, rows, true, w.routed);
+        if (use_aux) cudaStreamWaitEvent(stream_, prompt_->join_ev(), 0);
+        else moe_finish(w, b.moe, rows, true, w.routed);
         write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_, w.routed);
     }
     read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);

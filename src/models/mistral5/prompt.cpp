@@ -37,33 +37,48 @@ PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::mak
 
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
+    if (aux_) cudaStreamSynchronize(aux_);
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, fork_, join_})
         if (e) cudaEventDestroy(e);
+    if (aux_blas_) cublasDestroy((cublasHandle_t) aux_blas_);
+    if (aux_bounds1_h_) cudaFreeHost(aux_bounds1_h_);
     if (bounds1_h_) cudaFreeHost(bounds1_h_);
     if (io_h_) cudaFreeHost(io_h_);
+    if (aux_) cudaStreamDestroy(aux_);
     if (copy_) cudaStreamDestroy(copy_);
 }
 
 bool PromptPath::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
-        err = "cannot create the prompt's copy stream";
+    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&aux_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "cannot create the prompt's streams";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &fork_, &join_})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
             return false;
         }
     if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &bounds1_h_, (size_t) kBoundsSlots * 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc((void**) &bounds1_h_, (size_t) kBoundsSlots * 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &aux_bounds1_h_, (size_t) kBoundsSlots * 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        if (aux_bounds1_h_) cudaFreeHost(aux_bounds1_h_);
         if (bounds1_h_) cudaFreeHost(bounds1_h_);
         if (io_h_) cudaFreeHost(io_h_);
-        io_h_ = bounds1_h_ = nullptr;
+        io_h_ = bounds1_h_ = aux_bounds1_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
     }
+    cublasHandle_t ah = nullptr;
+    if (cublasCreate(&ah) != CUBLAS_STATUS_SUCCESS) {
+        err = "cannot create the prompt's auxiliary cuBLAS handle";
+        return false;
+    }
+    cublasSetMathMode(ah, CUBLAS_DEFAULT_MATH);
+    aux_blas_ = ah;
     mmq_ = std::make_unique<mmq::Context>();
+    aux_mmq_ = std::make_unique<mmq::Context>();
     return true;
 }
 
@@ -82,6 +97,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += prefill::mxfp8::act_bytes(R, LT) + prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
+    sum += std::max(mmq::q8_bytes(R, g.n_embd), prefill::mxfp8::act_bytes(R, g.n_embd)) + (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -104,6 +120,10 @@ bool PromptPath::alloc_all(std::string& err) {
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+    aux_xq_ = a(std::max(mmq::q8_bytes(R, g.n_embd), prefill::mxfp8::act_bytes(R, g.n_embd)));
+    aux_xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
+    aux_blas_ws_ = a(kBlasWorkspace);
+    aux_bounds1_ = (int32_t*) a(8);
     if (!ok) {
         cudaGetLastError();
         free_all();
@@ -122,6 +142,7 @@ void PromptPath::free_all() {
     if (staging_) cudaFree(staging_);
     staging_ = nullptr;
     bounds1_rows_ = -1;
+    aux_bounds1_rows_ = -1;
     stage_n_ = 0;
     *w_ = Work{};
 }
@@ -234,6 +255,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     began_ = false;
     if (m_.open_prompt() == this) m_.set_open_prompt(nullptr);
     cudaStreamSynchronize(st);
+    cudaStreamSynchronize(aux_);
     cudaStreamSynchronize(copy_);
     free_all();
     core::ExpertTier* tier = m_.tier();
@@ -314,6 +336,46 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
                                           xb_, CUDA_R_16BF, (int) K, &zero, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
                                           CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
+}
+
+void PromptPath::aux_mx8(const Mx8& m, const float* x, int rows, float* y) {
+    if (loaded_.insert({kTypeMxfp8, m.rows}).second) mmq::load(kTypeMxfp8, m.rows);
+    if (aux_bounds1_rows_ != rows) {
+        int32_t* slot = aux_bounds1_h_ + (size_t) (aux_bounds1_slot_++ % kBoundsSlots) * 2;
+        slot[0] = 0;
+        slot[1] = rows;
+        cudaMemcpyAsync(aux_bounds1_, slot, 8, cudaMemcpyHostToDevice, aux_);
+        aux_bounds1_rows_ = rows;
+    }
+    mmq::quantize(x, nullptr, aux_xq_, kTypeMxfp8, m.K, m.K, rows, aux_);
+    mmq::Product p;
+    p.w = m.w;
+    p.type = kTypeMxfp8;
+    p.w_rows = m.rows;
+    p.w_cols = m.K;
+    p.expert_bytes = 0;
+    p.n = 1;
+    p.xq = aux_xq_;
+    p.bounds = aux_bounds1_;
+    p.ids = iota_;
+    p.total_rows = rows;
+    p.max_rows = rows;
+    p.dst = y;
+    p.ld_dst = m.rows;
+    aux_mmq_->run(p, aux_);
+}
+
+void PromptPath::aux_bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
+    if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt aux_bf16: K past the model width");
+    bk::f32_to_bf16_bulk(x, aux_xb_, (int64_t) rows * K, aux_);
+    const cublasHandle_t h = (cublasHandle_t) aux_blas_;
+    cublasSetStream(h, aux_);
+    cublasSetWorkspace(h, aux_blas_ws_, kBlasWorkspace);
+    const float one = 1.0f, zero = 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
+                                          aux_xb_, CUDA_R_16BF, (int) K, &zero, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt aux_bf16: cuBLAS status " + std::to_string((int) e));
 }
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {

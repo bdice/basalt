@@ -119,11 +119,14 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    const int64_t pad_rows = (rows + 15) / 16 * 16;
+    const uint64_t alloc_bytes = (uint64_t) pad_rows * (uint64_t) K * 2;
+    void* p = device_buf(alloc_bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
     }
+    if (alloc_bytes > t->bytes) cudaMemset((uint8_t*) p + t->bytes, 0, alloc_bytes - t->bytes);
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
@@ -540,6 +543,17 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return {model::Status::Error, "mistral5: cannot open cuBLAS for the prompt path"};
         blas_ = h;
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+        void *wa = nullptr, *wb = nullptr, *wc = nullptr, *wws = nullptr;
+        if (cudaMalloc(&wa, 64 * 128 * 2) == cudaSuccess && cudaMalloc(&wb, 64 * 128 * 2) == cudaSuccess &&
+            cudaMalloc(&wc, 64 * 64 * 4) == cudaSuccess && cudaMalloc(&wws, 4ULL << 20) == cudaSuccess) {
+            cublasSetWorkspace(h, wws, 4ULL << 20);
+            const float one = 1.f, zero = 0.f;
+            cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 128, &one, wa, CUDA_R_16BF, 128, wb, CUDA_R_16BF, 128, &zero, wc,
+                         CUDA_R_32F, 64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            cudaDeviceSynchronize();
+        }
+        for (void* p : {wa, wb, wc, wws})
+            if (p) cudaFree(p);
     }
     if (slots_ > 1) {
         batch_ = new BatchScratch;

@@ -120,6 +120,10 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 /// sigmoid(.). Run once a row, before any scan of it.
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream);
+/// Fused gdp_conv + gdp_prep for contiguous prefill chunks (one slot, no segment table): computes the 4-tap conv + SiLU,
+/// L2-norms q/k in registers before writing `out` once, and transforms `ab` in place (bitwise identical to gdp_conv + gdp_prep).
+void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, float* ab, int64_t ld_ab,
+                   const float* a_log, const float* dt_bias, int rows, const GdpShape& s, float* out, void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and

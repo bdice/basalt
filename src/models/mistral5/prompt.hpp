@@ -62,6 +62,13 @@ public:
     /// The routed experts of MoE layer `l`: latent rows `lat` [rows][n_latent], choices `ids` [rows][k] into `out`
     /// [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Shortcut MoE dual-stream helpers: runs router + lat_down + experts + latent_combine + lat_up on `aux_` in parallel
+    /// with the layer's mixer (gdp/sdsa) and shared expert on the main stream.
+    cudaStream_t aux_stream() const { return aux_; }
+    cudaEvent_t fork_ev() const { return fork_; }
+    cudaEvent_t join_ev() const { return join_; }
+    void aux_mx8(const Mx8& m, const float* x, int rows, float* y);
+    void aux_bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
 
 private:
     void issue(int l);
@@ -73,9 +80,12 @@ private:
     Session& s_;
     std::unique_ptr<Work> w_;
     std::unique_ptr<prefill::mmq::Context> mmq_;
+    std::unique_ptr<prefill::mmq::Context> aux_mmq_;
+    void* aux_blas_ = nullptr;
     std::set<std::pair<int, int64_t>> loaded_;
     cudaStream_t copy_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+    cudaStream_t aux_ = nullptr;
+    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr, fork_ = nullptr, join_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
@@ -88,6 +98,13 @@ private:
     int bounds1_slot_ = 0;
     int bounds1_rows_ = -1;
     void* xq_ = nullptr;                             // q8_1, MXFP8 or NVFP4 planes of a product's input
+    void* aux_xq_ = nullptr;                         // auxiliary stream's MXFP8 activation buffer (Shortcut MoE overlap)
+    uint16_t* aux_xb_ = nullptr;                     // auxiliary stream's BF16 activation buffer
+    void* aux_blas_ws_ = nullptr;
+    int32_t* aux_bounds1_ = nullptr;
+    int32_t* aux_bounds1_h_ = nullptr;
+    int aux_bounds1_slot_ = 0;
+    int aux_bounds1_rows_ = -1;
     float* fp4_gs_ = nullptr;                        // per-token FP32 scales for fp4_dense
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
     void* blas_ws_ = nullptr;

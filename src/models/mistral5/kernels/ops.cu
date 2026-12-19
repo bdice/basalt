@@ -350,6 +350,139 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
     }
 }
 
+// Fused gdp_conv + gdp_prep for contiguous prefill chunks: computes 4-tap conv + SiLU in registers, L2-norms q/k
+// immediately before writing conv once (eliminating a full read+write DRAM pass), and transforms ab in place.
+constexpr int kConvPrepThreads = 256;
+__global__ void __launch_bounds__(kConvPrepThreads)
+    gdp_conv_prep_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
+                         const float* __restrict__ state, float* __restrict__ ab, int64_t ld_ab,
+                         const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads, int n, int taps,
+                         float* __restrict__ out) {
+    const int r = blockIdx.y, lane = threadIdx.x & 31;
+    const int wid = blockIdx.x * (kConvPrepThreads / 32) + (threadIdx.x >> 5);
+    const int nqk = heads * (1 + n), nv = heads * n, nwarps = nqk + nv;
+    const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + nv * kGdpV;
+    if (wid < nqk) {
+        const int base = wid * kGdpK;
+        float val[4], ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = base + lane + 32 * i;
+            float acc = 0.f;
+            for (int j = 0; j < taps; ++j) {
+                const int t = r - (taps - 1) + j;
+                const float x = t >= 0 ? proj[(size_t) t * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
+                acc += w[(size_t) c * taps + j] * x;
+            }
+            const float v = acc / (1.0f + expf(-acc));
+            val[i] = v;
+            ss += v * v;
+        }
+        const float inv = 1.0f / sqrtf(warp_sum(ss) + 1e-6f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[(size_t) r * cols + base + lane + 32 * i] = val[i] * inv;
+    } else if (wid < nwarps) {
+        const int base = qc + kc + (wid - nqk) * kGdpV;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int c = base + lane + 32 * i;
+            float acc = 0.f;
+            for (int j = 0; j < taps; ++j) {
+                const int t = r - (taps - 1) + j;
+                const float x = t >= 0 ? proj[(size_t) t * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
+                acc += w[(size_t) c * taps + j] * x;
+            }
+            out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
+        }
+    }
+    const int ti = blockIdx.x * kConvPrepThreads + threadIdx.x;
+    if (ti < nqk) {
+        float* abr = ab + (size_t) r * ld_ab;
+        const float x = abr[ti];
+        abr[ti] = ti < heads ? expf(-expf(a_log[ti]) * softplusf(x + dt_bias[ti])) : 1.0f / (1.0f + expf(-x));
+    }
+}
+
+// Zero-syncthreads multi-v-row register-prefetched scan: each warp owns VPR value rows of the same head,
+// loading q and k[0..N-1] once per warp and reusing them across VPR rows (VPRx less global q/k traffic,
+// bitwise identical FP32 recurrence, zero barrier stalls).
+template <int N, int VPR>
+__global__ void __launch_bounds__(128)
+    gdp_scan_vpr_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
+                        const float* __restrict__ state, float* __restrict__ state_out, int rows, int heads,
+                        float* __restrict__ out) {
+    constexpr int kW = 4;
+    const int lane = threadIdx.x & 31;
+    const int gw = blockIdx.x * kW + (threadIdx.x >> 5);
+    const int v_groups = kGdpV / VPR;
+    if (gw >= heads * v_groups) return;
+    const int h = gw / v_groups, v0 = (gw % v_groups) * VPR;
+    const int qc = heads * kGdpK, kc = heads * N * kGdpK, cols = qc + kc + heads * N * kGdpV;
+    float s[VPR][4];
+#pragma unroll
+    for (int vi = 0; vi < VPR; ++vi) {
+        const float* srow = state + ((size_t) h * kGdpV + (v0 + vi)) * kGdpK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[vi][i] = srow[lane + 32 * i];
+    }
+    const float qscale = 1.0f / sqrtf((float) kGdpK);
+    struct RowV {
+        float k[N][4], q[4], v[N][VPR], beta[N], decay;
+    };
+    auto load_row = [&](RowV& x, int r) {
+        const float* cr = conv + (size_t) r * cols;
+        const float* abr = ab + (size_t) r * ld_ab;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x.q[i] = cr[(size_t) h * kGdpK + lane + 32 * i];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x.k[j][i] = cr[qc + ((size_t) h * N + j) * kGdpK + lane + 32 * i];
+#pragma unroll
+            for (int vi = 0; vi < VPR; ++vi) x.v[j][vi] = cr[qc + kc + ((size_t) h * N + j) * kGdpV + (v0 + vi)];
+            x.beta[j] = abr[heads + h * N + j];
+        }
+        x.decay = abr[h];
+    };
+    RowV cur, nxt;
+    load_row(cur, 0);
+    for (int r = 0; r < rows; ++r) {
+        if (r + 1 < rows) load_row(nxt, r + 1);
+#pragma unroll
+        for (int vi = 0; vi < VPR; ++vi)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[vi][i] *= cur.decay;
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+#pragma unroll
+            for (int vi = 0; vi < VPR; ++vi) {
+                float sk = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sk += s[vi][i] * cur.k[j][i];
+                sk = warp_sum(sk);
+                const float d = cur.beta[j] * (cur.v[j][vi] - sk);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[vi][i] += d * cur.k[j][i];
+            }
+        }
+#pragma unroll
+        for (int vi = 0; vi < VPR; ++vi) {
+            float o = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) o += s[vi][i] * cur.q[i];
+            o = warp_sum(o);
+            if (lane == 0 && out) out[((size_t) r * heads + h) * kGdpV + (v0 + vi)] = o * qscale;
+        }
+        cur = nxt;
+    }
+#pragma unroll
+    for (int vi = 0; vi < VPR; ++vi) {
+        float* orow = state_out + ((size_t) h * kGdpV + (v0 + vi)) * kGdpK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[vi][i];
+    }
+}
+
 // The inputs of one row for one (head, value row) warp, in registers.
 template <int N>
 struct ScanRow {
@@ -754,11 +887,35 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
     check("gdp_prep");
 }
 
+void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, float* ab, int64_t ld_ab,
+                   const float* a_log, const float* dt_bias, int rows, const GdpShape& s, float* out, void* stream) {
+    if (rows <= 0) return;
+    const int nwarps = s.heads * (1 + 2 * s.n);
+    const dim3 grid((unsigned) ((nwarps + kConvPrepThreads / 32 - 1) / (kConvPrepThreads / 32)), (unsigned) rows);
+    gdp_conv_prep_kernel<<<grid, kConvPrepThreads, 0, (cudaStream_t) stream>>>(proj, ld, w, state, ab, ld_ab, a_log, dt_bias,
+                                                                               s.heads, s.n, s.conv, out);
+    check("gdp_conv_prep");
+}
+
 static void scan_launch(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                         const GdpSlots& slots, int rows, const GdpShape& s, float* out, void* stream) {
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (!slots.segs && rows >= 64) {
+        constexpr int kVpr = 4;
+        const int warps = s.heads * (kGdpV / kVpr);
+        const dim3 grid((unsigned) ((warps + 3) / 4), 1);
+        switch (s.n) {
+        case 1: gdp_scan_vpr_kernel<1, kVpr><<<grid, 128, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+        case 2: gdp_scan_vpr_kernel<2, kVpr><<<grid, 128, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+        case 3: gdp_scan_vpr_kernel<3, kVpr><<<grid, 128, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+        case 4: gdp_scan_vpr_kernel<4, kVpr><<<grid, 128, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+        default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
+        }
+        check("gdp_scan");
+        return;
+    }
     const int warps = s.heads * kGdpV;
     const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps), (unsigned) (slots.segs ? slots.nseg : 1));
-    const cudaStream_t st = (cudaStream_t) stream;
     switch (s.n) {
     case 1: gdp_scan_kernel<1><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, slots, rows, s.heads, out); break;
     case 2: gdp_scan_kernel<2><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, slots, rows, s.heads, out); break;
