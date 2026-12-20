@@ -6,6 +6,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/vhead_policy.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -16,6 +17,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
@@ -416,6 +418,31 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
+    // Two-stage MXFP8 verify-head 2-bit proxy (allocated before open_tier only when at least 512 MiB remain for the
+    // expert tier above need + reserve, so --max-context is never refused and tight cards are never starved).
+    {
+        VheadProxyBudget vb;
+        vb.head_supported = basalt::kernels::mx_vhead_supported((int) E, (int) V, 1);
+        vb.free_bytes = free_b;
+        vb.need_bytes = need;
+        vb.reserve_bytes = (uint64_t) reserve.mib * kMiB;
+        vb.tier_headroom_bytes = 512ull * kMiB;
+        vb.proxy_bytes = vb.head_supported ? basalt::kernels::mx_vproxy_bytes((int) E, V) : 0;
+        vb.ws_bytes = vb.head_supported ? basalt::kernels::mx_vhead_scratch_bytes() : 0;
+        if (vhead_proxy_fits(vb)) {
+            void* vp = device_buf(vb.proxy_bytes);
+            void* ws = vp ? device_buf(vb.ws_bytes) : nullptr;
+            if (vp && ws) {
+                head_vproxy_ = vp;
+                vhead_ws_ = ws;
+                free_b -= vb.proxy_bytes + vb.ws_bytes;
+                basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB",
+                                  (long long) V, (double) vb.proxy_bytes / (double) kMiB);
+            } else {
+                cudaGetLastError();
+            }
+        }
+    }
     if (!open_tier(req, need, free_b, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
@@ -548,6 +575,20 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
+    if (head_vproxy_ && vhead_ws_) {
+        if (cudaMemset(vhead_ws_, 0, basalt::kernels::mx_vhead_scratch_bytes()) != cudaSuccess) {
+            cudaGetLastError();
+            head_vproxy_ = nullptr;
+            vhead_ws_ = nullptr;
+        } else {
+            basalt::kernels::mx_vproxy_pack(head_.w, (int) pack_.geo.n_embd, head_.rows, head_vproxy_, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                cudaGetLastError();
+                head_vproxy_ = nullptr;
+                vhead_ws_ = nullptr;
+            }
+        }
+    }
     {
         cudaDeviceProp prop{};
         const bool is_sm121 = cudaGetDeviceProperties(&prop, device_) == cudaSuccess && prop.major == 12 && prop.minor == 1;
@@ -556,14 +597,16 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         const char* mse_env = std::getenv("MISTRAL5_MSE_CLIP");
         const bool mse_clip = !mse_env || mse_env[0] != '0';
         const bool use_q4k = q4_mode == "q4k";
-        const bool use_q40 = q4_mode == "all" || q4_mode == "q40";
+        const bool use_hybrid = q4_mode == "hybrid";
+        const bool use_q40 = q4_mode == "all" || q4_mode == "q40" || use_hybrid;
         if (use_q40 || use_q4k) {
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t total_bytes = 0;
             int converted = 0;
-            auto conv = [&](Mx8& m) -> bool {
+            auto conv = [&](Mx8& m, bool prefer_q4k = false) -> bool {
                 if (!m.w) return true;
-                if (use_q4k && m.K % 256 == 0) {
+                const bool want_q4k = (use_q4k || prefer_q4k) && m.K % 256 == 0;
+                if (want_q4k) {
                     const uint64_t qb = (uint64_t) m.rows * (uint64_t) (m.K / 256) * 144;
                     void* dst = device_buf(qb);
                     if (!dst) return false;
@@ -584,16 +627,16 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 return true;
             };
             for (BlockWeights& b : blocks_) {
-                if (b.b.kind == Kind::Gdp && (!conv(b.gdp.in) || !conv(b.gdp.out)))
+                if (b.b.kind == Kind::Gdp && (!conv(b.gdp.in, false) || !conv(b.gdp.out, use_hybrid)))
                     return {model::Status::Error, "mistral5: out of device memory for 4-bit GDP"};
-                if (b.b.kind == Kind::Mlp && (!conv(b.up) || !conv(b.down)))
+                if (b.b.kind == Kind::Mlp && (!conv(b.up, use_hybrid) || !conv(b.down, use_hybrid)))
                     return {model::Status::Error, "mistral5: out of device memory for 4-bit MLP"};
-                if (b.moe.layer >= 0 && (!conv(b.moe.sh_up) || !conv(b.moe.sh_down)))
+                if (b.moe.layer >= 0 && (!conv(b.moe.sh_up, use_hybrid) || !conv(b.moe.sh_down, use_hybrid)))
                     return {model::Status::Error, "mistral5: out of device memory for 4-bit shared expert"};
             }
-            if (!conv(head_)) return {model::Status::Error, "mistral5: out of device memory for 4-bit head"};
+            if (!head_vproxy_ && !conv(head_)) return {model::Status::Error, "mistral5: out of device memory for 4-bit head"};
             if (dmap_ && !conv(dhead_)) return {model::Status::Error, "mistral5: out of device memory for 4-bit draft head"};
-            if (mtp_ && (!conv(mtp_w_.eh) || !conv(mtp_w_.moe.sh_up) || !conv(mtp_w_.moe.sh_down)))
+            if (mtp_ && (!conv(mtp_w_.eh) || !conv(mtp_w_.moe.sh_up, use_hybrid) || !conv(mtp_w_.moe.sh_down, use_hybrid)))
                 return {model::Status::Error, "mistral5: out of device memory for 4-bit MTP"};
             if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
                 return {model::Status::Error, std::string("mistral5: 4-bit conversion failed: ") + cudaGetErrorString(e)};

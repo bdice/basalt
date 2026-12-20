@@ -5,6 +5,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
@@ -131,7 +132,17 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
         const Mx8& head = m_.draft_head();
-        mx8(w, head, w.hn, rows, b.logits);
+        static const bool vhead_draft = [] {
+            const char* e = std::getenv("MISTRAL5_VHEAD_DRAFT");
+            return !e || e[0] != '0';
+        }();
+        if (vhead_draft && !m_.draft_map() && m_.head_vproxy() && m_.vhead_ws() &&
+            bk::mx_vhead_supported(E, (int) head.rows, rows)) {
+            bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
+            bk::mx_vhead(m_.head_vproxy(), head.w, w.xq, b.logits, E, (int) head.rows, rows, m_.vhead_ws(), stream_);
+        } else {
+            mx8(w, head, w.hn, rows, b.logits);
+        }
         float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
@@ -157,6 +168,14 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                               prop.major == 12 && prop.minor == 1;
         return is_sm121 ? 2 : 0;
     }();
+    static const int batch_spec_cap2 = [] {
+        if (const char* env = std::getenv("MISTRAL5_BATCH_SPEC_2")) return std::atoi(env);
+        int dev = 0;
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 1;
+        return is_sm121 ? 3 : 0;
+    }();
     {
         struct Collect {
             BatchScratch::History& q;
@@ -175,7 +194,8 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         for (int i = 0; i < count; ++i) {
             Session* s = static_cast<Session*>(peers[i]);
             int k = n[i];
-            if (count >= 3 && batch_spec_cap > 0) k = std::min(k, std::max(0, batch_spec_cap - 1));
+            if (count == 2 && batch_spec_cap2 > 0) k = std::min(k, std::max(0, batch_spec_cap2 - 1));
+            else if (count >= 3 && batch_spec_cap > 0) k = std::min(k, std::max(0, batch_spec_cap - 1));
             if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) {
                 bad = r;
                 break;

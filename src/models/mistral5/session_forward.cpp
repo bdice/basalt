@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -44,7 +45,8 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= kRows): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
+                      bool use_vhead) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
@@ -55,21 +57,22 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, head, keys, true);
+            body(w_, rows, head, keys, true, -1, use_vhead);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = ((use_vhead ? 1ull : 0ull) << 56) | ((uint64_t) keys << 17) |
+                                 ((uint64_t) ex->all_on_card() << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, head, keys, true);
+                body(w_, rows, head, keys, true, -1, use_vhead);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, use_vhead);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
                 if (ok) {
@@ -80,7 +83,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     graphs_.clear();
                     nocapture_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, use_vhead);
                     ok = true;
                 }
             }
@@ -266,9 +269,30 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     }
 }
 
+namespace {
+int effective_moe_k(const Geometry& g, int layer, int rows) {
+    if (layer < g.n_moe) return g.n_used;
+    // Speculative verification is exact: trimming solo MTP drafter experts on SM121 avoids T=1 GU occupancy stall.
+    static const int mtp_k_solo = [] {
+        if (const char* e = std::getenv("MISTRAL5_MTP_TOP_K")) return std::atoi(e);
+        int dev = 0;
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 1;
+        return is_sm121 ? 6 : 0;
+    }();
+    static const int mtp_k_batch = [] {
+        if (const char* e = std::getenv("MISTRAL5_MTP_TOP_K")) return std::atoi(e);
+        return 0;
+    }();
+    const int ov = rows == 1 ? mtp_k_solo : mtp_k_batch;
+    return (ov >= 1 && ov <= g.n_used) ? ov : g.n_used;
+}
+}  // namespace
+
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int E = g_.n_embd, LT = g_.n_latent, k = prompt_rows(rows) ? g_.n_used : effective_moe_k(g_, mw.layer, rows);
     if (!prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_, warm ? warm->w : nullptr,
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
@@ -284,7 +308,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second card's still come
 // (its doorbell visit costs no CPU pool).
 void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int E = g_.n_embd, LT = g_.n_latent, k = effective_moe_k(g_, mw.layer, rows);
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
@@ -298,7 +322,7 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
 }
 
 void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring) {
-    const int LT = g_.n_latent, k = g_.n_used;
+    const int LT = g_.n_latent, k = effective_moe_k(g_, mw.layer, rows);
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     if (ring) ex.peer_send(mw.layer, rows, w.lat, w.ids, stream_);   // the second card starts before the card's own experts
@@ -310,7 +334,7 @@ void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring) {
 }
 
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
-    const int LT = g_.n_latent, k = g_.n_used;
+    const int LT = g_.n_latent, k = effective_moe_k(g_, mw.layer, rows);
     TierExperts& ex = *m_.experts();
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
@@ -340,7 +364,7 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, bool use_vhead) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -379,19 +403,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer >= 0) {
             void* lat_xq = (!prompt_rows(rows) && b.moe.lat_down.mx8.w) ? w.lat_xq : nullptr;
             step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
-            if (fork) {   // the card's own experts beside the mixer
-                // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
-                // product fills every SM for a while, and a kernel forked behind it waits for that. The route ends with
-                // the doorbell's choice-log copy when experts are off the card, otherwise with the latent projection, a
-                // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
-                // still covers everything before it
-                moe_route(w, b.moe, w.xr, rows, true);
+            if (fork) {
+                const bool route_first = !m_.experts()->all_on_card();
+                if (route_first) moe_route(w, b.moe, w.xr, rows, true);
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 std::swap(stream_, side_);
                 {
                     const bk::PdlScope pdl(true, true);
-                    decode_own(w, b.moe, rows);
+                    if (route_first) decode_own(w, b.moe, rows);
+                    else moe_start(w, b.moe, w.xr, rows, true);
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
@@ -438,12 +459,30 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-        if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+        if (head > 0) {
+            if (use_vhead && m_.head_vproxy() && m_.vhead_ws() &&
+                bk::mx_vhead_supported(E, (int) m_.head().rows, rows)) {
+                bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
+                bk::mx_vhead(m_.head_vproxy(), m_.head().w, w.xq, m_.batch().logits, E, (int) m_.head().rows, rows,
+                             m_.vhead_ws(), stream_);
+            } else {
+                mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+            }
+        }
         return;
     }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (head > 0) {
+        const float* hx = w.hn + (size_t) (rows - head) * E;
+        if (use_vhead && m_.head_vproxy() && m_.vhead_ws() &&
+            bk::mx_vhead_supported(E, (int) m_.head().rows, head)) {
+            bk::native_quantize_q8_1(hx, w.xq, E, head, stream_);
+            bk::mx_vhead(m_.head_vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_ws(),
+                         stream_);
+        } else {
+            mx8(w, m_.head(), hx, head, logits_);
+        }
+    }
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {

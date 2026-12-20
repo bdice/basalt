@@ -933,9 +933,9 @@ __device__ __forceinline__ float decode_mx8_elem(const uint8_t* blk, int idx_in_
 
 template <bool kMseClip>
 __global__ void mx8_to_q4_0_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ q, int64_t blocks, int kb) {
-    const int lane = threadIdx.x & 31;
-    const int64_t b = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (b >= blocks) return;
+    const int lane = threadIdx.x & 31;
     const int64_t row = b / kb;
     const int j = (int) (b % kb);
     const uint8_t* blk = w + (row * (kb >> 2) + (j >> 2)) * 132;

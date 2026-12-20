@@ -336,5 +336,43 @@ __global__ void native_mmvq_multi_seg_kernel(const typename F::Block* __restrict
     mmvq_multi_body<F, NCOLS, WARPS, 1>(w + std::size_t(p.row0) * (n_in / F::DIV), p.x, p.y, n_in, p.n_out, p.bx);
 }
 
+// Bit-exact 1-warp-per-row Q4_K multi-column kernel for SM121: preserves the exact 4-chain (stride-8 super-block)
+// FP32 accumulation order of native_mmvq_multi_kernel<Q4KTraits> (bitdiff=0, width-invariant across T=1..8) while
+// eliminating cross-warp shared memory, __syncthreads(), and idle-warp tail iterations on K=3072/4096/12288.
+template <int NCOLS>
+__launch_bounds__(128, 3)
+__global__ void native_q4k_warp1r_exact_kernel(const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                               float* __restrict__ y, int n_in, int n_out) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int warp = int(threadIdx.y), lane = int(threadIdx.x);
+    const int row = int(blockIdx.x) * 4 + warp;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / QK;
+    const int x_stride = n_in / Q8K;
+    const int iqs = 2 * (lane & 15);
+    const int k0 = lane >> 4;
+    const Q4KBlock* wr = w + std::size_t(row) * blocks_per_row;
+    float c0[NCOLS] = {}, c1[NCOLS] = {}, c2[NCOLS] = {}, c3[NCOLS] = {};
+    auto accum = [&](int kbx, float (&c)[NCOLS]) {
+        const Q4KTraits::W wv = Q4KTraits::load(wr + kbx, iqs);
+        const int kby = kbx * Q4KTraits::KBY;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+            c[j] += Q4KTraits::apply(wv, x + std::size_t(j) * x_stride + kby, iqs);
+    };
+    for (int base = 0; base < blocks_per_row; base += 8) {
+        if (base + k0 < blocks_per_row) accum(base + k0, c0);
+        if (base + 2 + k0 < blocks_per_row) accum(base + 2 + k0, c1);
+        if (base + 4 + k0 < blocks_per_row) accum(base + 4 + k0, c2);
+        if (base + 6 + k0 < blocks_per_row) accum(base + 6 + k0, c3);
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float s = warp_sum(((c0[j] + c1[j]) + c2[j]) + c3[j]);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = s;
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels

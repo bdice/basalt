@@ -248,6 +248,29 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (ncols > 1) {
+        static const bool is_sm121 = [] {
+            int dev = 0;
+            cudaDeviceProp prop{};
+            return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                   prop.major == 12 && prop.minor == 1;
+        }();
+        static const bool use_warp1r = [] {
+            const char* e = std::getenv("BASALT_Q4K_WARP1R");
+            return !e || e[0] != '0';
+        }();
+        if (is_sm121 && use_warp1r && ncols >= 7 && ncols <= 8) {
+            const auto* w = static_cast<const Q4KBlock*>(weights);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1);
+            const auto s = static_cast<cudaStream_t>(stream);
+            const dim3 grid(unsigned((std::size_t(n_out) + 3) / 4));
+            const dim3 threads(WARP, 4);
+            switch (ncols) {
+                case 7: launch_pdl(native_q4k_warp1r_exact_kernel<7>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+                case 8: launch_pdl(native_q4k_warp1r_exact_kernel<8>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+            }
+            launch_check();
+            return;
+        }
         launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
