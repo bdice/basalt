@@ -184,10 +184,125 @@ __global__ void native_q40_warp1r_exact_kernel(const Q40Block* __restrict__ w, c
         if (base + 32 + k0 < blocks_per_row) accum(base + 32 + k0, c2);
         if (base + 48 + k0 < blocks_per_row) accum(base + 48 + k0, c3);
     }
-#pragma unroll
+    #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
         const float s = warp_sum(((c0[j] + c1[j]) + c2[j]) + c3[j]);
         if (lane == 0) y[std::size_t(j) * n_out + row] = s;
+    }
+}
+
+// Bit-exact 1-warp-per-row Q4_0 kernel with double-buffered 32-block (1,024-elem) 16B coalesced cp.async weight +
+// shared Q8_1 activation staging on SM121. Preserves the exact 4-chain (stride-64 block) FP32 accumulation order of
+// native_mmvq_multi_kernel (bitdiff=0 across T=1..8) for K % 1024 == 0 and 16B-aligned buffers.
+template <int NCOLS>
+__launch_bounds__(128, 3)
+__global__ void native_q40_staged32_exact_kernel(const Q40Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                 float* __restrict__ y, int n_in, int n_out) {
+    extern __shared__ uint4 smem_u4[];
+    uint8_t* smem = reinterpret_cast<uint8_t*>(smem_u4);
+    constexpr int kWBytes = 32 * 18;   // 576 B = 36 x 16B
+    constexpr int kXBytes = 32 * 36;   // 1152 B = 72 x 16B
+    uint8_t* sw0 = smem;
+    uint8_t* sw1 = sw0 + 4 * kWBytes;
+    uint8_t* sx0 = sw1 + 4 * kWBytes;
+    uint8_t* sx1 = sx0 + NCOLS * kXBytes;
+
+    const int warp = int(threadIdx.y), lane = int(threadIdx.x);
+    const int tid = warp * 32 + lane;
+    const int row = int(blockIdx.x) * 4 + warp;
+    const int blocks_per_row = n_in / 32;
+    const int iqs = 2 * (lane & 1);
+    const int k0 = lane >> 1;
+
+    pdl_launch_dependents();
+    // Weights are constant across layers; prefetch tile 0 weights before waiting on producer activations.
+    if (row < n_out) {
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(w + std::size_t(row) * blocks_per_row);
+        uint8_t* dst = sw0 + warp * kWBytes;
+        __pipeline_memcpy_async(dst + lane * 16, src + lane * 16, 16);
+        if (lane < 4) __pipeline_memcpy_async(dst + (lane + 32) * 16, src + (lane + 32) * 16, 16);
+    }
+    pdl_wait();
+    {
+        const int tot_x_vecs = NCOLS * 72;
+        for (int idx = tid; idx < tot_x_vecs; idx += 128) {
+            const int j = idx / 72;
+            const int v = idx - j * 72;
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(x + std::size_t(j) * blocks_per_row);
+            __pipeline_memcpy_async(sx0 + j * kXBytes + v * 16, src + v * 16, 16);
+        }
+        __pipeline_commit();
+    }
+
+    auto issue_tile = [&](int base, uint8_t* sw, uint8_t* sx) {
+        if (row < n_out) {
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(w + std::size_t(row) * blocks_per_row + base);
+            uint8_t* dst = sw + warp * kWBytes;
+            __pipeline_memcpy_async(dst + lane * 16, src + lane * 16, 16);
+            if (lane < 4) __pipeline_memcpy_async(dst + (lane + 32) * 16, src + (lane + 32) * 16, 16);
+        }
+        const int tot_x_vecs = NCOLS * 72;
+        for (int idx = tid; idx < tot_x_vecs; idx += 128) {
+            const int j = idx / 72;
+            const int v = idx - j * 72;
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(x + std::size_t(j) * blocks_per_row + base);
+            __pipeline_memcpy_async(sx + j * kXBytes + v * 16, src + v * 16, 16);
+        }
+        __pipeline_commit();
+    };
+
+    float c0[NCOLS] = {}, c1[NCOLS] = {}, c2[NCOLS] = {}, c3[NCOLS] = {};
+    const int ntiles = blocks_per_row / 32;
+
+    for (int tile = 0; tile < ntiles; ++tile) {
+        const int base = tile * 32;
+        uint8_t* sw = (tile & 1) ? sw1 : sw0;
+        uint8_t* sx = (tile & 1) ? sx1 : sx0;
+        if (tile + 1 < ntiles) {
+            issue_tile(base + 32, (tile & 1) ? sw0 : sw1, (tile & 1) ? sx0 : sx1);
+            __pipeline_wait_prior(1);
+        } else {
+            __pipeline_wait_prior(0);
+        }
+        __syncthreads();
+
+        if (row < n_out) {
+            const Q40Block* wr = reinterpret_cast<const Q40Block*>(sw + warp * kWBytes);
+            auto accum = [&](int local_k, float (&c)[NCOLS]) {
+                const float d = wr[local_k].d;
+                const int va = load_int_b2(wr[local_k].qs, iqs), vb = load_int_b2(wr[local_k].qs, iqs + 1);
+                const int lo0 = va & 0x0f0f0f0f, hi0 = (va >> 4) & 0x0f0f0f0f;
+                const int lo1 = vb & 0x0f0f0f0f, hi1 = (vb >> 4) & 0x0f0f0f0f;
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const Q81Block* xb = reinterpret_cast<const Q81Block*>(sx + j * kXBytes) + local_k;
+                    const int* q8 = reinterpret_cast<const int*>(xb->qs);
+                    const int x0 = q8[iqs], x1 = q8[iqs + 1];
+                    const int x4 = q8[iqs + 4], x5 = q8[iqs + 5];
+                    const float2 ds = __half22float2(xb->ds);
+                    int s = 0;
+                    s = DP4A(lo0, x0, s); s = DP4A(hi0, x4, s);
+                    s = DP4A(lo1, x1, s); s = DP4A(hi1, x5, s);
+                    c[j] += d * (s * ds.x - 4.0f * ds.y);
+                }
+            };
+            if ((tile & 1) == 0) {
+                accum(k0, c0);
+                accum(16 + k0, c1);
+            } else {
+                accum(k0, c2);
+                accum(16 + k0, c3);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < n_out) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const float s = warp_sum(((c0[j] + c1[j]) + c2[j]) + c3[j]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = s;
+        }
     }
 }
 
