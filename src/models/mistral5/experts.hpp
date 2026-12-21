@@ -39,6 +39,9 @@ public:
     bool all_on_card() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// Single-copy neuron-major MXFP4 zero-skipping W_down mode (0 = off, 3 = mx4) and layer l's table.
+    int zeroskip_mode() const;
+    const unsigned long long* wt_tab(int l) const;
 
     /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
     /// placement moved. The doorbell's thread spins from here.

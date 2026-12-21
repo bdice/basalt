@@ -80,6 +80,7 @@ struct Product {
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    bool neuron_major = false;
 };
 
 void run(const Product& p, void* stream);

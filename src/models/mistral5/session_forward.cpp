@@ -336,13 +336,29 @@ void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring) {
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
     const int LT = g_.n_latent, k = effective_moe_k(g_, mw.layer, rows);
     TierExperts& ex = *m_.experts();
+    const int zs_mode = ex.all_on_card() ? ex.zeroskip_mode() : 0;
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
-    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                 nullptr, nullptr, nullptr, zs_mode ? ex.wt_tab(mw.layer) : nullptr, zs_mode ? w.ex_wt_ptr : nullptr);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;
-    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
-                              w.ex_scr, w.ex_rows, stream_);
+    const int cap_g = std::min(pairs, g_.n_expert);
+    static const bool a37_on = [] {
+        const char* e = std::getenv("MISTRAL5_A37");
+        return !e || e[0] != '0';
+    }();
+    if (a37_on && zs_mode == 3 && rows <= 8 && LT == 768 && g_.n_ff_exp == 4096 && g_.clamp == 16.f && cap_g == pairs) {
+        zeroskip_a37_moe(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, pairs, w.exq, w.ex_scr,
+                         w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
+    } else if (zs_mode == 3) {
+        bk::native_expert_grouped_gu_only(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+        zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
+                            w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
+    } else {
+        bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cap_g, pairs, w.exq,
+                                  w.ex_scr, w.ex_rows, stream_);
+    }
 }
 
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.

@@ -109,6 +109,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// Runs only the gateless up/gate projection stage of native_expert_grouped into `scratch` (for external activation/down).
+void native_expert_grouped_gu_only(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_tok, int64_t cap_groups,
+                                   int64_t cap_entries, const void* x_q8_1, void* scratch, void* stream,
+                                   int64_t grid_groups = 0);
 /// native_expert_grouped with the SwiGLU limited: gate capped above at `swiglu_limit`, up clamped to
 /// [-swiglu_limit, swiglu_limit] before the product.  Everything else is the same launches.
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,

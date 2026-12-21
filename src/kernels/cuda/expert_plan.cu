@@ -27,7 +27,9 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
                                                                  int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
                                                                  int32_t* __restrict__ dst, int32_t* __restrict__ tok, int k,
                                                                  uint32_t* __restrict__ tally, unsigned long long* __restrict__ rec_blobs,
-                                                                 int32_t* __restrict__ rec_n) {
+                                                                 int32_t* __restrict__ rec_n,
+                                                                 const unsigned long long* __restrict__ blobs2,
+                                                                 unsigned long long* __restrict__ ptr2) {
     extern __shared__ unsigned long long smb[];
     unsigned long long* blob = smb;                                // [n_expert]
     unsigned long long* gblob = smb + n_expert;                    // [n_expert]: group g's blob
@@ -76,6 +78,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     if (c > 0) {
         gblob[g + used - 1] = blob[e];
         ptr[g + used - 1] = blob[e];
+        if (blobs2 && ptr2) ptr2[g + used - 1] = blobs2[e];
         start[g + used - 1] = at + s - c;
     }
     if (e == kPlanThreads - 1) {   // the totals
@@ -176,7 +179,8 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
 
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally,
-              unsigned long long* rec_blobs, int32_t* rec_n) {
+              unsigned long long* rec_blobs, int32_t* rec_n,
+              const unsigned long long* blobs2, unsigned long long* ptr2) {
     const int n = rows * k;
     if (n <= 0) return;
     if (n > kPlanMaxPairs) throw std::runtime_error("moe_plan: more pairs than kPlanMaxPairs");
@@ -186,14 +190,14 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
     };
     if (n_expert <= 256)
         launch_pdl(moe_plan_kernel<256>, dim3(1), dim3(256), smem(256), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
-                   start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+                   start, n_groups, dst, tok, k, tally, rec_blobs, rec_n, blobs2, ptr2);
     else {
         static const bool wide = cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                       (int) smem(512) - (int) ((size_t) n * sizeof(int32_t)) +
                                                           kPlanMaxPairs * (int) sizeof(int32_t)) == cudaSuccess;
         if (!wide) throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
         launch_pdl(moe_plan_kernel<512>, dim3(1), dim3(512), smem(512), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
-                   start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+                   start, n_groups, dst, tok, k, tally, rec_blobs, rec_n, blobs2, ptr2);
     }
     check("moe_plan");
 }

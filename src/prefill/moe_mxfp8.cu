@@ -244,7 +244,7 @@ __device__ __forceinline__ int b_tile_row(int warp_n, int r) {
     return SWIGLU ? (r < 2 ? warp_n * 16 + r * 8 : 64 + warp_n * 16 + (r - 2) * 8) : warp_n * 32 + r * 8;
 }
 
-template <bool GATHER, bool SWIGLU, bool W4>
+template <bool GATHER, bool SWIGLU, bool W4, bool NeuronMajor = false>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
                                            const uint8_t* a_scales, int w_cols, const uint8_t* w_src,
@@ -267,7 +267,24 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async4(as + ACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
-    if constexpr (W4) {
+    if constexpr (NeuronMajor) {
+        const int pitch = half * 2;
+#pragma unroll
+        for (int i = threadIdx.x; i < kBK * kBR / 32; i += kThreads) {
+            const int k = kt * kBK + i / 4;
+#if __CUDA_ARCH__ == 1210
+            const int dst = i ^ ((k >> 1) & 3);
+#else
+            const int dst = i;
+#endif
+            cp_async16(bs + 16 * dst, w_src + (size_t) k * half + rb * 64 + (i % 4) * 16);
+        }
+        if (threadIdx.x < 32) {
+            const int b = kt * 4 + threadIdx.x / 8;
+            cp_async16(bs + 8192 + threadIdx.x * 16,
+                       w_src + (size_t) w_cols * half + b * pitch + rb * kBR + (threadIdx.x % 8) * 16);
+        }
+    } else if constexpr (W4) {
         for (int i = threadIdx.x; i < kBR * (kB4Row / 4); i += kThreads) {
             const int row = i / (kB4Row / 4), w = i - row * (kB4Row / 4);
             cp_async4(bs + row * kB4Row + 4 * w,
@@ -283,7 +300,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     }
 }
 
-template <bool GATHER, bool SWIGLU, bool W4>
+template <bool GATHER, bool SWIGLU, bool W4, bool NeuronMajor = false>
 __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmArgs a) {
     constexpr int BT = W4 ? kBT4 : kBT;
     constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
@@ -360,14 +377,14 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
-            load_stage<GATHER, SWIGLU, W4>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
+            load_stage<GATHER, SWIGLU, W4, NeuronMajor>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
                                        w_src, row_bytes, rb, a.half);
         cp_commit();
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
         if (kt + NS - 1 < nkt)
-            load_stage<GATHER, SWIGLU, W4>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
+            load_stage<GATHER, SWIGLU, W4, NeuronMajor>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
         cp_commit();
         cp_wait<NS - 1>();
@@ -390,7 +407,12 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
                     unsigned v;
-                    if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
+                    if constexpr (NeuronMajor) {
+                        const uint8_t* scales = bs + 8192 + sr;
+                        v = scales[0] | (unsigned) scales[128] << 8 | (unsigned) scales[256] << 16 |
+                            (unsigned) scales[384] << 24;
+                        bp[r] = bs + warp_n * 16 + (sr & 15) + tig * 256;
+                    } else if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
                         const uint8_t* p = bs + sr * kB4Row;
                         bp[r] = p;
                         v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
@@ -411,10 +433,27 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     for (int mt = 0; mt < LiveMT; ++mt)
                         ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
                               smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
+                    [[maybe_unused]] unsigned pairs[4];
+                    if constexpr (NeuronMajor) {
+#if __CUDA_ARCH__ == 1210
+                        const unsigned addr = smem_addr(bs + (KS * 32 + lane) * 64 + (warp_n ^ ((lane >> 1) & 3)) * 16);
+                        asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];\n"
+                                     : "=r"(pairs[0]), "=r"(pairs[1]), "=r"(pairs[2]), "=r"(pairs[3]) : "r"(addr));
+#else
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const uint8_t* t = bp[i & 1] + (KS * 32 + (i / 2) * 16) * 64;
+                            pairs[i] = t[0] | (unsigned) t[64] << 8 | (unsigned) t[128] << 16 | (unsigned) t[192] << 24;
+                        }
+#endif
+                    }
 #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         unsigned b0, b1;
-                        if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
+                        if constexpr (NeuronMajor) {
+                            b0 = ((pairs[r & 1] >> ((r / 2) * 4)) & 0x0F0F0F0Fu) << 2;
+                            b1 = ((pairs[2 + (r & 1)] >> ((r / 2) * 4)) & 0x0F0F0F0Fu) << 2;
+                        } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
                             constexpr int kOff = (KS * kB4Block + 1) & 3;
                             const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
                             const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
@@ -754,7 +793,8 @@ void run(const Product& p, void* stream) {
             std::exit(1);
         }
         const dim3 wgrid((unsigned) (p.blocks * a.row_tiles));
-        if (p.ids) gemm_kernel<true, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+        if (p.neuron_major && !p.ids) gemm_kernel<false, false, true, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+        else if (p.ids) gemm_kernel<true, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
         else       gemm_kernel<false, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
     }
     else if (p.ids && p.swiglu)  gemm_kernel<true, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);

@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -37,6 +38,8 @@ struct TierExperts::Impl {
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
+    int zs_mode = 0;                       // 0 = off, 3 = in-place neuron-major MXFP4 W_down
+    unsigned long long* d_wt_tab = nullptr;// [n_layers][n_expert] device addresses of repacked W_down matrices
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
@@ -94,6 +97,7 @@ struct TierExperts::Impl {
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
+        if (d_wt_tab) cudaFree(d_wt_tab);
         if (d_tab) cudaFree(d_tab);
         if (log_done) cudaEventDestroy(log_done);
         if (d_log) cudaFree(d_log);
@@ -384,6 +388,32 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
+    if (p.all_on_card && g.n_latent == 768 && g.n_ff_exp == 4096) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 1;
+        const char* ze = std::getenv("MISTRAL5_ZEROSKIP_DOWN");
+        const std::string zm = ze ? ze : (is_sm121 ? "mx4" : "off");
+        // Only permanent homes can be repacked: a borrowed slot could be refilled in the pack's layout.
+        if (zm == "mx4" && is_sm121 && tier.main_card_homes() == p.n_expert && tier.peers().empty()) {
+            std::vector<unsigned long long> down(tab_n);
+            for (size_t i = 0; i < tab_n; ++i) down[i] = p.h_tab[i] + p.layout.down_off;
+            if (cudaMalloc(&p.d_wt_tab, tab_n * sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemcpy(p.d_wt_tab, down.data(), tab_n * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "mistral5: cannot set up the shared MXFP4 down table";
+                return nullptr;
+            }
+            try {
+                repack_mx4_down(p.d_tab, (int) tab_n, p.layout.down_off, nullptr);
+            } catch (const std::exception& e) {
+                err = std::string("mistral5: cannot repack MXFP4 down: ") + e.what();
+                return nullptr;
+            }
+            p.zs_mode = 3;
+            basalt::log::info("basalt mistral5", "MISTRAL5_ZEROSKIP_DOWN=mx4: shared %zu down matrices in place", tab_n);
+        }
+    }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.off = true;
     p.learn_layers = g.n_moe;
@@ -401,6 +431,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 bool TierExperts::off_card() const { return impl_->off && !impl_->all_on_card; }
 bool TierExperts::all_on_card() const { return impl_->all_on_card; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+int TierExperts::zeroskip_mode() const { return impl_->zs_mode; }
+const unsigned long long* TierExperts::wt_tab(int l) const { return impl_->d_wt_tab + (size_t) l * impl_->n_expert; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;

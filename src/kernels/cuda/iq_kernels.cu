@@ -595,6 +595,36 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 
 }  // namespace
 
+void native_expert_grouped_gu_only(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_tok, int64_t cap_groups,
+                                   int64_t cap_entries, const void* x_q8_1, void* scratch, void* stream,
+                                   int64_t grid_groups) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    cudaStream_t s = (cudaStream_t) stream;
+    const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+    float* gate = (float*) scratch;
+    float* up = (float*) ((uint8_t*) scratch + fa);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const bool v1 = g_grouped_v1;
+    const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8 &&
+                               (cap_groups >= 4 || cap_entries >= 4 * cap_groups);
+    int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
+    NativeExpertLayout Lh = L;
+    if (L.relu2_cap > 0.0f) {
+        Lh.n_ff = L.n_ff / 2;
+        Lh.gu_row = L.up_row;
+        Lh.up_off = L.up_off + (size_t) Lh.n_ff * L.up_row;
+    }
+    const dim3 ggu((unsigned) ((2 * Lh.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+    switch (L.gu_type) {
+#define GU_CASE_ONLY(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
+        GU_FMTS(GU_CASE_ONLY)
+#undef GU_CASE_ONLY
+        default: basalt::log::error("basalt", "native_expert_grouped_gu_only: gate/up type %d", L.gu_type); std::exit(1);
+    }
+    check("native_expert_grouped_gu_only");
+}
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
