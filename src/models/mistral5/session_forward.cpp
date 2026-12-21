@@ -161,6 +161,25 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
+        static const bool gdp_slice_on = [] {
+            const char* e = std::getenv("MISTRAL5_GDP_SLICE");
+            return !e || e[0] != '0';
+        }();
+        if (gdp_slice_on && rows > 128 && prompt_rows(rows)) {
+            for (int r0 = 0; r0 < rows; r0 += 128) {
+                const int n = std::min(128, rows - r0);
+                gdp_conv_prep(w.proj + (size_t) r0 * P, P, b.gdp.conv, cst, n, s, w.conv, nullptr,
+                              ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+                gdp_conv_commit(w.proj + (size_t) r0 * P, P, 0, cst, 1, n, s, stream_);
+                gdp_gram(w.conv, ab + (size_t) r0 * lab, lab, n, s, stream_);
+                gdp_scan_prompt(w.conv, ab + (size_t) r0 * lab, lab, st, st, n, s,
+                                w.go + (size_t) r0 * s.out_cols(), stream_);
+                gdp_gate_norm(w.go + (size_t) r0 * s.out_cols(), w.proj + (size_t) r0 * P + cc, P,
+                              b.gdp.norm, g_.rms_eps, n, s, w.gn + (size_t) r0 * s.out_cols(), nullptr, stream_);
+            }
+            mx8(w, b.gdp.out, w.gn, rows, w.upd, true);
+            return;
+        }
         gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
         gdp_gram(w.conv, ab, lab, rows, s, stream_);
