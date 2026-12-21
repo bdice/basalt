@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -600,6 +601,309 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
     check(Q8 ? "sdsa_attend_q8_1" : "sdsa_attend");
 }
 
+bool sdsa_opt_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MISTRAL5_SDSA_OPT");
+        if (e && e[0] == '0') return false;
+        int dev = 0, maj = 0, min = 0;
+        return cudaGetDevice(&dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
+__global__ void __launch_bounds__(256)
+idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
+                       const int32_t* __restrict__ pos, int rows, int top_k,
+                       const uint8_t* __restrict__ idx, int64_t cs,
+                       float* __restrict__ scores, int64_t ld, int tiles) {
+    bk::pdl_wait();
+    const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int64_t key0 = (int64_t) blockIdx.x * kScoreKeys * tiles;
+    __shared__ int64_t s_n;
+    if (threadIdx.x == 0) {
+        int64_t n = 0;
+        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[r0 + i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) uint32_t stage[2][128][36];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    auto fetch = [&](int buf, int64_t base) {
+#pragma unroll
+        for (int j = 0; j < 17; j++) {
+            const int flat = threadIdx.x + 256 * j, kk = flat / 33, col = flat % 33;
+            const int64_t i = base + kk;
+            if (flat < 4224) {
+                const uint8_t* p = idx + (size_t) min(i, s_n - 1) * cs + col * 4;
+                const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&stage[buf][kk][col]));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(addr), "l"(p), "r"(i < s_n ? 4 : 0) : "memory");
+            }
+            if (j == 15 || j == 16) asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+    };
+    fetch(0, key0);
+    for (int i = threadIdx.x; i < 4096; i += 256) {
+        const int ar = i / 32;
+        uint32_t w = 0;
+        if (r0 + ar / 4 < rows) {
+            const float4 v = reinterpret_cast<const float4*>(qf + (size_t) r0 * 512)[i];
+            w = (uint32_t) to_e4m3(v.x) | ((uint32_t) to_e4m3(v.y) << 8) |
+                ((uint32_t) to_e4m3(v.z) << 16) | ((uint32_t) to_e4m3(v.w) << 24);
+        }
+        stage[1][ar][i % 32] = w;
+    }
+    __syncthreads();
+    const int g = lane / 4, t = lane % 4, ar = ((warp % 4) * 8 + g) * 4, r = r0 + ar / 4;
+    const int64_t live = (r < rows && pos[r] >= top_k) ? (int64_t) pos[r] + 1 : 0;
+    uint32_t aq[2][4][4];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+#pragma unroll
+        for (int z = 0; z < 4; z++) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) aq[h][z][j] = stage[1][ar + h * 2 + (j & 1)][8 * z + 4 * (j >> 1) + t];
+        }
+    }
+    const float4 w = live ? reinterpret_cast<const float4*>(qw)[r] : make_float4(0, 0, 0, 0);
+    const int bank = (warp / 4) * 64;
+    for (int iter = 0; iter < tiles && key0 < s_n; ++iter, key0 += 128) {
+        const int b = iter & 1;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (iter + 1 < tiles && key0 + 128 < s_n) fetch(1 - b, key0 + 128);
+#pragma unroll 1
+        for (int jj = 0; jj < 8; jj += 4) {
+            float acc[4][2][4] = {};
+#pragma unroll
+            for (int z = 0; z < 4; z++) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const uint32_t* sk = stage[b][bank + (jj + j) * 8 + g];
+                    const uint32_t x = sk[z * 8 + t], y = sk[z * 8 + 4 + t];
+                    mma_e4m3(acc[j][0], aq[0][z], x, y);
+                    mma_e4m3(acc[j][1], aq[1][z], x, y);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const int kk = bank + (jj + j) * 8 + 2 * t + e;
+                    const float a = __fmul_rn(w.x, fmaxf(0.f, acc[j][0][e]));
+                    const float b1 = __fmul_rn(w.y, fmaxf(0.f, acc[j][0][2 + e]));
+                    const float c = __fmul_rn(w.z, fmaxf(0.f, acc[j][1][e]));
+                    const float d = __fmul_rn(w.w, fmaxf(0.f, acc[j][1][2 + e]));
+                    const float v = ((a + b1) + (c + d)) * __uint_as_float(stage[b][kk][32]);
+                    if (key0 + kk < live) scores[(size_t) r * ld + key0 + kk] = v;
+                }
+            }
+        }
+    }
+}
+
+constexpr int kTwoPassK = 2048;
+constexpr int kTwoPassCap = 6144;
+struct TwoPassLists {
+    uint2 hi[kTwoPassK], bin[kTwoPassCap];
+};
+
+__device__ int two_pass_lower(const uint2* a, int n, uint32_t key) {
+    int i = 0;
+    while (i < n) {
+        const int mid = (i + n) >> 1;
+        if (a[mid].x < key) i = mid + 1;
+        else n = mid;
+    }
+    return i;
+}
+
+__device__ __forceinline__ float4 two_pass_get4(const float* s, int64_t i, int64_t n) {
+    if (i + 3 < n && !((uintptr_t) s & 15u)) return *reinterpret_cast<const float4*>(s + i);
+    return make_float4(i < n ? s[i] : 0.f, i + 1 < n ? s[i + 1] : 0.f,
+                       i + 2 < n ? s[i + 2] : 0.f, i + 3 < n ? s[i + 3] : 0.f);
+}
+
+template <class Out>
+__device__ void two_pass_resume(TopRadixShared& sm, const float* __restrict__ s, int64_t n, uint32_t take, Out out) {
+    if (take == 0u) return;
+    const int tid = (int) threadIdx.x, lane = tid & 31;
+    const bool aligned16 = (((uintptr_t) s) & 15u) == 0u;
+    const float4* __restrict__ s4 = reinterpret_cast<const float4*>(s);
+    const int64_t n4 = n >> 2;
+    auto scan_hist = [&](uint32_t cur_mask, uint32_t cur_pre, int shift, uint32_t bmask) {
+        for (int64_t c0 = 0; c0 < n; c0 += 4 * kTopThreads) {
+            const int64_t i4 = (c0 >> 2) + tid, bidx = i4 << 2;
+            uint32_t ks[4] = {0u, 0u, 0u, 0u};
+            uint8_t vm = 0u;
+            if (aligned16 && i4 < n4) {
+                const float4 fv = s4[i4];
+                ks[0] = order_key(fv.x); ks[1] = order_key(fv.y); ks[2] = order_key(fv.z); ks[3] = order_key(fv.w);
+                vm = 0xFu;
+            } else {
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    if (bidx + q < n) { ks[q] = order_key(s[bidx + q]); vm |= (uint8_t) (1u << q); }
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const bool ok = (((vm >> q) & 1u) != 0u) && ((ks[q] & cur_mask) == cur_pre);
+                hist_add_warp(sm.hist, ok, ok ? ((ks[q] >> shift) & bmask) : 0u, lane);
+            }
+        }
+        __syncthreads();
+    };
+    uint32_t pre = sm.thr_bin << 21, mask = 0xFFE00000u, want = sm.need;
+    if (want < sm.eq_total) {
+        sm.hist[tid] = 0u;
+        sm.hist[tid + kTopThreads] = 0u;
+        __syncthreads();
+        scan_hist(mask, pre, 10, 0x7FFu);
+        find_thr_bin_2048(sm, want);
+        pre |= sm.thr_bin << 10;
+        mask |= 0x001FFC00u;
+        want = sm.need;
+    }
+    if (want < sm.eq_total) {
+        sm.hist[tid] = 0u;
+        __syncthreads();
+        scan_hist(mask, pre, 0, 0x3FFu);
+        find_thr_bin_1024(sm, want);
+        pre |= sm.thr_bin;
+        mask = 0xFFFFFFFFu;
+        want = sm.need;
+    }
+    int ties_taken = 0, out_base = 0;
+    for (int64_t c0 = 0; c0 < n; c0 += 4 * kTopThreads) {
+        const int64_t i4 = (c0 >> 2) + tid, bidx = i4 << 2;
+        uint32_t ks[4] = {0u, 0u, 0u, 0u};
+        uint8_t vm = 0u;
+        if (aligned16 && i4 < n4) {
+            const float4 fv = s4[i4];
+            ks[0] = order_key(fv.x); ks[1] = order_key(fv.y); ks[2] = order_key(fv.z); ks[3] = order_key(fv.w);
+            vm = 0xFu;
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+                if (bidx + q < n) { ks[q] = order_key(s[bidx + q]); vm |= (uint8_t) (1u << q); }
+        }
+        emit_4x_ordered(sm, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
+    }
+}
+
+template <bool Gather>
+__device__ void two_pass_sweep(const float* s, int64_t n, TopRadixShared& sm, TwoPassLists& l, uint32_t cut) {
+    const int t = threadIdx.x, first = t * 4;
+    float4 pre = two_pass_get4(s, first, n);
+    int base = 0;
+    for (int64_t j = 0; j < n; j += 4096) {
+        const int64_t i = j + first;
+        const float4 f = pre;
+        if (j + 4096 < n) pre = two_pass_get4(s, i + 4096, n);
+        const uint32_t keys[4] = {order_key(f.x), order_key(f.y), order_key(f.z), order_key(f.w)};
+        int count = 0;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const uint32_t b = keys[k] >> 21;
+            if constexpr (Gather) count += (i + k < n) ? (b > cut ? 1 : b == cut ? 65536 : 0) : 0;
+            else if (i + k < n) atomicAdd(sm.hist + b, 1u);
+        }
+        if constexpr (Gather) {
+            int total = 0;
+            const int rank = base + block_excl_scan(sm.wsum, count, total);
+            int x = rank & 65535, y = rank >> 16;
+#pragma unroll
+            for (int k = 0; k < 4; k++)
+                if (i + k < n) {
+                    const uint2 item = make_uint2((uint32_t) (i + k), keys[k]);
+                    if ((keys[k] >> 21) > cut) l.hi[x++] = item;
+                    else if ((keys[k] >> 21) == cut) l.bin[y++] = item;
+                }
+            base += total;
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(1024)
+idx_topk_twopass_kernel(const float* __restrict__ scores, int64_t ld, const int32_t* __restrict__ pos,
+                        int chunk, int chunks, uint64_t* __restrict__ cand, int* __restrict__ cnt,
+                        int32_t* __restrict__ ids) {
+    bk::pdl_wait();
+    __shared__ TopRadixShared sm;
+    extern __shared__ TwoPassLists scratch[];
+    TwoPassLists& l = *scratch;
+    const int r = blockIdx.y, c = blockIdx.x, t = threadIdx.x;
+    const int64_t off = (int64_t) chunk * c;
+    if ((int64_t) pos[r] < kTwoPassK || off > (int64_t) pos[r]) return;
+    const int64_t n = min((int64_t) chunk, (int64_t) pos[r] + 1 - off);
+    auto emit = [&](int rank, int64_t i, uint32_t key) {
+        if (chunks > 1) cand[((size_t) r * chunks + c) * kTwoPassK + rank] = ((uint64_t) key << 32) | (uint32_t) (off + i);
+        else ids[(size_t) r * kTwoPassK + rank] = (int32_t) i;
+    };
+    const float* s = scores + (size_t) r * ld + off;
+    if (chunks > 1 && t == 0) cnt[(size_t) r * chunks + c] = (int) min((int64_t) kTwoPassK, n);
+    if (n <= kTwoPassK) {
+        for (int64_t i = t; i < n; i += 1024) emit((int) i, i, order_key(s[i]));
+        return;
+    }
+    sm.hist[t] = 0u;
+    sm.hist[t + 1024] = 0u;
+    __syncthreads();
+    two_pass_sweep<false>(s, n, sm, l, 0u);
+    find_thr_bin_2048(sm, kTwoPassK);
+    const uint32_t bin = sm.thr_bin;
+    const int m = (int) sm.eq_total, take = (int) sm.need, nh = kTwoPassK - take;
+    if (m > kTwoPassCap) {
+        two_pass_resume(sm, s, n, kTwoPassK, emit);
+        return;
+    }
+    two_pass_sweep<true>(s, n, sm, l, bin);
+    uint32_t prefix = bin << 21, mask = 0xFFE00000u, need = (uint32_t) take;
+    for (int shift = 10; shift >= 0; shift -= 10) {
+        if (need == sm.eq_total) break;
+        __syncthreads();
+        sm.hist[t] = 0u;
+        sm.hist[t + 1024] = 0u;
+        __syncthreads();
+        for (int i = t; i < m; i += 1024) {
+            const uint32_t key = l.bin[i].y;
+            if ((key & mask) == prefix) atomicAdd(&sm.hist[(key >> shift) & (shift ? 2047u : 1023u)], 1u);
+        }
+        __syncthreads();
+        if (shift) find_thr_bin_2048(sm, need);
+        else find_thr_bin_1024(sm, need);
+        need = sm.need;
+        prefix |= sm.thr_bin << shift;
+        mask = ~0u << shift;
+    }
+    int ties = 0, kept = 0;
+    for (int i = 0; i < m; i += 1024) {
+        const uint2 item = (i + t < m) ? l.bin[i + t] : make_uint2(0u, 0u);
+        const bool eq = (i + t < m) && ((item.y & mask) == prefix);
+        int total = 0;
+        const int rank = block_excl_scan(sm.wt, eq ? 1 : 0, total);
+        const bool live = (i + t < m) && (((item.y & mask) > prefix) || (eq && ties + rank < (int) need));
+        ties += total;
+        const int dst = block_excl_scan(sm.wsum, live ? 1 : 0, total);
+        if (live) l.bin[kept + dst] = item;
+        kept += total;
+        __syncthreads();
+    }
+    for (int i = t; i < kTwoPassK; i += 1024) {
+        const bool hi = i < nh;
+        const uint2 v = hi ? l.hi[i] : l.bin[i - nh];
+        const int rank = (hi ? i : i - nh) + two_pass_lower(hi ? l.bin : l.hi, hi ? take : nh, v.x);
+        emit(rank, v.x, v.y);
+    }
+}
+
 }  // namespace
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
@@ -630,6 +934,13 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                         (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
         bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
                        scores, ld);
+    } else if (sdsa_opt_enabled() && top_k == kTwoPassK && (cs & 3) == 0) {
+        const int tiles = max_keys <= 65536 ? 8 : (max_keys <= 131072 ? 2 : 1);
+        const int64_t width = (int64_t) kScoreKeys * tiles;
+        const dim3 grid((unsigned) ((max_keys + width - 1) / width),
+                        (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+        bk::launch_pdl(idx_scores_tile_kernel, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld,
+                       tiles);
     } else {
         const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
                         (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
@@ -655,6 +966,60 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
               void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     const cudaStream_t st = (cudaStream_t) stream;
+    if (sdsa_opt_enabled() && top_k == kTwoPassK && max_keys > 8192) {
+        static bool tp_attr = false;
+        if (!tp_attr) {
+            cudaFuncSetAttribute(idx_topk_twopass_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(TwoPassLists));
+            tp_attr = true;
+        }
+        int chunks = 1;
+        if (scratch && max_keys > 32768) {
+            if (rows <= 8) {
+                if (max_keys <= 65536) chunks = 4;
+                else if (rows <= 4 && max_keys <= 131072) chunks = 4;
+                else if (rows == 1) chunks = 8;
+                else if (rows <= 4) chunks = 4;
+                else chunks = top_chunks(rows, top_k, max_keys, st);
+                chunks = std::min(chunks, top_chunks(rows, top_k, max_keys, st));
+            } else {
+                chunks = top_chunks(rows, top_k, max_keys, st);
+            }
+        }
+        if (chunks < 2) {
+            bk::launch_pdl(idx_topk_twopass_kernel, dim3(1, (unsigned) rows), dim3(kTopThreads), sizeof(TwoPassLists), st,
+                           scores, ld, pos, (int) max_keys, 1, nullptr, nullptr, sel);
+            check("idx_topk");
+            return;
+        }
+        const int chunk = (int) ((((max_keys + chunks - 1) / chunks) + 1023) / 1024 * 1024);
+        if (chunk >= top_k) {
+            auto* cand = static_cast<uint64_t*>(scratch);
+            auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
+            const dim3 cgrid((unsigned) chunks, (unsigned) rows);
+            if (chunk <= 8192) {
+                bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
+                               chunks, cand, count);
+            } else {
+                bk::launch_pdl(idx_topk_twopass_kernel, cgrid, dim3(kTopThreads), sizeof(TwoPassLists), st, scores, ld, pos,
+                               chunk, chunks, cand, count, nullptr);
+            }
+            if (chunks > kTopMergeFan) {
+                const int groups = (chunks + kTopMergeFan - 1) / kTopMergeFan;
+                const size_t listed = ((size_t) rows * chunks * (top_k * sizeof(uint64_t) + sizeof(int)) + 255) & ~(size_t) 255;
+                auto* gcand = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch) + listed);
+                auto* gcount = reinterpret_cast<int*>(gcand + (size_t) rows * groups * top_k);
+                bk::launch_pdl(idx_topk_group_kernel, dim3((unsigned) groups, (unsigned) rows), dim3(kTopThreads), 0, st, pos,
+                               top_k, chunk, chunks, groups, (const uint64_t*) cand, (const int*) count, gcand, gcount);
+                bk::launch_pdl(idx_topk_merge_groups_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, groups,
+                               (const uint64_t*) gcand, (const int*) gcount, sel);
+            } else {
+                bk::launch_pdl(idx_topk_merge_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, chunks,
+                               (const uint64_t*) cand, (const int*) count, sel);
+            }
+            check("idx_topk");
+            return;
+        }
+    }
     const int chunks = top_chunks(rows, top_k, max_keys, st);
     const int chunk = chunks >= 2 ? (int) ((((max_keys + chunks - 1) / chunks) + 1023) / 1024 * 1024) : 0;
     if (chunks < 2 || !scratch || chunk < top_k) {
