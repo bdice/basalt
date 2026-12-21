@@ -59,7 +59,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, use_vhead);
         } else {
-            const uint64_t key = ((use_vhead ? 1ull : 0ull) << 56) | ((uint64_t) keys << 17) |
+            const uint64_t key = ((uint64_t) gs_parity_ << 57) | ((use_vhead ? 1ull : 0ull) << 56) | ((uint64_t) keys << 17) |
                                  ((uint64_t) ex->all_on_card() << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {

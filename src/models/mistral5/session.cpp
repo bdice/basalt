@@ -421,8 +421,17 @@ bool Session::settle(int64_t pos, std::string& err) {
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+    static const bool state_swap_on = [] {
+        const char* e = std::getenv("MISTRAL5_STATE_SWAP");
+        return !e || e[0] != '0';
+    }();
     if (n == win_rows_) {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        if (state_swap_on) {
+            std::swap(gs_, gs_win_);
+            gs_parity_ ^= 1;
+        } else {
+            cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        }
     } else {
         for (const BlockWeights& b : m_.blocks())
             if (b.b.kind == Kind::Gdp)
