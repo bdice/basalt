@@ -212,6 +212,30 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+        static const bool e6_on = [] {
+            const char* e = std::getenv("MISTRAL5_E6");
+            if (e && e[0] == '0') return false;
+            int dev = 0, maj = 0, min = 0;
+            return cudaGetDevice(&dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        if (e6_on && !use_q8 && nrows > pass && row0 == 0 && w.pass > pass) {
+            const int limit = std::min(nrows, w.pass);
+            for (int start = 0; start < nrows; start += limit) {
+                const int count = std::min(nrows - start, limit);
+                for (int r = 0; r < count; r += pass) {
+                    const int n = std::min(pass, count - r), i = start + r;
+                    idx_scores(w.qf + (size_t) i * H * g_.idx_dim, w.qw + (size_t) i * H, pos + i, n, H, g_.top_k, sc,
+                               kb, w.scores, kb, stream_);
+                    idx_topk(w.scores, kb, pos + i, n, g_.top_k, kb, w.sel + (size_t) r * g_.top_k, w.top_scr, stream_);
+                }
+                sdsa_attend_rows(w.proj + (size_t) start * ld, ld, pos + start, w.sel, count, g_.n_head, g_.top_k,
+                                 scale, sc, w.att + (size_t) start * qd, stream_);
+            }
+            return;
+        }
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
             const int n = std::min(pass, row0 + nrows - r0);
             idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
