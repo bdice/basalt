@@ -13,9 +13,11 @@
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
 
+#include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -99,7 +101,7 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
 /// WPB is 8 (4 chains/warp), 16 (2 chains/warp), or 32 (1 chain/warp); RPB is 8 or 16 rows/block.
 /// BF16_U4 uses 16-byte cache-streaming loads for BF16. GATHER: the block's rows are w_base's rows gather[row0 + i]
 /// (written at row0 + i as before), each the bits it has in place.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false>
+template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, bool SMEM = false>
 __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
                                               int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
@@ -114,8 +116,8 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
     const int wp_lo = wp & 7, wp_hi = wp >> 3;
     const int nb = n_in / 32;
     const int64_t rb = row_bytes<TY>(n_in);
-    const uint8_t* wra = w_base + (int64_t) (GATHER ? gather[row0 + g] : row0 + g) * rb;
-    const uint8_t* wrb = GATHER ? w_base + (int64_t) gather[row0 + 8 + g] * rb : wra + 8 * rb;
+    const uint8_t* wra = w_base + (int64_t) (SMEM ? g : (GATHER ? gather[row0 + g] : row0 + g)) * rb;
+    const uint8_t* wrb = SMEM ? (wra + 8 * rb) : (GATHER ? w_base + (int64_t) gather[row0 + 8 + g] * rb : wra + 8 * rb);
     // the thread's activation columns: B fragment column 8 ct + g, C fragment columns 8 ct + 2 t and the next
     const uint32_t* xg[CT];
     const uint32_t* x0[CT];
@@ -140,24 +142,24 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
         if constexpr (TY == 46) {
             const uint8_t* ba = wra + (u >> 2) * kMxBlock;
             const uint8_t* qa = ba + 4 + 32 * (u & 3) + 4 * t;
-            const uint32_t wa0 = ld_mx_u32<WPB>(qa);
-            const uint32_t wa1 = ld_mx_u32<WPB>(qa + 16);
+            const uint32_t wa0 = SMEM ? *reinterpret_cast<const uint32_t*>(qa) : ld_mx_u32<WPB>(qa);
+            const uint32_t wa1 = SMEM ? *reinterpret_cast<const uint32_t*>(qa + 16) : ld_mx_u32<WPB>(qa + 16);
             a0[0] = mxmma::e4m3x2_half2(wa0);
             a0[2] = mxmma::e4m3x2_half2(wa0 >> 16);
             a1[0] = mxmma::e4m3x2_half2(wa1);
             a1[2] = mxmma::e4m3x2_half2(wa1 >> 16);
             // Keep the 4-byte UE8M0 header on read-only L1 (__ldg): 4 warps share each superblock's header.
-            dwa = mxmma::ue8m0_f32(__ldg(ba + (u & 3)));
+            dwa = mxmma::ue8m0_f32(SMEM ? *(ba + (u & 3)) : __ldg(ba + (u & 3)));
             if constexpr (RPB == 16) {
                 const uint8_t* bb = wrb + (u >> 2) * kMxBlock;
                 const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
-                const uint32_t wb0 = ld_mx_u32<WPB>(qb);
-                const uint32_t wb1 = ld_mx_u32<WPB>(qb + 16);
+                const uint32_t wb0 = SMEM ? *reinterpret_cast<const uint32_t*>(qb) : ld_mx_u32<WPB>(qb);
+                const uint32_t wb1 = SMEM ? *reinterpret_cast<const uint32_t*>(qb + 16) : ld_mx_u32<WPB>(qb + 16);
                 a0[1] = mxmma::e4m3x2_half2(wb0);
                 a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
                 a1[1] = mxmma::e4m3x2_half2(wb1);
                 a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
-                dwb = mxmma::ue8m0_f32(__ldg(bb + (u & 3)));
+                dwb = mxmma::ue8m0_f32(SMEM ? *(bb + (u & 3)) : __ldg(bb + (u & 3)));
             } else {
                 a0[1] = 0u; a0[3] = 0u;
                 a1[1] = 0u; a1[3] = 0u;
@@ -300,6 +302,25 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
                                              s_part);
 }
 
+template <int WPB>
+__global__ void __launch_bounds__(32 * WPB) mx_mmvq_staged_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                                                  float* __restrict__ Y, int n_in, int n_out, int ncols) {
+    extern __shared__ uint4 s_w[];
+    __shared__ float s_part[8 * 16 * (WPB + 1)];
+    pdl_launch_dependents();
+    const int vecs = (n_in / 128) * kMxBlock;   // 16 rows * (n_in / 128) * 132 B / 16 B
+    const uint4* src = reinterpret_cast<const uint4*>(W) + (size_t) blockIdx.x * vecs;
+    for (int i = threadIdx.x; i < vecs; i += 32 * WPB) __pipeline_memcpy_async(s_w + i, src + i, 16);
+    __pipeline_commit();
+    pdl_wait();
+    __pipeline_wait_prior(0);
+    __syncthreads();
+    const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
+    mx_mmvq_stage<46, 1, WPB, false, 16, false, true>(
+        reinterpret_cast<const uint8_t*>(s_w), X, Y + (int64_t) blockIdx.x * 16, n_in, ncols, x_col_words,
+        (int64_t) n_out, 0, 0, (int) threadIdx.x, s_part);
+}
+
 /// Two equal-shape matrices sharing one Q8_1 input: blockIdx.y selects matrix 0 or 1, blockIdx.z the column tile.
 template <int TY, int CT, int WPB, int RPB = 16>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_pair_kernel(
@@ -381,7 +402,29 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
         const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
         if (ct == 1) {
-            if (narrow_32w) {
+            static const bool stage_on = [] {
+                const char* e = std::getenv("MISTRAL5_MX8_STAGE");
+                if (e && e[0] == '0') return false;
+                int dev = 0, maj = 0, min = 0;
+                return cudaGetDevice(&dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                       maj == 12 && min == 1;
+            }();
+            const int smem = 16 * (n_in / 128) * kMxBlock;
+            if (stage_on && y_tiles == 1 && (reinterpret_cast<uintptr_t>(w) & 15) == 0 && smem <= 67584) {
+                static bool attr_set = false;
+                if (!attr_set) {
+                    cudaFuncSetAttribute(mx_mmvq_staged_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 67584);
+                    cudaFuncSetAttribute(mx_mmvq_staged_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 67584);
+                    attr_set = true;
+                }
+                if (n_in <= 768) {
+                    launch_pdl(mx_mmvq_staged_kernel<8>, grid, dim3(256), smem, s, w, x, y, n_in, n_out, ncols);
+                } else {
+                    launch_pdl(mx_mmvq_staged_kernel<16>, grid, dim3(512), smem, s, w, x, y, n_in, n_out, ncols);
+                }
+            } else if (narrow_32w) {
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
             } else if (wide_32w) {
