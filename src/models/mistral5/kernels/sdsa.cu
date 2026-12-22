@@ -936,7 +936,7 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
         bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
                        scores, ld);
     } else if (sdsa_opt_enabled() && top_k == kTwoPassK && (cs & 3) == 0) {
-        const int tiles = max_keys <= 65536 ? 8 : (max_keys <= 131072 ? 2 : 1);
+        const int tiles = max_keys <= 65536 ? 8 : 16;
         const int64_t width = (int64_t) kScoreKeys * tiles;
         const dim3 grid((unsigned) ((rows + kScoreRows - 1) / kScoreRows),
                         (unsigned) ((max_keys + width - 1) / width));
