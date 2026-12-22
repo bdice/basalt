@@ -620,8 +620,9 @@ idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ q
                        const uint8_t* __restrict__ idx, int64_t cs,
                        float* __restrict__ scores, int64_t ld, int tiles) {
     bk::pdl_wait();
-    const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    int64_t key0 = (int64_t) blockIdx.x * kScoreKeys * tiles;
+    // Row groups on blockIdx.x so concurrent CTAs share each idx key tile in L2 before advancing key0.
+    const int r0 = blockIdx.x * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int64_t key0 = (int64_t) blockIdx.y * kScoreKeys * tiles;
     __shared__ int64_t s_n;
     if (threadIdx.x == 0) {
         int64_t n = 0;
@@ -700,7 +701,7 @@ idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ q
                     const float c = __fmul_rn(w.z, fmaxf(0.f, acc[j][1][e]));
                     const float d = __fmul_rn(w.w, fmaxf(0.f, acc[j][1][2 + e]));
                     const float v = ((a + b1) + (c + d)) * __uint_as_float(stage[b][kk][32]);
-                    if (key0 + kk < live) scores[(size_t) r * ld + key0 + kk] = v;
+                    if (key0 + kk < live) __stcs(&scores[(size_t) r * ld + key0 + kk], v);
                 }
             }
         }
@@ -937,8 +938,8 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     } else if (sdsa_opt_enabled() && top_k == kTwoPassK && (cs & 3) == 0) {
         const int tiles = max_keys <= 65536 ? 8 : (max_keys <= 131072 ? 2 : 1);
         const int64_t width = (int64_t) kScoreKeys * tiles;
-        const dim3 grid((unsigned) ((max_keys + width - 1) / width),
-                        (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+        const dim3 grid((unsigned) ((rows + kScoreRows - 1) / kScoreRows),
+                        (unsigned) ((max_keys + width - 1) / width));
         bk::launch_pdl(idx_scores_tile_kernel, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld,
                        tiles);
     } else {
