@@ -554,6 +554,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         // the block's amax over those lanes, then each lane's codes, and lane 0 of the group the scale (the same
         // codes and scale as relu2 followed by quantize_tokens).
         const float cap = a.relu2_cap;
+        const float inv_cap = 1.0f / cap;
         const int64_t F = (int64_t) a.row_tiles * kBR;
         const int blk = rb * (kBR / 32) + warp_n;
 #pragma unroll
@@ -572,13 +573,17 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 for (int r = 0; r < 4; ++r)
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
-                        const float c = fmaxf(cap * tanhf(acc[mt][r][2 * h + e] / cap), 0.0f);
-                        v[2 * r + e] = c * c;
-                        amax = fmaxf(amax, v[2 * r + e]);
+                        const float x = acc[mt][r][2 * h + e];
+                        if (x > 0.0f) {
+                            const float c = cap * tanhf(x * inv_cap);
+                            v[2 * r + e] = c * c;
+                            amax = fmaxf(amax, v[2 * r + e]);
+                        } else {
+                            v[2 * r + e] = 0.0f;
+                        }
                     }
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                if (!row_live) continue;
                 uint8_t sb = 0u;
                 float inv = 0.0f;
                 if (amax > 0.0f) {
@@ -588,12 +593,24 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     sb = (uint8_t) (e + 127);
                     inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
                 }
+                // Transpose 4x uint16_t across tig=0..3 via 3 XOR shuffles so each 4-lane group emits one coalesced 32B sector.
+                uint32_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+                if (amax > 0.0f) {
+                    p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v[0] * inv, v[1] * inv), __NV_SATFINITE, __NV_E4M3);
+                    p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v[2] * inv, v[3] * inv), __NV_SATFINITE, __NV_E4M3);
+                    p2 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v[4] * inv, v[5] * inv), __NV_SATFINITE, __NV_E4M3);
+                    p3 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v[6] * inv, v[7] * inv), __NV_SATFINITE, __NV_E4M3);
+                }
+                const uint32_t a0 = (tig & 1) ? p1 : p0, b0 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? p0 : p1, 1);
+                const uint32_t c0 = (tig & 1) ? p3 : p2, d0 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? p2 : p3, 1);
+                const uint32_t lo32 = (tig & 1) ? (b0 | (a0 << 16)) : (a0 | (b0 << 16));
+                const uint32_t hi32 = (tig & 1) ? (d0 | (c0 << 16)) : (c0 | (d0 << 16));
+                const uint32_t x0 = (tig & 2) ? hi32 : lo32;
+                const uint32_t y0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? lo32 : hi32, 2);
+                if (!row_live) continue;
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
-                uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
-#pragma unroll
-                for (int r = 0; r < 4; ++r)
-                    *reinterpret_cast<uint16_t*>(row + r * 8) = (uint16_t) __nv_cvt_float2_to_fp8x2(
-                        make_float2(v[2 * r] * inv, v[2 * r + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                uint8_t* row_base = a.mx_codes + out_row * F + rb * kBR + warp_n * 32;
+                *reinterpret_cast<uint2*>(row_base + tig * 8) = (tig & 2) ? make_uint2(y0, x0) : make_uint2(x0, y0);
                 if (tig == 0) a.mx_scales[out_row * (F >> 5) + blk] = sb;
             }
         }
@@ -800,7 +817,7 @@ void run(const Product& p, void* stream) {
     a.swizzle_n = 0;
     a.swizzle_blocks = 0;
     if (swiz_on && !p.w_mxfp4 && p.n == 1 && p.blocks >= 4 && a.row_tiles >= 16) {
-        a.swizzle_n = (a.w_cols >= 8192) ? 4 : 8;
+        a.swizzle_n = 8;
         a.swizzle_blocks = p.blocks;
     }
     a.gate_softcap = p.gate_softcap;
