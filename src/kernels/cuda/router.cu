@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 
@@ -183,6 +184,58 @@ router_logits_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gat
     __shared__ float red[MT][kLogitThreads / 32][32];
     router_logits_xreg_stage<W, NV, MT>(x, gate, n_embd, n_expert, n_tokens, e_per_block, (int) blockIdx.x,
                                         (int) blockIdx.y, logits, red);
+}
+
+// Decode-width x-in-registers router for n_embd == 3072 (3 x 256 float4s), G gate rows per block, PDL-aware,
+// bit-exact with router_logits_row.
+template <typename W, int G, int MT>
+__global__ void __launch_bounds__(kLogitThreads)
+router_logits_3072_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_expert, int n_tokens,
+                               float* __restrict__ logits) {
+    constexpr int n_embd = 3072;
+    __shared__ float red[MT][kLogitThreads / 32][G];
+    const int r0 = (int) blockIdx.x * G, t0 = (int) blockIdx.y * MT, nt = min(MT, n_tokens - t0);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    pdl_wait();
+    pdl_launch_dependents();
+    float4 xv[MT][3];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        if (t < nt) {
+            const float4* xr = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * n_embd);
+            xv[t][0] = xr[tid];
+            xv[t][1] = xr[tid + kLogitThreads];
+            xv[t][2] = xr[tid + 2 * kLogitThreads];
+        } else {
+            xv[t][0] = xv[t][1] = xv[t][2] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+#pragma unroll 1
+    for (int g = 0; g < G; ++g) {
+        const W* gr = gate + (size_t) (r0 + g) * n_embd;
+        const float4 w0 = load_w4(gr, tid);
+        const float4 w1 = load_w4(gr, tid + kLogitThreads);
+        const float4 w2 = load_w4(gr, tid + 2 * kLogitThreads);
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            float a = 0.f;
+            a = fmaf(w0.x, xv[t][0].x, a); a = fmaf(w0.y, xv[t][0].y, a);
+            a = fmaf(w0.z, xv[t][0].z, a); a = fmaf(w0.w, xv[t][0].w, a);
+            a = fmaf(w1.x, xv[t][1].x, a); a = fmaf(w1.y, xv[t][1].y, a);
+            a = fmaf(w1.z, xv[t][1].z, a); a = fmaf(w1.w, xv[t][1].w, a);
+            a = fmaf(w2.x, xv[t][2].x, a); a = fmaf(w2.y, xv[t][2].y, a);
+            a = fmaf(w2.z, xv[t][2].z, a); a = fmaf(w2.w, xv[t][2].w, a);
+            const float sum = warp_sum(a);
+            if (lane == 0) red[t][warp][g] = sum;
+        }
+    }
+    __syncthreads();
+    if (warp < nt && lane < G) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < kLogitThreads / 32; ++i) s += red[warp][i][lane];
+        logits[(size_t) (t0 + warp) * n_expert + r0 + lane] = s;
+    }
 }
 
 __device__ __forceinline__ float sqrt_softplus(float x) {
@@ -486,6 +539,27 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
             }
             if (rows2_2304) {
                 launch_pdl(router_logits_2304_kernel<2>, dim3(a.n_expert / 2, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
+                           x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+                continue;
+            }
+        }
+        static const bool router_xreg_on = [] {
+            const char* e = std::getenv("MISTRAL5_ROUTER_XREG");
+            if (e && e[0] == '0') return false;
+            int d = 0, maj = 0, min = 0;
+            return cudaGetDevice(&d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        if (router_xreg_on && a.n_embd == 3072 && a.n_expert % 16 == 0) {
+            if (nt == 4) {
+                launch_pdl(router_logits_3072_xreg_kernel<W, 16, 4>, dim3(a.n_expert / 16, 1), dim3(kLogitThreads), 0, st,
+                           x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+                continue;
+            }
+            if (nt >= 6 && nt <= 8) {
+                launch_pdl(router_logits_3072_xreg_kernel<W, 16, 8>, dim3(a.n_expert / 16, 1), dim3(kLogitThreads), 0, st,
                            x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
                 continue;
             }
