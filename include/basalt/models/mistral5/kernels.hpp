@@ -40,6 +40,9 @@ struct StreamRead {
     const float* norm = nullptr;
     float* out = nullptr;
     void* out_q = nullptr;
+    uint16_t* out_bf16 = nullptr;
+    uint8_t* out_mx_codes = nullptr;
+    uint8_t* out_mx_scales = nullptr;
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -56,6 +59,9 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Same as latent_combine, emitting BF16 rows directly (eliminates FP32 round-trip + separate to_bf16 pass in prefill).
+void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
+                         uint16_t* out_bf16, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
@@ -207,6 +213,9 @@ void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* s
 /// apart. With `yq`, also y's q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of y).
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* yq, void* stream);
+/// Same as gdp_gate_norm, emitting MXFP8 (codes, scales) directly into prefill activation planes (bit-exact with quantize_tokens).
+void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                         uint8_t* codes, uint8_t* scales, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 

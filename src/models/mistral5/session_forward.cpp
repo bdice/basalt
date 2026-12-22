@@ -133,16 +133,29 @@ void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, 
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
+namespace {
+bool prefill_fuse_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MISTRAL5_PREFILL_FUSE");
+        return !e || e[0] != '0';
+    }();
+    return on;
+}
+}  // namespace
+
 void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
-    mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
+    const bool preq = prompt_rows(rows) && xq && prompt_ != nullptr;
+    if (preq) prompt_->mx8_preq(b.gdp.in, rows, w.proj, stream_);
+    else mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
-    bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
+    if (preq) prompt_->bf16_preq(b.gdp.ab.w, abw, E, rows, ab, lab, stream_);
+    else bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -166,6 +179,24 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             return !e || e[0] != '0';
         }();
         if (gdp_slice_on && rows > 128 && prompt_rows(rows)) {
+            if (prefill_fuse_enabled() && prompt_ != nullptr) {
+                const int64_t oc = s.out_cols();
+                uint8_t* xq_c = prompt_->xq_codes();
+                uint8_t* xq_s = prompt_->xq_scales(rows, (int) oc);
+                for (int r0 = 0; r0 < rows; r0 += 128) {
+                    const int n = std::min(128, rows - r0);
+                    gdp_conv_prep(w.proj + (size_t) r0 * P, P, b.gdp.conv, cst, n, s, w.conv, nullptr,
+                                  ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+                    gdp_conv_commit(w.proj + (size_t) r0 * P, P, 0, cst, 1, n, s, stream_);
+                    gdp_gram(w.conv, ab + (size_t) r0 * lab, lab, n, s, stream_);
+                    // Keep the 128-row scan output (3 MiB) in w.go[0..] so it stays L2-resident into gdp_gate_norm_mxfp8.
+                    gdp_scan_prompt(w.conv, ab + (size_t) r0 * lab, lab, st, st, n, s, w.go, stream_);
+                    gdp_gate_norm_mxfp8(w.go, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                                        xq_c + (size_t) r0 * oc, xq_s + (size_t) r0 * (oc >> 5), stream_);
+                }
+                prompt_->mx8_preq(b.gdp.out, rows, w.upd, stream_);
+                return;
+            }
             for (int r0 = 0; r0 < rows; r0 += 128) {
                 const int n = std::min(128, rows - r0);
                 gdp_conv_prep(w.proj + (size_t) r0 * P, P, b.gdp.conv, cst, n, s, w.conv, nullptr,
@@ -201,8 +232,11 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, s.qkv, x, rows, w.proj, !xq);
-    bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
+    const bool preq = prompt_rows(rows) && xq && prompt_ != nullptr;
+    if (preq) prompt_->mx8_preq(s.qkv, rows, w.proj, stream_);
+    else mx8(w, s.qkv, x, rows, w.proj, !xq);
+    if (preq) prompt_->bf16_preq(s.idx_kw.w, kwr, E, rows, w.kw, kwr, stream_);
+    else bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
         mx8(w, s.idx_q, w.xln, rows, w.iq);
@@ -408,7 +442,8 @@ void Session::glu(Work& w, float* h, int64_t n) {
 
 void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq) {
     if (prompt_rows(rows)) {
-        prompt_->mlp(mw.sh_up, mw.sh_down, x, rows, out, stream_);
+        if (xq && prompt_ != nullptr) prompt_->mlp_preq(mw.sh_up, mw.sh_down, rows, out, stream_);
+        else prompt_->mlp(mw.sh_up, mw.sh_down, x, rows, out, stream_);
         return;
     }
     mx8(w, mw.sh_up, x, rows, w.ffh, !xq);
@@ -431,6 +466,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }();
     const bool fork = !prompt_rows(rows);
     const bool prompt_fork = prompt_overlap && prompt_rows(rows) && prompt_ != nullptr && prompt_->aux_ready();
+    const bool pfuse = prefill_fuse_enabled() && prompt_rows(rows) && prompt_ != nullptr;
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
@@ -445,20 +481,37 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     for (size_t bi = first; bi < end; ++bi) {
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
-            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
-            if (prompt_rows(rows)) {
-                prompt_->mlp(b.up, b.down, w.xf, rows, w.upd, stream_);
+            if (pfuse) {
+                step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, prompt_->xq_codes(), prompt_->xq_scales(rows, E)},
+                     {}, 1);
+                prompt_->mlp_preq(b.up, b.down, rows, w.upd, stream_);
             } else {
-                mx8(w, b.up, w.xf, rows, w.ffh, !xq);
-                glu(w, w.ffh, (int64_t) rows * b.up.rows);
-                mx8(w, b.down, w.ffh, rows, w.upd, false);
+                step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+                if (prompt_rows(rows)) {
+                    prompt_->mlp(b.up, b.down, w.xf, rows, w.upd, stream_);
+                } else {
+                    mx8(w, b.up, w.xf, rows, w.ffh, !xq);
+                    glu(w, w.ffh, (int64_t) rows * b.up.rows);
+                    mx8(w, b.down, w.ffh, rows, w.upd, false);
+                }
             }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
+        const bool mixer_preq = pfuse;
         if (b.moe.layer >= 0) {
             void* lat_xq = (!prompt_rows(rows) && b.moe.lat_down.mx8.w) ? w.lat_xq : nullptr;
-            step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
+            if (pfuse) {
+                // GDP only reads MXFP8 (xq_) and BF16 (xb_), never FP32 w.xa; SDSA still needs w.xa for layernorm_rows.
+                float* xa_fp32 = b.b.kind == Kind::Gdp ? nullptr : w.xa;
+                uint16_t* r_bf16 = prompt_fork ? prompt_->aux_xb_buf() : nullptr;
+                step({b.moe.read, b.moe.norm, w.xr, nullptr, r_bf16},
+                     {b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), prompt_->xq_codes(),
+                      prompt_->xq_scales(rows, E)},
+                     2);
+            } else {
+                step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
+            }
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 if (route_first) moe_route(w, b.moe, w.xr, rows, true);
@@ -479,24 +532,48 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale,
                 ra.gate = bk::RouterGate::Sigmoid;
-                prompt_->aux_route(w.xr, rows, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat);
-                prompt_->latent(w.lat, rows, aux);
-                prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
-                latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps, w.latn, aux);
-                prompt_->aux_bf16(b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
+                if (pfuse) {
+                    prompt_->aux_route_preq(w.xr, rows, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids,
+                                            w.rw, w.lat);
+                    prompt_->latent(w.lat, rows, aux);
+                    prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
+                    latent_combine_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
+                                        prompt_->aux_xb_buf(), aux);
+                    prompt_->aux_bf16_preq(b.moe.lat_up.w, E, g_.n_latent, rows, w.routed, E);
+                } else {
+                    prompt_->aux_route(w.xr, rows, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw,
+                                       w.lat);
+                    prompt_->latent(w.lat, rows, aux);
+                    prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
+                    latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps, w.latn, aux);
+                    prompt_->aux_bf16(b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
+                }
                 cudaEventRecord(prompt_->join_ev(), aux);
             } else {
                 moe_start(w, b.moe, w.xr, rows, true);
             }
         } else {
-            step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
+            if (pfuse) {
+                float* xa_fp32 = b.b.kind == Kind::Gdp ? nullptr : w.xa;
+                step({b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), prompt_->xq_codes(),
+                      prompt_->xq_scales(rows, E)},
+                     {}, 1);
+            } else {
+                step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
+            }
         }
-        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, mixer_preq || xq != nullptr);
+        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, mixer_preq || xq != nullptr, b.state);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
-        step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
-        shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
+        if (pfuse) {
+            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, prompt_->xq_codes(), prompt_->xq_scales(rows, E)},
+                 {}, 1);
+            shared_expert(w, b.moe, w.xf, rows, w.upd, true);
+        } else {
+            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+            shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
+        }
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         if (prompt_fork) {
             cudaStreamWaitEvent(stream_, prompt_->join_ev(), 0);

@@ -112,7 +112,49 @@ __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict
     }
 }
 
+__global__ void bf16_lo_vec4_kernel(const float4* __restrict__ x, uint2* __restrict__ hl, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 xv = x[i];
+        const uint2 hv = hl[i];
+        const uint32_t h0 = hv.x & 0xFFFFu, h1 = hv.x >> 16, h2 = hv.y & 0xFFFFu, h3 = hv.y >> 16;
+        const uint32_t l0 = __bfloat16_as_ushort(__float2bfloat16_rn(xv.x - __uint_as_float(h0 << 16)));
+        const uint32_t l1 = __bfloat16_as_ushort(__float2bfloat16_rn(xv.y - __uint_as_float(h1 << 16)));
+        const uint32_t l2 = __bfloat16_as_ushort(__float2bfloat16_rn(xv.z - __uint_as_float(h2 << 16)));
+        const uint32_t l3 = __bfloat16_as_ushort(__float2bfloat16_rn(xv.w - __uint_as_float(h3 << 16)));
+        hl[i] = make_uint2(l0 | (l1 << 16), l2 | (l3 << 16));
+    }
+}
+
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
+
+__global__ void __launch_bounds__(kThreads) latent_combine_bf16_kernel(const float* __restrict__ e, const float* __restrict__ w,
+                                                                        int k, int width, const float* __restrict__ norm,
+                                                                        float eps, uint16_t* __restrict__ out_bf16) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    uint16_t* o = out_bf16 + (size_t) r * width;
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+    float vals[4] = {};
+    float ss = 0.f;
+    int t = 0;
+    for (int i = threadIdx.x; i < width; i += kThreads, ++t) {
+        float ev[kMaxSlots];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k) v += wj[j] * ev[j];
+        vals[t] = v;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    t = 0;
+    for (int i = threadIdx.x; i < width; i += kThreads, ++t)
+        o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(vals[t] * inv * norm[i]));
+}
 
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
@@ -712,6 +754,51 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
     }
 }
 
+__global__ void gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
+                                           const float* __restrict__ w, float eps, int heads,
+                                           uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    float wn[2] = {0.f, 0.f};
+    if (h < heads)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) wn[i] = w[h * kGdpV + lane + 32 * i];
+    bk::pdl_wait();
+    if (h >= heads) return;
+    const float* xr = x + ((size_t) r * heads + h) * kGdpV;
+    const float* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
+    float t[2], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float g = gr[lane + 32 * i];
+        t[i] = xr[lane + 32 * i] * (g / (1.0f + expf(-g)));
+        ss += t[i] * t[i];
+    }
+    const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
+    uint8_t* cr = codes + ((size_t) r * heads + h) * kGdpV;
+    uint8_t* sr = scales + ((size_t) r * heads + h) * (kGdpV >> 5);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float v = t[i] * inv * wn[i];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+        uint8_t sb = 0u;
+        float inv_s = 0.0f;
+        if (amax > 0.0f) {
+            const float ratio = amax * (1.0f / 448.0f);
+            const uint32_t bits = __float_as_uint(ratio);
+            int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+            if (e < -127) e = -127;
+            if (e > 127) e = 127;
+            sb = (uint8_t) (e + 127);
+            inv_s = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+        }
+        cr[lane + 32 * i] = (uint8_t) __nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3);
+        if (lane == 0) sr[i] = sb;
+    }
+}
+
 unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 65535); }
 
 }  // namespace
@@ -749,9 +836,25 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     check("latent_combine");
 }
 
+void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
+                         uint16_t* out_bf16, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots || width > 4 * kThreads)
+        throw std::runtime_error("mistral5 latent_combine_bf16: k or width out of range");
+    bk::launch_pdl(latent_combine_bf16_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width,
+                   norm, eps, out_bf16);
+    check("latent_combine_bf16");
+}
+
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
     if (n <= 0) return;
-    bf16_lo_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, hi_lo, n);
+    if ((n & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(hi_lo) & 7u) == 0) {
+        const int64_t n4 = n >> 2;
+        bf16_lo_vec4_kernel<<<elems_grid(n4), 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const float4*>(x), reinterpret_cast<uint2*>(hi_lo), n4);
+    } else {
+        bf16_lo_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, hi_lo, n);
+    }
     check("bf16_lo");
 }
 
@@ -918,6 +1021,14 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
         (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_gate_norm");
+}
+
+void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                         uint8_t* codes, uint8_t* scales, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(gdp_gate_norm_mxfp8_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+                   (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, codes, scales);
+    check("gdp_gate_norm_mxfp8");
 }
 
 namespace {

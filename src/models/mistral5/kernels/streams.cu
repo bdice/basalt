@@ -9,7 +9,9 @@
 #include "q8_1_put.cuh"
 
 #include <cooperative_groups.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -27,6 +29,25 @@ constexpr int kStepRowsFrom = 256;   // rows from which stream_step runs a block
 constexpr int kPer = 4;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 4,096
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+__device__ __forceinline__ void mxfp8_put_warp32(float v, uint8_t* codes_dst, uint8_t* scale_dst) {
+    float amax = fabsf(v);
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+    uint8_t sb = 0u;
+    float inv = 0.0f;
+    if (amax > 0.0f) {
+        const float ratio = amax * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(ratio);
+        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+        if (e < -127) e = -127;
+        if (e > 127) e = 127;
+        sb = (uint8_t) (e + 127);
+        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+    }
+    *codes_dst = (uint8_t) __nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+    if ((threadIdx.x & 31) == 0) *scale_dst = sb;
+}
 
 struct StepArgs {
     float* streams;
@@ -128,8 +149,11 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
             if (threadIdx.x + k * kThreads >= n) break;
             const int i = base + threadIdx.x + k * kThreads;
             const float y = o[j][k] * inv[j] * nrm[j][k];
-            rd.out[(size_t) r * W + i] = y;
+            if (rd.out) rd.out[(size_t) r * W + i] = y;
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            if (rd.out_bf16) rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
+            if (rd.out_mx_codes) mxfp8_put_warp32(y, rd.out_mx_codes + (size_t) r * W + i,
+                                                  rd.out_mx_scales + (size_t) r * (W >> 5) + (i >> 5));
         }
     }
 }
@@ -217,8 +241,11 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
-            rd.out[(size_t) r * W + i] = y;
+            if (rd.out) rd.out[(size_t) r * W + i] = y;
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            if (rd.out_bf16) rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
+            if (rd.out_mx_codes) mxfp8_put_warp32(y, rd.out_mx_codes + (size_t) r * W + i,
+                                                  rd.out_mx_scales + (size_t) r * (W >> 5) + (i >> 5));
         }
     }
 }

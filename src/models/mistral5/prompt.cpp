@@ -534,6 +534,14 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
     mx::run(p, st);
 }
 
+void PromptPath::mx8_preq(const Mx8& m, int rows, float* y, cudaStream_t st) {
+    plan_rows(rows, st);
+    mx::Product p = one(m, xq_, rows);
+    p.dst = y;
+    p.ld_dst = m.rows;
+    mx::run(p, st);
+}
+
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
@@ -549,10 +557,29 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
     mx::run(d, st);
 }
 
+void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
+    plan_rows(rows, st);
+    mx::Product u = one(up, xq_, rows);
+    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    u.relu2_act = h_act;
+    u.relu2_rows = rows;
+    u.relu2_cap = m_.geo().clamp;
+    mx::run(u, st);
+    mx::Product d = one(down, h_act, rows);
+    d.dst = y;
+    d.ld_dst = down.rows;
+    mx::run(d, st);
+}
+
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
                       cudaStream_t st) {
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
     bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * K, st);
+    gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
+}
+
+void PromptPath::bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, cudaStream_t st) {
+    if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
     gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
 }
 
@@ -598,11 +625,27 @@ void PromptPath::aux_bf16(const uint16_t* w, int64_t n_out, int64_t K, const flo
     gemm_aux_xb(w, n_out, K, rows, y, ld_y, false);
 }
 
+void PromptPath::aux_bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y) {
+    if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt aux_bf16: K past the model width");
+    gemm_aux_xb(w, n_out, K, rows, y, ld_y, false);
+}
+
 void PromptPath::aux_route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
                            const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat) {
     const Geometry& g = m_.geo();
     const int64_t E = g.n_embd, n = (int64_t) rows * E;
     bk::f32_to_bf16_bulk(x, aux_xb_, n, aux_);
+    gemm_aux_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false);
+    gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false);
+    bf16_lo(x, aux_xb_, n, aux_);
+    gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true);
+    bk::router_select(rlog, bias, rows, ra, ids, rw, aux_);
+}
+
+void PromptPath::aux_route_preq(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
+                                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat) {
+    const Geometry& g = m_.geo();
+    const int64_t E = g.n_embd, n = (int64_t) rows * E;
     gemm_aux_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false);
     gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false);
     bf16_lo(x, aux_xb_, n, aux_);

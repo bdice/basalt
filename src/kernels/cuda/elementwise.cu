@@ -70,6 +70,15 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
     if (i < n) y[i] = bf16_from_f32(x[i]);
 }
 
+__global__ void to_bf16_vec4_kernel(const float4* __restrict__ x, uint2* __restrict__ y, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = x[i];
+    const uint32_t lo = (uint32_t) bf16_from_f32(v.x) | ((uint32_t) bf16_from_f32(v.y) << 16);
+    const uint32_t hi = (uint32_t) bf16_from_f32(v.z) | ((uint32_t) bf16_from_f32(v.w) << 16);
+    y[i] = make_uint2(lo, hi);
+}
+
 __global__ void silu_kernel(float* __restrict__ x, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -172,7 +181,13 @@ void f32_to_f16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
 
 void f32_to_bf16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    to_bf16_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, y, n);
+    if ((n & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(y) & 7u) == 0) {
+        const int64_t n4 = n >> 2;
+        to_bf16_vec4_kernel<<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const float4*>(x), reinterpret_cast<uint2*>(y), n4);
+    } else {
+        to_bf16_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, y, n);
+    }
     check_launch("f32_to_bf16_bulk");
     sync_if_needed(stream, "f32_to_bf16_bulk");
 }

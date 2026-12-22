@@ -93,11 +93,23 @@ public:
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// Same as mx8, using MXFP8 activation planes already written into xq_codes() / xq_scales().
+    void mx8_preq(const Mx8& m, int rows, float* y, cudaStream_t st);
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
+    /// Same as mlp, using MXFP8 activation planes already written into xq_codes() / xq_scales().
+    void mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    /// Same as bf16, using BF16 rows already written into xb_buf().
+    void bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    uint8_t* xq_codes() const { return static_cast<uint8_t*>(xq_); }
+    uint8_t* xq_scales(int rows, int cols) const {
+        return static_cast<uint8_t*>(xq_) + (((size_t) rows * (size_t) cols + 15) & ~(size_t) 15);
+    }
+    uint16_t* xb_buf() const { return xb_; }
+    uint16_t* aux_xb_buf() const { return aux_xb_; }
     /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
     /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
@@ -117,7 +129,11 @@ public:
     bool aux_ready() const { return aux_ != nullptr && aux_xb_ != nullptr && aux_blas_ != nullptr && aux_blas_ws_ != nullptr && sh_xq_h_ != nullptr; }
     void aux_route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                    const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat);
+    void aux_route_preq(const float* x, int rows, const uint16_t* router, const float* bias,
+                        const basalt::kernels::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids,
+                        float* rw, float* lat);
     void aux_bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
+    void aux_bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
