@@ -144,6 +144,7 @@ public:
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
+    model::Result prompt_logprobs(const int32_t* tokens, int n, std::vector<float>& out) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
@@ -262,7 +263,9 @@ private:
     void decode_own(Work& w, const MoeWeights& mw, int rows);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                      const int32_t* lp_targets = nullptr, float* lp_out = nullptr);
+    bool score_prompt_logprobs(Work& w, const float* hn, const int32_t* targets, int count, float* out, std::string& err);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);

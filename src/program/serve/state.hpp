@@ -221,6 +221,10 @@ public:
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
+    virtual void plp_command(const std::string&) {
+        std::printf("PLP ERR unsupported\n");
+        std::fflush(stdout);
+    }
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0

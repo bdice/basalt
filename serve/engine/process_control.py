@@ -418,6 +418,37 @@ class EngineControl:
                     out[k] = int(v) if v.isdigit() else v
                 return out
 
+    def prompt_logprobs(self, ids: list[int], timeout: float = 900.0) -> list[float]:
+        """PLP: teacher-forced prompt log probabilities for ids[1..n-1] conditioned on ids[0..n-2]."""
+        run = self._run
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        with self.cache_lock:
+            q = run.plp_q
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            self._send("PLP " + ",".join(str(int(t)) for t in ids), target=(run.proc, run.wlock))
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("the engine did not answer the PLP command")
+                try:
+                    line = q.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError("the engine did not answer the PLP command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("PLP ERR"):
+                    raise ValueError(line[len("PLP ERR"):].strip() or "prompt logprobs failed")
+                if line.startswith("PLP OK"):
+                    parts = line.split()[2:]
+                    return [float(x) for x in parts]
+
     ENC_TIMEOUT_S = 300.0
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:

@@ -372,6 +372,8 @@ public:
     /// Rows row0..row0+n of the last decoded window: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to the host `out` (basalt/kernels/logprobs.hpp).
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) { (void) row0; (void) n; (void) picks; (void) top; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
+    /// Teacher-forced prompt token log probabilities: out[i] = log P(tokens[i + 1] | tokens[0..i]) for i in 0..n-2.
+    virtual Result prompt_logprobs(const int32_t* tokens, int n, std::vector<float>& out) { (void) tokens; (void) n; (void) out; return {Status::NotImplemented, "this model does not support prompt logprobs"}; }
     /// The logits of row `row` of the last decoded window (n_vocab floats).
     virtual Result copy_logits(int row, float* out) { (void) row; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
     /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now,

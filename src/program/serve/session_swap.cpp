@@ -195,6 +195,77 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
+// PLP <id0>,<id1>,...: teacher-forced prompt logprobs on slot 0 when idle.
+void SessionRuntime::plp_command(const std::string& cmd) {
+    if (batch_on()) {
+        std::printf("PLP ERR busy\n");
+        std::fflush(stdout);
+        return;
+    }
+    std::vector<int32_t> ids;
+    const char* p = cmd.c_str() + 4;
+    while (*p == ' ') ++p;
+    while (*p != '\0') {
+        char* end = nullptr;
+        const long long v = std::strtoll(p, &end, 10);
+        if (end == p || v < 0 || v >= n_vocab) {
+            std::printf("PLP ERR invalid token id\n");
+            std::fflush(stdout);
+            return;
+        }
+        ids.push_back((int32_t) v);
+        p = end;
+        if (*p == ',') ++p;
+        else if (*p != '\0') {
+            std::printf("PLP ERR malformed id list\n");
+            std::fflush(stdout);
+            return;
+        }
+    }
+    if (ids.size() < 2) {
+        std::printf("PLP OK\n");
+        std::fflush(stdout);
+        return;
+    }
+    if (!pool_yield_read(0, (int64_t) ids.size())) {
+        std::printf("PLP ERR could not yield VRAM for prompt logprobs\n");
+        std::fflush(stdout);
+        return;
+    }
+    basalt::model::Result br = pool_back(0, (int64_t) ids.size(), false);
+    if (!br.ok()) {
+        std::printf("PLP ERR %s\n", br.message.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    live.clear();
+    live_imgs.clear();
+    live_ok = false;
+    if (!bs.empty()) {
+        bs[0].ids.clear();
+        bs[0].imgs.clear();
+        bs[0].cached = false;
+        bs[0].partial = false;
+    }
+    std::vector<float> lps;
+    basalt::model::Result r = sessions_[0]->prompt_logprobs(ids.data(), (int) ids.size(), lps);
+    if (!r.ok()) {
+        std::printf("PLP ERR %s\n", r.message.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    std::string out = "PLP OK";
+    out.reserve(out.size() + lps.size() * 12);
+    char buf[32];
+    for (float v : lps) {
+        std::snprintf(buf, sizeof buf, " %.7g", v);
+        out += buf;
+    }
+    out += '\n';
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    std::fflush(stdout);
+}
+
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.

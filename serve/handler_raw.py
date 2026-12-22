@@ -104,19 +104,48 @@ class RawRoutes:
         the reply holds the completion alone, or the prompt, the completion and the suffix with `echo`.
         `stop` strings end the completion and are left out of it."""
         prompt = req.get("prompt")
+        prompt_ids = None
         if isinstance(prompt, list):
-            if not all(isinstance(x, str) for x in prompt):
-                raise ValueError("prompt: a string or a list of strings (one completion; a list of one is taken)")
-            if len(prompt) != 1:
-                raise ValueError("prompt: a list names exactly one prompt (n is not supported)")
-            prompt = prompt[0]
-        if not isinstance(prompt, str):
-            raise ValueError("prompt: a string or a list of strings")
+            if prompt and all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in prompt):
+                prompt_ids = list(prompt)
+            elif all(isinstance(x, str) for x in prompt):
+                if len(prompt) != 1:
+                    raise ValueError("prompt: a list names exactly one prompt (n is not supported)")
+                prompt = prompt[0]
+            else:
+                raise ValueError("prompt: a string, a list of one string, or a list of token ids")
+        elif not isinstance(prompt, str):
+            raise ValueError("prompt: a string, a list of one string, or a list of token ids")
         checked_n(req)                                # and an n other than 1, as in _openai
         suffix = req.get("suffix")
         if suffix is not None and not isinstance(suffix, str):
             raise ValueError("suffix: a string")
         echo = bool(req.get("echo"))
+        want_prompt_lp = (echo and req.get("logprobs") is not None) or (req.get("prompt_logprobs") is not None)
+        stream = bool(req.get("stream"))
+        if want_prompt_lp and not stream:
+            self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
+            self._take_turn(False, prompt=prompt if isinstance(prompt, str) else "")
+            self.svc.load()
+            if prompt_ids is not None:
+                ids = list(prompt_ids)
+            else:
+                ids = self.svc.tok.encode(prompt, parse_special=False)
+                if req.get("add_special_tokens", True) is not False:
+                    bos = self.svc.tok.encode("<s>", parse_special=True)
+                    if len(bos) == 1 and (not ids or ids[0] != bos[0]):
+                        ids = [bos[0], *ids]
+            with self.svc.fifo:
+                self.svc.ensure_loaded()
+                lps = self.svc.engine.prompt_logprobs(ids)
+            token_lps = [None, *lps] if ids else []
+            out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
+                   "model": self.svc.model,
+                   "choices": [{"index": 0, "text": prompt if (echo and isinstance(prompt, str)) else "",
+                                "logprobs": {"token_logprobs": token_lps},
+                                "finish_reason": "length", "stop_reason": None}],
+                   "usage": {"prompt_tokens": len(ids), "completion_tokens": 0, "total_tokens": len(ids)}}
+            return self._json(200, out)
         max_new = _checked_max_tokens(req, "max_tokens", "max_completion_tokens")   # 0/-1: the rest of the context
         stop = req.get("stop")
         stop_strings(req)                                 # a bad stop is a 400 before streaming, as in _openai
@@ -127,24 +156,35 @@ class RawRoutes:
         if stop is not None:
             sampling["stop"] = stop
         sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
+        cache_salt = req.get("cache_salt")
         self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
-        self._take_turn(bool(req.get("stream")), prompt=prompt)
+        self._take_turn(stream, prompt=prompt if isinstance(prompt, str) else "")
         self.svc.load()
+        if isinstance(cache_salt, str) and cache_salt:
+            if getattr(self.svc, "_last_cache_salt", None) != cache_salt:
+                if hasattr(self.svc.engine, "clear_cache"):
+                    self.svc.engine.clear_cache()
+                self.svc._last_cache_salt = cache_salt
         ctx = self.svc.engine.max_context
         if ctx <= 0:
             ctx = getattr(self.svc.engine, "known_ctx", 0)
         unset = max_new <= 0
         if unset:
             max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
-        prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
-                                 clip=unset or self.svc.fit_max_tokens)
-        prompt_text.max_new = max_new
+        if prompt_ids is not None:
+            prompt_text = prompt_ids
+        else:
+            prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
+                                     clip=unset or self.svc.fit_max_tokens)
+            prompt_text.max_new = max_new
         cancel = self._client_cancel()
-        stream = bool(req.get("stream"))
 
+        sess_id = self._session_id(req)
+        if not sess_id and isinstance(cache_salt, str) and cache_salt:
+            sess_id = "salt:" + cache_salt
         def pieces():
             text = []
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=sess_id,
                                             live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     text.append(x)
@@ -168,17 +208,19 @@ class RawRoutes:
                     tail = done
             d, full = tail
             stop_hit = d.get("stop_sequence")
-            body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+            pstr = prompt if isinstance(prompt, str) else ""
+            body_text = pstr + full + suffix if echo and suffix else (pstr + full if echo else full)
             out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
                    "model": self.svc.model,
                    "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
                                 "stop_reason": stop_hit}],
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                             "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
+                             "total_tokens": d["prompt_tokens"] + d["completion_tokens"],
+                             "prompt_tokens_details": {"cached_tokens": int(d.get("reused") or 0)}}}
             return self._json(200, out)
         stream_gen = primed(pieces(), prompt_text)
         self._sse()
-        head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
+        head = prompt if (echo and isinstance(prompt, str)) else ""                  # with echo the prompt leads the stream and the suffix closes it
         tail = suffix if echo and suffix else ""
         try:
             for piece, done in stream_gen:
@@ -190,7 +232,8 @@ class RawRoutes:
                     last = chunk(head + tail, finish=finish_reason(d["finish"]))
                     last["choices"][0]["stop_reason"] = d.get("stop_sequence")
                     last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                                     "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
+                                     "total_tokens": d["prompt_tokens"] + d["completion_tokens"],
+                                     "prompt_tokens_details": {"cached_tokens": int(d.get("reused") or 0)}}
                     self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:
@@ -279,9 +322,13 @@ class RawRoutes:
             stream_gen.close()
 
     def _tokenize(self, req):
-        """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
-        `parse_special` is false."""
-        content, parse = req.get("content"), req.get("parse_special", True)
+        """llama.cpp / vLLM /tokenize: token ids for `content` (or `prompt`)."""
+        content = req.get("content")
+        if content is None:
+            content = req.get("prompt")
+        parse = req.get("parse_special")
+        if parse is None:
+            parse = req.get("add_special_tokens", True)
         if not isinstance(content, str):
             raise ValueError("content: a string")
         if not isinstance(parse, bool):

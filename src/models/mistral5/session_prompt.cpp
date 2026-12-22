@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -16,10 +17,37 @@ namespace {
 constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 }
 
+bool Session::score_prompt_logprobs(Work& w, const float* hn, const int32_t* targets, int count, float* out, std::string& err) {
+    namespace bk = basalt::kernels;
+    const int E = g_.n_embd;
+    const int V = g_.n_vocab;
+    const int max_step = std::min(kRows, 8);
+    std::vector<float> host((size_t) max_step * bk::kLogprobStride);
+    for (int i = 0; i < count; i += max_step) {
+        const int m = std::min(max_step, count - i);
+        mx8(w, m_.head(), hn + (size_t) i * E, m, logits_, true);
+        if (cudaMemcpyAsync(pick_ + 16, targets + i, (size_t) m * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "prompt logprobs target copy failed";
+            return false;
+        }
+        float* d_out = lp_ + bk::row_logprobs_scratch_floats(m, V);
+        bk::row_logprobs(logits_, m, V, pick_ + 16, 0, d_out, lp_, stream_);
+        if (cudaMemcpyAsync(host.data(), d_out, (size_t) m * bk::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
+                cudaSuccess ||
+            cudaStreamSynchronize(stream_) != cudaSuccess) {
+            err = "prompt logprobs readback failed";
+            return false;
+        }
+        for (int j = 0; j < m; ++j) out[i + j] = host[(size_t) j * bk::kLogprobStride];
+    }
+    return true;
+}
+
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
-bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
+bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                           const int32_t* lp_targets, float* lp_out) {
     const int E = g_.n_embd;
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
@@ -29,7 +57,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             err = "cannot copy the picture's rows";
             return false;
         }
-        return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
+        if (!forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err)) return false;
+        if (lp_targets && lp_out && !score_prompt_logprobs(w_, tap_, lp_targets, rows, lp_out, err)) return false;
+        return true;
     }
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
@@ -86,6 +116,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+            }
+            if (lp_targets && lp_out) {
+                if (!score_prompt_logprobs(w, w.hn, lp_targets + (size_t) s * R, n, lp_out + (size_t) s * R, err))
+                    return false;
+                continue;
             }
             if (!m_.mtp()) continue;
             std::vector<int32_t> next((size_t) n);
@@ -177,6 +212,40 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     vhead_.record(false, 0);
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
     if (done == r.n_tokens) stale_ = false;
+    return {};
+}
+
+model::Result Session::prompt_logprobs(const int32_t* tokens, int n, std::vector<float>& out) {
+    if (n < 2) {
+        out.clear();
+        return {};
+    }
+    if (n > m_.context()) return {model::Status::Refused, "mistral5: prompt runs past the context"};
+    if (model::Result b = ensured(n); !b.ok()) return b;
+    std::string err;
+    stale_ = true;
+    if (!settle(0, err)) return {model::Status::Error, "mistral5: " + err};
+    hist_.clear();
+    out.assign((size_t) (n - 1), 0.0f);
+    const int score_n = n - 1;
+    bool windows = false;
+    for (int t0 = 0; t0 < score_n;) {
+        const int left = score_n - t0;
+        const int tail = left % PromptPath::kMaxChunk;
+        const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
+        const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
+        int step = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
+        if (t0 > 0 && !settle(t0, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(tokens + t0, nullptr, step, t0, windows, err, tokens + t0 + 1, out.data() + t0))
+            return {model::Status::Error, "mistral5: " + err};
+        if (step <= 0) return {model::Status::Error, "mistral5: prompt logprobs stopped early"};
+        t0 += step;
+    }
+    head_rows_ = 0;
+    vhead_.record(false, 0);
+    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    stale_ = true;
     return {};
 }
 
