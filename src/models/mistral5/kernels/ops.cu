@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __res
 // sliding in registers (a window's row loads taps - 1 inputs the row before loaded too), the same sums and norms as
 // conv_prep_row's (the bits of gdp_conv_prep_kernel).
 constexpr int kConvRows = 8;
-constexpr int kConvRowsFrom = 256;   // rows from which gdp_conv_prep runs kConvRows rows a block
+constexpr int kConvRowsFrom = 64;    // rows from which gdp_conv_prep runs kConvRows rows a block
 template <int TAPS>
 __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
                                                                    const float* __restrict__ state, int cols, float* __restrict__ out,
