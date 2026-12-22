@@ -197,7 +197,6 @@ router_logits_3072_xreg_kernel(const float* __restrict__ x, const W* __restrict_
     const int r0 = (int) blockIdx.x * G, t0 = (int) blockIdx.y * MT, nt = min(MT, n_tokens - t0);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     pdl_wait();
-    pdl_launch_dependents();
     float4 xv[MT][3];
 #pragma unroll
     for (int t = 0; t < MT; ++t) {
@@ -230,6 +229,7 @@ router_logits_3072_xreg_kernel(const float* __restrict__ x, const W* __restrict_
         }
     }
     __syncthreads();
+    pdl_launch_dependents();
     if (warp < nt && lane < G) {
         float s = 0.f;
 #pragma unroll

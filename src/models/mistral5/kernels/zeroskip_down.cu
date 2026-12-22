@@ -165,7 +165,7 @@ __device__ __forceinline__ void load_row8_mx4(const void* wt_void, int j, int ob
                                               float& w0, float& w1, float& w2, float& w3,
                                               float& w4, float& w5, float& w6, float& w7) {
     const auto* p = static_cast<const uint8_t*>(wt_void);
-    const uint32_t qw = __ldg(reinterpret_cast<const uint32_t*>(p + j * (kLat / 2) + ob * 128) + lane);
+    const uint32_t qw = __ldcs(reinterpret_cast<const uint32_t*>(p + j * (kLat / 2) + ob * 128) + lane);
     const auto* sc = p + kMxCodes + (j >> 5) * kLat + blk * 32 + widx * 4;
     const uint32_t sl = __ldg(reinterpret_cast<const uint32_t*>(sc));
     const uint32_t sh = __ldg(reinterpret_cast<const uint32_t*>(sc + 16));
@@ -305,9 +305,46 @@ a37_split_k(const unsigned long long* __restrict__ grp_wt_ptr,
         __syncthreads();
     };
 
+    const auto* wp8 = static_cast<const uint8_t*>(wt);
+    auto unpack_and_fma = [&](uint32_t qw, uint32_t sl, uint32_t sh, float hv,
+                              float& r0, float& r1, float& r2, float& r3,
+                              float& r4, float& r5, float& r6, float& r7) {
+        const uint32_t lo = sl & ~__vcmpeq4(sl, 0xffffffffu);
+        const uint32_t hi = sh & ~__vcmpeq4(sh, 0xffffffffu);
+        float a[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2 h = __nv_cvt_fp4x2_to_halfraw2((uint8_t) (qw >> (8 * i)), __NV_E2M1);
+            const float2 v = __half22float2(h);
+            a[i] = v.x * e8m0_scale_dev((uint8_t) (lo >> (8 * i)));
+            a[i + 4] = v.y * e8m0_scale_dev((uint8_t) (hi >> (8 * i)));
+        }
+        r0 = fmaf(hv, a[0], r0); r1 = fmaf(hv, a[1], r1); r2 = fmaf(hv, a[2], r2); r3 = fmaf(hv, a[3], r3);
+        r4 = fmaf(hv, a[4], r4); r5 = fmaf(hv, a[5], r5); r6 = fmaf(hv, a[6], r6); r7 = fmaf(hv, a[7], r7);
+    };
+
     if (ne == 1) {
         float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
-        for (int idx = warp + blockIdx.z * 8; idx < cnt; idx += 32) {
+        const int idx0 = warp + blockIdx.z * 8;
+        int idx = idx0;
+        // 2-wide software-pipelined prefetch: overlaps 2 DRAM fetches of W_down per warp!
+        for (; idx + 32 < cnt; idx += 64) {
+            const int j0 = (int) __ldg(&ids_g[idx]);
+            const int j1 = (int) __ldg(&ids_g[idx + 32]);
+            const float h0 = __ldg(&h_base[idx]);
+            const float h1 = __ldg(&h_base[idx + 32]);
+            const uint32_t qw0 = __ldcs(reinterpret_cast<const uint32_t*>(wp8 + j0 * (kLat / 2) + ob * 128) + lane);
+            const uint32_t qw1 = __ldcs(reinterpret_cast<const uint32_t*>(wp8 + j1 * (kLat / 2) + ob * 128) + lane);
+            const auto* sc0 = wp8 + kMxCodes + (j0 >> 5) * kLat + blk * 32 + widx * 4;
+            const auto* sc1 = wp8 + kMxCodes + (j1 >> 5) * kLat + blk * 32 + widx * 4;
+            const uint32_t sl0 = __ldg(reinterpret_cast<const uint32_t*>(sc0));
+            const uint32_t sh0 = __ldg(reinterpret_cast<const uint32_t*>(sc0 + 16));
+            const uint32_t sl1 = __ldg(reinterpret_cast<const uint32_t*>(sc1));
+            const uint32_t sh1 = __ldg(reinterpret_cast<const uint32_t*>(sc1 + 16));
+            unpack_and_fma(qw0, sl0, sh0, h0, a0, a1, a2, a3, a4, a5, a6, a7);
+            unpack_and_fma(qw1, sl1, sh1, h1, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+        if (idx < cnt) {
             const int j = (int) __ldg(&ids_g[idx]);
             const float hv = __ldg(&h_base[idx]);
             float w0, w1, w2, w3, w4, w5, w6, w7;
@@ -316,16 +353,101 @@ a37_split_k(const unsigned long long* __restrict__ grp_wt_ptr,
             a4 = fmaf(hv, w4, a4); a5 = fmaf(hv, w5, a5); a6 = fmaf(hv, w6, a6); a7 = fmaf(hv, w7, a7);
         }
         reduce_and_store(ent_dst[e0], a0, a1, a2, a3, a4, a5, a6, a7);
+    } else if (ne == 2) {
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+        float b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
+        int idx = warp + blockIdx.z * 8;
+        for (; idx + 32 < cnt; idx += 64) {
+            const int j0 = (int) __ldg(&ids_g[idx]);
+            const int j1 = (int) __ldg(&ids_g[idx + 32]);
+            const float2 h0 = __ldg(reinterpret_cast<const float2*>(h_base + (size_t) idx * 2));
+            const float2 h1 = __ldg(reinterpret_cast<const float2*>(h_base + (size_t) (idx + 32) * 2));
+            const uint32_t qw0 = __ldcs(reinterpret_cast<const uint32_t*>(wp8 + j0 * (kLat / 2) + ob * 128) + lane);
+            const uint32_t qw1 = __ldcs(reinterpret_cast<const uint32_t*>(wp8 + j1 * (kLat / 2) + ob * 128) + lane);
+            const auto* sc0 = wp8 + kMxCodes + (j0 >> 5) * kLat + blk * 32 + widx * 4;
+            const auto* sc1 = wp8 + kMxCodes + (j1 >> 5) * kLat + blk * 32 + widx * 4;
+            const uint32_t sl0 = __ldg(reinterpret_cast<const uint32_t*>(sc0));
+            const uint32_t sh0 = __ldg(reinterpret_cast<const uint32_t*>(sc0 + 16));
+            const uint32_t sl1 = __ldg(reinterpret_cast<const uint32_t*>(sc1));
+            const uint32_t sh1 = __ldg(reinterpret_cast<const uint32_t*>(sc1 + 16));
+            auto step2 = [&](uint32_t qw, uint32_t sl, uint32_t sh, float2 h) {
+                const uint32_t lo = sl & ~__vcmpeq4(sl, 0xffffffffu);
+                const uint32_t hi = sh & ~__vcmpeq4(sh, 0xffffffffu);
+                float w[8];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const __half2 hp = __nv_cvt_fp4x2_to_halfraw2((uint8_t) (qw >> (8 * i)), __NV_E2M1);
+                    const float2 v = __half22float2(hp);
+                    w[i] = v.x * e8m0_scale_dev((uint8_t) (lo >> (8 * i)));
+                    w[i + 4] = v.y * e8m0_scale_dev((uint8_t) (hi >> (8 * i)));
+                }
+                a0 = fmaf(h.x, w[0], a0); a1 = fmaf(h.x, w[1], a1); a2 = fmaf(h.x, w[2], a2); a3 = fmaf(h.x, w[3], a3);
+                a4 = fmaf(h.x, w[4], a4); a5 = fmaf(h.x, w[5], a5); a6 = fmaf(h.x, w[6], a6); a7 = fmaf(h.x, w[7], a7);
+                b0 = fmaf(h.y, w[0], b0); b1 = fmaf(h.y, w[1], b1); b2 = fmaf(h.y, w[2], b2); b3 = fmaf(h.y, w[3], b3);
+                b4 = fmaf(h.y, w[4], b4); b5 = fmaf(h.y, w[5], b5); b6 = fmaf(h.y, w[6], b6); b7 = fmaf(h.y, w[7], b7);
+            };
+            step2(qw0, sl0, sh0, h0);
+            step2(qw1, sl1, sh1, h1);
+        }
+        if (idx < cnt) {
+            const float2 h = __ldg(reinterpret_cast<const float2*>(h_base + (size_t) idx * 2));
+            const int j = (int) __ldg(&ids_g[idx]);
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            load_row8_mx4(wt, j, ob, blk, lane, widx, w0, w1, w2, w3, w4, w5, w6, w7);
+            a0 = fmaf(h.x, w0, a0); a1 = fmaf(h.x, w1, a1); a2 = fmaf(h.x, w2, a2); a3 = fmaf(h.x, w3, a3);
+            a4 = fmaf(h.x, w4, a4); a5 = fmaf(h.x, w5, a5); a6 = fmaf(h.x, w6, a6); a7 = fmaf(h.x, w7, a7);
+            b0 = fmaf(h.y, w0, b0); b1 = fmaf(h.y, w1, b1); b2 = fmaf(h.y, w2, b2); b3 = fmaf(h.y, w3, b3);
+            b4 = fmaf(h.y, w4, b4); b5 = fmaf(h.y, w5, b5); b6 = fmaf(h.y, w6, b6); b7 = fmaf(h.y, w7, b7);
+        }
+        reduce_and_store(ent_dst[e0 + 0], a0, a1, a2, a3, a4, a5, a6, a7);
+        reduce_and_store(ent_dst[e0 + 1], b0, b1, b2, b3, b4, b5, b6, b7);
+    } else if (ne <= 4) {
+        // 2..4 tokens sharing one expert: read W_down ONCE across all ne tokens (bit-exact!).
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+        float b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
+        float c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, c7 = 0;
+        float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+        const bool has2 = ne > 2, has3 = ne > 3;
+        for (int idx = warp + blockIdx.z * 8; idx < cnt; idx += 32) {
+            const float* hs = h_base + (size_t) idx * ne;
+            const float h0 = __ldg(&hs[0]);
+            const float h1 = __ldg(&hs[1]);
+            const float h2 = has2 ? __ldg(&hs[2]) : 0.0f;
+            const float h3 = has3 ? __ldg(&hs[3]) : 0.0f;
+            const int j = (int) __ldg(&ids_g[idx]);
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            load_row8_mx4(wt, j, ob, blk, lane, widx, w0, w1, w2, w3, w4, w5, w6, w7);
+            a0 = fmaf(h0, w0, a0); a1 = fmaf(h0, w1, a1); a2 = fmaf(h0, w2, a2); a3 = fmaf(h0, w3, a3);
+            a4 = fmaf(h0, w4, a4); a5 = fmaf(h0, w5, a5); a6 = fmaf(h0, w6, a6); a7 = fmaf(h0, w7, a7);
+            b0 = fmaf(h1, w0, b0); b1 = fmaf(h1, w1, b1); b2 = fmaf(h1, w2, b2); b3 = fmaf(h1, w3, b3);
+            b4 = fmaf(h1, w4, b4); b5 = fmaf(h1, w5, b5); b6 = fmaf(h1, w6, b6); b7 = fmaf(h1, w7, b7);
+            if (has2) {
+                c0 = fmaf(h2, w0, c0); c1 = fmaf(h2, w1, c1); c2 = fmaf(h2, w2, c2); c3 = fmaf(h2, w3, c3);
+                c4 = fmaf(h2, w4, c4); c5 = fmaf(h2, w5, c5); c6 = fmaf(h2, w6, c6); c7 = fmaf(h2, w7, c7);
+            }
+            if (has3) {
+                d0 = fmaf(h3, w0, d0); d1 = fmaf(h3, w1, d1); d2 = fmaf(h3, w2, d2); d3 = fmaf(h3, w3, d3);
+                d4 = fmaf(h3, w4, d4); d5 = fmaf(h3, w5, d5); d6 = fmaf(h3, w6, d6); d7 = fmaf(h3, w7, d7);
+            }
+        }
+        reduce_and_store(ent_dst[e0 + 0], a0, a1, a2, a3, a4, a5, a6, a7);
+        reduce_and_store(ent_dst[e0 + 1], b0, b1, b2, b3, b4, b5, b6, b7);
+        if (has2) reduce_and_store(ent_dst[e0 + 2], c0, c1, c2, c3, c4, c5, c6, c7);
+        if (has3) reduce_and_store(ent_dst[e0 + 3], d0, d1, d2, d3, d4, d5, d6, d7);
     } else {
-        for (int eb = 0; eb < ne; eb += 2) {
-            const bool has1 = (eb + 1) < ne;
+        for (int eb = 0; eb < ne; eb += 4) {
+            const bool has1 = (eb + 1) < ne, has2 = (eb + 2) < ne, has3 = (eb + 3) < ne;
             float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
             float b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
+            float c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, c7 = 0;
+            float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
             for (int idx = warp + blockIdx.z * 8; idx < cnt; idx += 32) {
                 const float* hs = h_base + (size_t) idx * ne + eb;
                 const float h0 = __ldg(&hs[0]);
                 const float h1 = has1 ? __ldg(&hs[1]) : 0.0f;
-                if (h0 == 0.0f && h1 == 0.0f) continue;
+                const float h2 = has2 ? __ldg(&hs[2]) : 0.0f;
+                const float h3 = has3 ? __ldg(&hs[3]) : 0.0f;
+                if (h0 == 0.0f && h1 == 0.0f && h2 == 0.0f && h3 == 0.0f) continue;
                 const int j = (int) __ldg(&ids_g[idx]);
                 float w0, w1, w2, w3, w4, w5, w6, w7;
                 load_row8_mx4(wt, j, ob, blk, lane, widx, w0, w1, w2, w3, w4, w5, w6, w7);
@@ -335,9 +457,19 @@ a37_split_k(const unsigned long long* __restrict__ grp_wt_ptr,
                     b0 = fmaf(h1, w0, b0); b1 = fmaf(h1, w1, b1); b2 = fmaf(h1, w2, b2); b3 = fmaf(h1, w3, b3);
                     b4 = fmaf(h1, w4, b4); b5 = fmaf(h1, w5, b5); b6 = fmaf(h1, w6, b6); b7 = fmaf(h1, w7, b7);
                 }
+                if (has2) {
+                    c0 = fmaf(h2, w0, c0); c1 = fmaf(h2, w1, c1); c2 = fmaf(h2, w2, c2); c3 = fmaf(h2, w3, c3);
+                    c4 = fmaf(h2, w4, c4); c5 = fmaf(h2, w5, c5); c6 = fmaf(h2, w6, c6); c7 = fmaf(h2, w7, c7);
+                }
+                if (has3) {
+                    d0 = fmaf(h3, w0, d0); d1 = fmaf(h3, w1, d1); d2 = fmaf(h3, w2, d2); d3 = fmaf(h3, w3, d3);
+                    d4 = fmaf(h3, w4, d4); d5 = fmaf(h3, w5, d5); d6 = fmaf(h3, w6, d6); d7 = fmaf(h3, w7, d7);
+                }
             }
-            reduce_and_store(ent_dst[e0 + eb], a0, a1, a2, a3, a4, a5, a6, a7);
+            reduce_and_store(ent_dst[e0 + eb + 0], a0, a1, a2, a3, a4, a5, a6, a7);
             if (has1) reduce_and_store(ent_dst[e0 + eb + 1], b0, b1, b2, b3, b4, b5, b6, b7);
+            if (has2) reduce_and_store(ent_dst[e0 + eb + 2], c0, c1, c2, c3, c4, c5, c6, c7);
+            if (has3) reduce_and_store(ent_dst[e0 + eb + 3], d0, d1, d2, d3, d4, d5, d6, d7);
         }
     }
 }
@@ -407,7 +539,7 @@ __global__ void a37_fast_up(const unsigned long long* blobs, const int* gs, cons
     __shared__ alignas(16) uint8_t sw[8 * 1632];
     __shared__ alignas(16) uint8_t sx[8 * 864];
     const auto* src = reinterpret_cast<const uint8_t*>(blobs[g]) + b * 32 * 408;
-    for (int i = threadIdx.x; i < 816; i += 256) mxfp4_cp_async_ca_16(sw + 16 * i, src + 16 * i);
+    for (int i = threadIdx.x; i < 816; i += 256) { unsigned sa = (unsigned)__cvta_generic_to_shared(sw + 16 * i); asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(src + 16 * i)); }
     for (int i = threadIdx.x; i < ne * 54; i += 256)
         mxfp4_cp_async_ca_16(sx + 16 * i, reinterpret_cast<const uint8_t*>(xq + tok[first + i / 54] * 24) + 16 * (i % 54));
     mxfp4_cp_async_commit();
