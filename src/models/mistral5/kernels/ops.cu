@@ -454,9 +454,11 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
     const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
+    // State comes from the previous token step (independent of gdp_conv_prep); stream it before pdl_wait().
     float s[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) s[i] = srow[lane + 32 * i];
+    for (int i = 0; i < 4; ++i) s[i] = __ldcs(&srow[lane + 32 * i]);
+    bk::pdl_wait();
     const float qscale = 1.0f / sqrtf((float) kGdpK);
     ScanRow<N> cur, nxt;
     scan_load<N>(cur, conv, ab, heads, h, v, lane);
@@ -482,7 +484,7 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
         cur = nxt;
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
+    for (int i = 0; i < 4; ++i) __stcs(&orow[lane + 32 * i], s[i]);
 }
 
 template <int N>
@@ -490,7 +492,6 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
                                                                    int64_t ld_ab, const float* __restrict__ state,
                                                                    float* __restrict__ state_out, int rows, int heads,
                                                                    float* __restrict__ out) {
-    bk::pdl_wait();
     scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
 
@@ -498,7 +499,6 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
 template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t ld_ab, int heads, float* __restrict__ out,
                                                                         const GdpSeg* __restrict__ segs, GdpOff off) {
-    bk::pdl_wait();
     const GdpSeg sg = segs[blockIdx.y];
     scan_rows<N>(sg.rec_conv + off.rec, sg.rec_ab + off.ab, ld_ab, sg.state + off.state, sg.state_win + off.state, sg.rows,
                  heads, out + (size_t) sg.row0 * heads * kGdpV);
