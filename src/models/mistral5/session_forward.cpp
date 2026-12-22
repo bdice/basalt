@@ -174,17 +174,28 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
-        static const bool gdp_slice_on = [] {
+        static const int gdp_slice_rows = [] {
             const char* e = std::getenv("MISTRAL5_GDP_SLICE");
-            return !e || e[0] != '0';
+            if (e) {
+                const int v = std::atoi(e);
+                return v <= 0 ? 0 : (v == 1 ? 128 : v);
+            }
+            // Keep w.proj + w.conv + w.go + state (~13.8 MiB at 64 rows vs ~24.4 MiB at 128) inside <=32 MiB L2 caches.
+            int dev = 0, l2_bytes = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
+                l2_bytes > 0 && l2_bytes <= 32 * 1024 * 1024) {
+                return 64;
+            }
+            return 128;
         }();
-        if (gdp_slice_on && rows > 128 && prompt_rows(rows)) {
+        if (gdp_slice_rows > 0 && rows > gdp_slice_rows && prompt_rows(rows)) {
             if (prefill_fuse_enabled() && prompt_ != nullptr) {
                 const int64_t oc = s.out_cols();
                 uint8_t* xq_c = prompt_->xq_codes();
                 uint8_t* xq_s = prompt_->xq_scales(rows, (int) oc);
-                for (int r0 = 0; r0 < rows; r0 += 128) {
-                    const int n = std::min(128, rows - r0);
+                for (int r0 = 0; r0 < rows; r0 += gdp_slice_rows) {
+                    const int n = std::min(gdp_slice_rows, rows - r0);
                     gdp_conv_prep(w.proj + (size_t) r0 * P, P, b.gdp.conv, cst, n, s, w.conv, nullptr,
                                   ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
                     gdp_conv_commit(w.proj + (size_t) r0 * P, P, 0, cst, 1, n, s, stream_);
@@ -197,8 +208,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                 prompt_->mx8_preq(b.gdp.out, rows, w.upd, stream_);
                 return;
             }
-            for (int r0 = 0; r0 < rows; r0 += 128) {
-                const int n = std::min(128, rows - r0);
+            for (int r0 = 0; r0 < rows; r0 += gdp_slice_rows) {
+                const int n = std::min(gdp_slice_rows, rows - r0);
                 gdp_conv_prep(w.proj + (size_t) r0 * P, P, b.gdp.conv, cst, n, s, w.conv, nullptr,
                               ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
                 gdp_conv_commit(w.proj + (size_t) r0 * P, P, 0, cst, 1, n, s, stream_);

@@ -817,7 +817,7 @@ void run(const Product& p, void* stream) {
     a.swizzle_n = 0;
     a.swizzle_blocks = 0;
     if (swiz_on && !p.w_mxfp4 && p.n == 1 && p.blocks >= 4 && a.row_tiles >= 16) {
-        a.swizzle_n = 8;
+        a.swizzle_n = 10;
         a.swizzle_blocks = p.blocks;
     }
     a.gate_softcap = p.gate_softcap;
