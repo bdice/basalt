@@ -227,7 +227,7 @@ struct GemmArgs {
     float* dst;
     uint16_t* dst_f16;
     int64_t ld_dst;
-    int n, w_cols, half, row_tiles;
+    int n, w_cols, half, row_tiles, swizzle_n, swizzle_blocks;
     float gate_softcap, up_softcap;
     bool gelu;
     uint8_t* mx_codes;   // the plain product's squared-ReLU rows as MXFP8 planes (codes, then scales), in place of dst
@@ -317,7 +317,22 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     // W4 tasks are one 1D grid in expert-major order, row tile outer and token block inner: each row tile's
     // weight slice stays hot across an expert's token blocks.
     const int rt = a.row_tiles;
-    const int key = W4 ? (int) blockIdx.x : (int) blockIdx.y;
+    int bx = (int) blockIdx.x, by = (int) blockIdx.y;
+    if constexpr (!W4) {
+        if (a.swizzle_n > 0) {
+            const int n_tp = a.swizzle_blocks;
+            const int linear = by * rt + bx;
+            const int group_blocks = a.swizzle_n * n_tp;
+            const int grp = linear / group_blocks;
+            const int rem = linear - grp * group_blocks;
+            const int r0 = grp * a.swizzle_n;
+            const int r_cnt = min(a.swizzle_n, rt - r0);
+            int stp = rem / r_cnt;
+            bx = r0 + (rem - stp * r_cnt);
+            by = (grp & 1) ? (n_tp - 1 - stp) : stp;
+        }
+    }
+    const int key = W4 ? bx : by;
     if (key >= (W4 ? a.blk_off[a.n] * rt : a.blk_off[a.n])) return;
     int lo = 0, hi = a.n;
     while (hi - lo > 1) {
@@ -333,7 +348,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         tp = local - rb * nb;
     } else {
         tp = key - a.blk_off[j];
-        rb = (int) blockIdx.x;
+        rb = bx;
     }
     const int cnt = a.bounds[j + 1] - a.bounds[j];
     const int first = tp * BT;
@@ -773,6 +788,21 @@ void run(const Product& p, void* stream) {
     a.w_cols = (int) p.w_cols;
     a.half = (int) (p.w_rows / 2);
     a.row_tiles = (int) (p.w_rows / kBR);
+    static const bool swiz_on = [] {
+        const char* e = std::getenv("MISTRAL5_PREFILL_SWIZ");
+        if (e && e[0] == '0') return false;
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    a.swizzle_n = 0;
+    a.swizzle_blocks = 0;
+    if (swiz_on && !p.w_mxfp4 && p.n == 1 && p.blocks >= 4 && a.row_tiles >= 16) {
+        a.swizzle_n = (a.w_cols >= 8192) ? 4 : 8;
+        a.swizzle_blocks = p.blocks;
+    }
     a.gate_softcap = p.gate_softcap;
     a.up_softcap = p.up_softcap;
     a.gelu = p.gelu;
