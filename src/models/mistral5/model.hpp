@@ -35,6 +35,7 @@ struct Mx8 {
     const void* q4 = nullptr;
     const void* q4k = nullptr;
     const uint8_t* nv4 = nullptr;
+    const uint8_t* mx8_lt = nullptr;
 };
 /// A BF16 matrix [rows][K] on the card, with an optional MXFP8 decode copy (MISTRAL5_LATENT=mx8).
 struct Bf16 {
@@ -119,6 +120,7 @@ public:
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
+    bool prefill_lt() const { return prefill_lt_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -191,6 +193,7 @@ private:
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
+    bool prefill_lt_ = false;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;

@@ -1017,7 +1017,16 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_w4a4_kernel(const GemmArgs a
                         v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
                             (unsigned) p[3 * kB4Block] << 24;
                     }
-                    sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
+                    v = v & ~__vcmpeq4(v, 0xffffffffu);
+                    if constexpr (ActNvfp4) {
+                        const uint32_t u0 = (v & 0xFFu) ? ue8m0_to_ue4m3_boost6((uint8_t) (v & 0xFFu)) : 0u;
+                        const uint32_t u1 = ((v >> 8) & 0xFFu) ? ue8m0_to_ue4m3_boost6((uint8_t) ((v >> 8) & 0xFFu)) : 0u;
+                        const uint32_t u2 = ((v >> 16) & 0xFFu) ? ue8m0_to_ue4m3_boost6((uint8_t) ((v >> 16) & 0xFFu)) : 0u;
+                        const uint32_t u3 = ((v >> 24) & 0xFFu) ? ue8m0_to_ue4m3_boost6((uint8_t) ((v >> 24) & 0xFFu)) : 0u;
+                        sfb[r] = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24);
+                    } else {
+                        sfb[r] = v;
+                    }
                 }
 
                 auto step2 = [&]<int KPAIR>() {
@@ -1073,11 +1082,7 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_w4a4_kernel(const GemmArgs a
                         }
                         unsigned sfb_use = sfb[r];
                         if constexpr (ActNvfp4) {
-                            const uint8_t e0 = (uint8_t) ((sfb[r] >> (kBlk0 * 8)) & 0xFFu);
-                            const uint8_t e1 = (uint8_t) ((sfb[r] >> (kBlk1 * 8)) & 0xFFu);
-                            const uint32_t u0 = e0 ? ue8m0_to_ue4m3_boost6(e0) : 0u;
-                            const uint32_t u1 = e1 ? ue8m0_to_ue4m3_boost6(e1) : 0u;
-                            sfb_use = u0 | (u0 << 8) | (u1 << 16) | (u1 << 24);
+                            sfb_use = __byte_perm(sfb[r], sfb[r], KPAIR == 0 ? 0x1100u : 0x3322u);
                         }
 #pragma unroll
                         for (int mt = 0; mt < LiveMT; ++mt) {
@@ -1120,7 +1125,7 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_w4a4_kernel(const GemmArgs a
                     for (int e = 0; e < 2; ++e) {
                         const float x = ActNvfp4 ? (acc[mt][r][2 * h + e] * a.out_scale) : acc[mt][r][2 * h + e];
                         if (x > 0.0f) {
-                            const float c = cap * tanhf(x * inv_cap);
+                            const float c = cap * fast_tanh(x * inv_cap);
                             v[2 * r + e] = c * c;
                             amax = fmaxf(amax, v[2 * r + e]);
                         } else {

@@ -167,7 +167,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
             l2_bytes > 0 && l2_bytes <= 32 * 1024 * 1024) {
-            return 64;
+            return 128;
         }
         return 128;
     }();
@@ -204,26 +204,48 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             if (prefill_fuse_enabled() && prompt_ != nullptr) {
                 const int64_t oc = s.out_cols();
                 const bool out_nv4 = b.gdp.out.nv4 != nullptr;
+                const bool out_lt = m_.prefill_lt() && (b.gdp.out.mx8_lt != nullptr);
                 uint8_t* xq_c = prompt_->xq_codes();
                 uint8_t* xq_s = out_nv4 ? prompt_->xq_scales_w4(rows, (int) oc) : prompt_->xq_scales(rows, (int) oc);
                 const auto run_gdp_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
+                    static const bool conv_bf16 = [] {
+                        if (const char* e = std::getenv("MISTRAL5_GDP_CONV_BF16")) return e[0] != '0';
+                        int d = 0, maj = 0, min = 0;
+                        return cudaGetDevice(&d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                               maj == 12 && min == 1;
+                    }();
                     if (use_bf16_proj) {
                         const uint16_t* proj_b = reinterpret_cast<const uint16_t*>(w.proj);
+                        uint16_t* conv_b = reinterpret_cast<uint16_t*>(w.conv);
                         for (int off = 0; off < seg_rows; off += gdp_slice_rows) {
                             const int r0 = seg_r0 + off;
                             const int n = std::min(gdp_slice_rows, seg_rows - off);
-                            gdp_conv_prep_bf16(proj_b + (size_t) r0 * P, P, b.gdp.conv, cst_s, n, s, w.conv, nullptr,
-                                               ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-                            gdp_conv_commit_bf16(proj_b + (size_t) r0 * P, P, 0, cst_s, 1, n, s, stream_);
-                            gdp_gram(w.conv, ab + (size_t) r0 * lab, lab, n, s, stream_);
-                            gdp_scan_prompt(w.conv, ab + (size_t) r0 * lab, lab, st_s, st_s, n, s, w.go, stream_);
+                            const bool from_proj = (off >= s.conv - 1);
+                            if (conv_bf16) {
+                                gdp_conv_prep_bf16_out(proj_b + (size_t) r0 * P, P, b.gdp.conv, cst_s, n, s, conv_b,
+                                                       ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_, from_proj);
+                                gdp_gram_bf16(conv_b, ab + (size_t) r0 * lab, lab, n, s, stream_);
+                                gdp_scan_prompt_bf16(conv_b, ab + (size_t) r0 * lab, lab, st_s, st_s, n, s, w.go, stream_);
+                            } else {
+                                gdp_conv_prep_bf16(proj_b + (size_t) r0 * P, P, b.gdp.conv, cst_s, n, s, w.conv, nullptr,
+                                                   ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_, from_proj);
+                                gdp_gram(w.conv, ab + (size_t) r0 * lab, lab, n, s, stream_);
+                                gdp_scan_prompt(w.conv, ab + (size_t) r0 * lab, lab, st_s, st_s, n, s, w.go, stream_);
+                            }
                             if (out_nv4)
                                 gdp_gate_norm_nvfp4_bf16(w.go, proj_b + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
                                                          xq_c + (size_t) r0 * (oc >> 1), xq_s + (size_t) r0 * (oc >> 4), stream_);
+                            else if (out_lt)
+                                gdp_gate_norm_mxfp8_bf16(w.go, proj_b + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                                                         xq_c + (size_t) r0 * oc, xq_s, stream_, true, r0);
                             else
                                 gdp_gate_norm_mxfp8_bf16(w.go, proj_b + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
                                                          xq_c + (size_t) r0 * oc, xq_s + (size_t) r0 * (oc >> 5), stream_);
                         }
+                        if (seg_rows > 0)
+                            gdp_conv_commit_bf16(proj_b + (size_t) seg_r0 * P, P, 0, cst_s, 1, seg_rows, s, stream_);
                     } else {
                         for (int off = 0; off < seg_rows; off += gdp_slice_rows) {
                             const int r0 = seg_r0 + off;
@@ -567,8 +589,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Mlp) {
             if (pfuse) {
                 const bool nv4_u = b.up.nv4 != nullptr;
-                step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, prompt_->xq_codes(),
-                      nv4_u ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_u},
+                const bool lt_u = m_.prefill_lt() && (b.up.nv4 != nullptr || b.up.mx8_lt != nullptr);
+                step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, nullptr, prompt_->xq_codes(),
+                      nv4_u ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_u, lt_u},
                      {}, 1);
                 if (bf16_upd) prompt_->mlp_preq_bf16(b.up, b.down, rows, reinterpret_cast<uint16_t*>(w.upd), stream_);
                 else prompt_->mlp_preq(b.up, b.down, rows, w.upd, stream_);
@@ -593,10 +616,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 float* xa_fp32 = b.b.kind == Kind::Gdp ? nullptr : w.xa;
                 const Mx8& in_m = b.b.kind == Kind::Gdp ? b.gdp.in : b.sdsa.qkv;
                 const bool nv4_in = in_m.nv4 != nullptr;
+                const bool lt_in = m_.prefill_lt() && (in_m.nv4 != nullptr || in_m.mx8_lt != nullptr);
                 uint16_t* r_bf16 = prompt_fork ? prompt_->aux_xb_buf() : nullptr;
-                step({b.moe.read, b.moe.norm, w.xr, nullptr, r_bf16},
-                     {b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), prompt_->xq_codes(),
-                      nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in},
+                uint16_t* r_bf16_lo = prompt_fork ? reinterpret_cast<uint16_t*>(w.xr) : nullptr;
+                float* r_fp32 = prompt_fork ? nullptr : w.xr;
+                step({b.moe.read, b.moe.norm, r_fp32, nullptr, r_bf16, r_bf16_lo},
+                     {b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), nullptr, prompt_->xq_codes(),
+                      nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in, lt_in},
                      2);
             } else {
                 step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
@@ -622,8 +648,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale,
                 ra.gate = bk::RouterGate::Sigmoid;
                 if (pfuse) {
-                    prompt_->aux_route_preq(w.xr, rows, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids,
-                                            w.rw, w.lat);
+                    prompt_->aux_route_preq_lo(reinterpret_cast<const uint16_t*>(w.xr), rows, b.moe.router.w, b.moe.bias, ra,
+                                               b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat);
                     prompt_->latent(w.lat, rows, aux);
                     prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
                     latent_combine_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
@@ -648,8 +674,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 float* xa_fp32 = b.b.kind == Kind::Gdp ? nullptr : w.xa;
                 const Mx8& in_m = b.b.kind == Kind::Gdp ? b.gdp.in : b.sdsa.qkv;
                 const bool nv4_in = in_m.nv4 != nullptr;
-                step({b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), prompt_->xq_codes(),
-                      nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in},
+                const bool lt_in = m_.prefill_lt() && (in_m.nv4 != nullptr || in_m.mx8_lt != nullptr);
+                step({b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), nullptr, prompt_->xq_codes(),
+                      nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in, lt_in},
                      {}, 1);
             } else {
                 step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
@@ -661,8 +688,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer < 0) continue;
         if (pfuse) {
             const bool nv4_sh = b.moe.sh_up.nv4 != nullptr;
-            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, prompt_->xq_codes(),
-                  nv4_sh ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_sh},
+            const bool lt_sh = m_.prefill_lt() && (b.moe.sh_up.nv4 != nullptr || b.moe.sh_up.mx8_lt != nullptr);
+            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, nullptr, prompt_->xq_codes(),
+                  nv4_sh ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_sh, lt_sh},
                  {}, 1);
             shared_expert(w, b.moe, w.xf, rows, w.upd, true, bf16_upd);
         } else {

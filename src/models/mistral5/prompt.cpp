@@ -15,9 +15,11 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include <cublasLt.h>
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <unordered_map>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -47,6 +49,8 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, fork_ev_, join_ev_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    if (lt_cache_) delete static_cast<std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>*>(lt_cache_);
+    if (lt_) cublasLtDestroy((cublasLtHandle_t) lt_);
     if (aux_blas_) cublasDestroy((cublasHandle_t) aux_blas_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (aux_) cudaStreamDestroy(aux_);
@@ -143,6 +147,11 @@ bool PromptPath::init(std::string& err) {
     aux_blas_ = ah;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     cublasSetMathMode(ah, CUBLAS_DEFAULT_MATH);
+    cublasLtHandle_t lth = nullptr;
+    if (cublasLtCreate(&lth) == CUBLAS_STATUS_SUCCESS) {
+        lt_ = lth;
+        lt_cache_ = new std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>();
+    }
     return open_bounce(err);
 }
 
@@ -153,12 +162,12 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     Work w;
     uint64_t sum = 0;
     work_layout(w, g, rows, context, nullptr, &sum);
-    sum += mx::act_bytes(R, wide);
+    sum += mx::act_bytes(R, wide) + 128 * (uint64_t) (wide >> 4);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += 2 * (uint64_t) R * g.n_embd * 2 + 2 * kBlasWorkspace;
-    sum += ExpertBufs::hidden_bytes(g, rows) + mx::act_bytes(R, g.n_ff);
+    sum += ExpertBufs::hidden_bytes(g, rows) + mx::act_bytes(R, g.n_ff) + 128 * (uint64_t) (g.n_ff >> 5);
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -174,14 +183,14 @@ cudaError_t PromptPath::alloc_all() {
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
-    xq_ = a(mx::act_bytes(R, wide));
+    xq_ = a(mx::act_bytes(R, wide) + 128 * (size_t) (wide >> 4));
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = a(ExpertBufs::hidden_bytes(g, rows_));
-    sh_xq_h_ = a(mx::act_bytes(R, g.n_ff));
+    sh_xq_h_ = a(mx::act_bytes(R, g.n_ff) + 128 * (size_t) (g.n_ff >> 5));
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -560,7 +569,80 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
+void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
+                         int M, int N, int K, float alpha, void* y, bool out_bf16, cudaStream_t st) {
+    const auto lt = static_cast<cublasLtHandle_t>(lt_);
+    cublasLtMatmulDesc_t desc = nullptr;
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("mistral5 prompt lt_gemm: desc create failed");
+    const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    const cublasLtMatmulMatrixScale_t sm = nv4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                                               : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
+
+    const cudaDataType_t dt_in = nv4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+    const cudaDataType_t dt_out = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+    cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+    cublasLtMatrixLayoutCreate(&lA, dt_in, (uint64_t) K, (uint64_t) M, (int64_t) K);
+    cublasLtMatrixLayoutCreate(&lB, dt_in, (uint64_t) K, (uint64_t) N, (int64_t) K);
+    cublasLtMatrixLayoutCreate(&lC, dt_out, (uint64_t) M, (uint64_t) N, (int64_t) M);
+
+    auto* cache = static_cast<std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>*>(lt_cache_);
+    const uint64_t key = ((uint64_t) nv4 << 63) | ((uint64_t) out_bf16 << 62) |
+                         ((uint64_t) (M & 0xFFFFFu) << 40) | ((uint64_t) (N & 0xFFFFFu) << 20) | (uint64_t) (K & 0xFFFFFu);
+    cublasLtMatmulAlgo_t algo{};
+    bool has_algo = false;
+    if (cache) {
+        if (auto it = cache->find(key); it != cache->end()) {
+            algo = it->second;
+            has_algo = true;
+        }
+    }
+    if (!has_algo) {
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        const size_t ws_b = kBlasWorkspace;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
+        cublasLtMatmulHeuristicResult_t res{};
+        int nres = 0;
+        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lC, pref, 1, &res, &nres);
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (hs != CUBLAS_STATUS_SUCCESS || nres == 0) {
+            cublasLtMatrixLayoutDestroy(lA);
+            cublasLtMatrixLayoutDestroy(lB);
+            cublasLtMatrixLayoutDestroy(lC);
+            cublasLtMatmulDescDestroy(desc);
+            throw std::runtime_error("mistral5 prompt lt_gemm: heuristic failed (" + std::to_string((int) hs) + ")");
+        }
+        algo = res.algo;
+        if (cache) (*cache)[key] = algo;
+    }
+
+    const float beta = 0.0f;
+    const cublasStatus_t ms = cublasLtMatmul(lt, desc, &alpha, w_codes, lA, a_codes, lB, &beta, y, lC, y, lC, &algo,
+                                             blas_ws_, kBlasWorkspace, st);
+    cublasLtMatrixLayoutDestroy(lA);
+    cublasLtMatrixLayoutDestroy(lB);
+    cublasLtMatrixLayoutDestroy(lC);
+    cublasLtMatmulDescDestroy(desc);
+    if (ms != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("mistral5 prompt lt_gemm: matmul failed (" + std::to_string((int) ms) + ")");
+}
+
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && m.mx8_lt) {
+        uint8_t* ac = xq_codes();
+        uint8_t* as = xq_scales(rows, (int) m.K);
+        quantize_f32_to_mxfp8_lt(x, rows, (int) m.K, ac, as, st);
+        const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+        lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, ac, as, (int) m.rows, rows, (int) m.K, 1.0f, y, false, st);
+        return;
+    }
     plan_rows(rows, st);
     if (m.nv4) mx::quantize_tokens_nvfp4(x, rows, m.K, m.K, xq_, st);
     else mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
@@ -571,6 +653,14 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 }
 
 void PromptPath::mx8_bf16(const Mx8& m, const float* x, int rows, uint16_t* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && m.mx8_lt) {
+        uint8_t* ac = xq_codes();
+        uint8_t* as = xq_scales(rows, (int) m.K);
+        quantize_f32_to_mxfp8_lt(x, rows, (int) m.K, ac, as, st);
+        const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+        lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, ac, as, (int) m.rows, rows, (int) m.K, 1.0f, y, true, st);
+        return;
+    }
     plan_rows(rows, st);
     if (m.nv4) mx::quantize_tokens_nvfp4(x, rows, m.K, m.K, xq_, st);
     else mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
@@ -581,6 +671,18 @@ void PromptPath::mx8_bf16(const Mx8& m, const float* x, int rows, uint16_t* y, c
 }
 
 void PromptPath::mx8_preq(const Mx8& m, int rows, float* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && (m.nv4 || m.mx8_lt)) {
+        if (m.nv4) {
+            const size_t wsc_off = ((size_t) m.rows * (size_t) (m.K >> 1) + 15) & ~(size_t) 15;
+            lt_gemm(true, m.nv4, m.nv4 + wsc_off, xq_codes(), xq_scales_w4(rows, (int) m.K),
+                    (int) m.rows, rows, (int) m.K, 1.0f / 512.0f, y, false, st);
+        } else {
+            const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+            lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, xq_codes(), xq_scales(rows, (int) m.K),
+                    (int) m.rows, rows, (int) m.K, 1.0f, y, false, st);
+        }
+        return;
+    }
     plan_rows(rows, st);
     mx::Product p = one(m, xq_, rows);
     p.dst = y;
@@ -589,6 +691,18 @@ void PromptPath::mx8_preq(const Mx8& m, int rows, float* y, cudaStream_t st) {
 }
 
 void PromptPath::mx8_preq_bf16(const Mx8& m, int rows, uint16_t* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && (m.nv4 || m.mx8_lt)) {
+        if (m.nv4) {
+            const size_t wsc_off = ((size_t) m.rows * (size_t) (m.K >> 1) + 15) & ~(size_t) 15;
+            lt_gemm(true, m.nv4, m.nv4 + wsc_off, xq_codes(), xq_scales_w4(rows, (int) m.K),
+                    (int) m.rows, rows, (int) m.K, 1.0f / 512.0f, y, true, st);
+        } else {
+            const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+            lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, xq_codes(), xq_scales(rows, (int) m.K),
+                    (int) m.rows, rows, (int) m.K, 1.0f, y, true, st);
+        }
+        return;
+    }
     plan_rows(rows, st);
     mx::Product p = one(m, xq_, rows);
     p.dst_bf16 = y;
@@ -597,6 +711,20 @@ void PromptPath::mx8_preq_bf16(const Mx8& m, int rows, uint16_t* y, cudaStream_t
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
+        uint8_t* ac = xq_codes();
+        uint8_t* as = xq_scales(rows, (int) up.K);
+        quantize_f32_to_mxfp8_lt(x, rows, (int) up.K, ac, as, st);
+        const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, ac, as, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
+        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
+        relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+        const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
+        lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y, false, st);
+        return;
+    }
     plan_rows(rows, st);
     if (up.nv4) mx::quantize_tokens_nvfp4(x, rows, up.K, up.K, xq_, st);
     else mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
@@ -615,6 +743,18 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
 }
 
 void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
+        const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, xq_codes(), xq_scales(rows, (int) up.K),
+                (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
+        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
+        relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+        const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
+        lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y, false, st);
+        return;
+    }
     plan_rows(rows, st);
     mx::Product u = one(up, xq_, rows);
     void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
@@ -631,6 +771,18 @@ void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cu
 }
 
 void PromptPath::mlp_preq_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
+        const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, xq_codes(), xq_scales(rows, (int) up.K),
+                (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
+        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
+        relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+        const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
+        lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y, true, st);
+        return;
+    }
     plan_rows(rows, st);
     mx::Product u = one(up, xq_, rows);
     void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
@@ -738,6 +890,25 @@ void PromptPath::aux_route_preq(const float* x, int rows, const uint16_t* router
     gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false);
     bf16_lo(x, aux_xb_, n, aux_);
     gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true);
+    bk::router_select(rlog, bias, rows, ra, ids, rw, aux_);
+}
+
+void PromptPath::aux_route_preq_lo(const uint16_t* x_lo, int rows, const uint16_t* router, const float* bias,
+                                   const bk::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids,
+                                   float* rw, float* lat) {
+    const Geometry& g = m_.geo();
+    const int64_t E = g.n_embd;
+    gemm_aux_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false);
+    gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false);
+    const cublasHandle_t h = (cublasHandle_t) aux_blas_;
+    cublasSetStream(h, aux_);
+    cublasSetWorkspace(h, aux_blas_ws_, kBlasWorkspace);
+    const float one = 1.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) g.n_expert, rows, (int) E, &one, router,
+                                          CUDA_R_16BF, (int) E, x_lo, CUDA_R_16BF, (int) E, &one, rlog, CUDA_R_32F,
+                                          (int) g.n_expert, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("mistral5 prompt aux_route_preq_lo: cuBLAS status " + std::to_string((int) e));
     bk::router_select(rlog, bias, rows, ra, ids, rw, aux_);
 }
 

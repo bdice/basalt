@@ -140,6 +140,9 @@ public:
     void aux_route_preq(const float* x, int rows, const uint16_t* router, const float* bias,
                         const basalt::kernels::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids,
                         float* rw, float* lat);
+    void aux_route_preq_lo(const uint16_t* x_lo, int rows, const uint16_t* router, const float* bias,
+                           const basalt::kernels::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids,
+                           float* rw, float* lat);
     void aux_bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void aux_bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y);
     void aux_bf16_preq_bf16(const uint16_t* w, int64_t n_out, int64_t K, int rows, uint16_t* y, int64_t ld_y);
@@ -148,6 +151,8 @@ private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
     void gemm_aux_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate);
+    void lt_gemm(bool nv4, const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
+                 int M, int N, int K, float alpha, void* y, bool out_bf16, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
@@ -176,6 +181,8 @@ private:
     uint16_t* aux_xb_ = nullptr;                     // Shortcut MoE aux stream BF16 input rows
     void* blas_ = nullptr;                           // cublasHandle_t
     void* aux_blas_ = nullptr;                       // Shortcut MoE aux stream cublasHandle_t
+    void* lt_ = nullptr;                             // cublasLtHandle_t for SM121 FP4/MXFP8 prefill
+    void* lt_cache_ = nullptr;                       // cached cublasLtMatmulAlgo_t table (opaque)
     void* blas_ws_ = nullptr;
     void* aux_blas_ws_ = nullptr;
     ExpertBufs eb_;

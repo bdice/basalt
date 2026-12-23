@@ -30,6 +30,11 @@ constexpr int kPer = 4;        // values a thread at most: rows of up to kSplit 
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+__device__ __forceinline__ size_t sf_idx_128x4_st(int r, int kb, int k_blocks) {
+    const int kt = (k_blocks + 3) >> 2;
+    return (((size_t) (r >> 7) * kt + (kb >> 2)) << 9) + ((r & 31) << 4) + (((r >> 5) & 3) << 2) + (kb & 3);
+}
+
 __device__ __forceinline__ void mxfp8_put_warp32(float v, uint8_t* codes_dst, uint8_t* scale_dst) {
     float amax = fabsf(v);
 #pragma unroll
@@ -185,14 +190,22 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
             const float y = o[j][k] * inv[j] * nrm[j][k];
             if (rd.out) rd.out[(size_t) r * W + i] = y;
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
-            if (rd.out_bf16) rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
+            if (rd.out_bf16) {
+                const __nv_bfloat16 h = __float2bfloat16_rn(y);
+                rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(h);
+                if (rd.out_bf16_lo)
+                    rd.out_bf16_lo[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y - __bfloat162float(h)));
+            }
             if (rd.out_mx_codes) {
-                if (rd.out_nv4)
-                    nvfp4_put_warp16(y, rd.out_mx_codes + (size_t) r * (W >> 1) + ((i >> 4) << 3),
-                                     rd.out_mx_scales + (size_t) r * (W >> 4) + (i >> 4));
-                else
-                    mxfp8_put_warp32(y, rd.out_mx_codes + (size_t) r * W + i,
-                                     rd.out_mx_scales + (size_t) r * (W >> 5) + (i >> 5));
+                if (rd.out_nv4) {
+                    uint8_t* sc = rd.out_lt ? (rd.out_mx_scales + sf_idx_128x4_st(r, i >> 4, W >> 4))
+                                            : (rd.out_mx_scales + (size_t) r * (W >> 4) + (i >> 4));
+                    nvfp4_put_warp16(y, rd.out_mx_codes + (size_t) r * (W >> 1) + ((i >> 4) << 3), sc);
+                } else {
+                    uint8_t* sc = rd.out_lt ? (rd.out_mx_scales + sf_idx_128x4_st(r, i >> 5, W >> 5))
+                                            : (rd.out_mx_scales + (size_t) r * (W >> 5) + (i >> 5));
+                    mxfp8_put_warp32(y, rd.out_mx_codes + (size_t) r * W + i, sc);
+                }
             }
         }
     }
@@ -284,14 +297,22 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             const float y = o[j][k] * inv[j] * rd.norm[i];
             if (rd.out) rd.out[(size_t) r * W + i] = y;
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
-            if (rd.out_bf16) rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
+            if (rd.out_bf16) {
+                const __nv_bfloat16 h = __float2bfloat16_rn(y);
+                rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(h);
+                if (rd.out_bf16_lo)
+                    rd.out_bf16_lo[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y - __bfloat162float(h)));
+            }
             if (rd.out_mx_codes) {
-                if (rd.out_nv4)
-                    nvfp4_put_warp16(y, rd.out_mx_codes + (size_t) r * (W >> 1) + ((i >> 4) << 3),
-                                     rd.out_mx_scales + (size_t) r * (W >> 4) + (i >> 4));
-                else
-                    mxfp8_put_warp32(y, rd.out_mx_codes + (size_t) r * W + i,
-                                     rd.out_mx_scales + (size_t) r * (W >> 5) + (i >> 5));
+                if (rd.out_nv4) {
+                    uint8_t* sc = rd.out_lt ? (rd.out_mx_scales + sf_idx_128x4_st(r, i >> 4, W >> 4))
+                                            : (rd.out_mx_scales + (size_t) r * (W >> 4) + (i >> 4));
+                    nvfp4_put_warp16(y, rd.out_mx_codes + (size_t) r * (W >> 1) + ((i >> 4) << 3), sc);
+                } else {
+                    uint8_t* sc = rd.out_lt ? (rd.out_mx_scales + sf_idx_128x4_st(r, i >> 5, W >> 5))
+                                            : (rd.out_mx_scales + (size_t) r * (W >> 5) + (i >> 5));
+                    mxfp8_put_warp32(y, rd.out_mx_codes + (size_t) r * W + i, sc);
+                }
             }
         }
     }
@@ -446,7 +467,16 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
                 reinterpret_cast<float2*>(rd.out)[(size_t) r * W2 + p] = make_float2(y0, y1);
             }
             if (rd.out_bf16) {
-                reinterpret_cast<uint32_t*>(rd.out_bf16)[(size_t) r * W2 + p] = pack2(y0, y1);
+                if (rd.out_bf16_lo) {
+                    const __nv_bfloat16 h0 = __float2bfloat16_rn(y0);
+                    const __nv_bfloat16 h1 = __float2bfloat16_rn(y1);
+                    reinterpret_cast<uint32_t*>(rd.out_bf16)[(size_t) r * W2 + p] =
+                        (uint32_t) __bfloat16_as_ushort(h0) | ((uint32_t) __bfloat16_as_ushort(h1) << 16);
+                    reinterpret_cast<uint32_t*>(rd.out_bf16_lo)[(size_t) r * W2 + p] =
+                        pack2(y0 - __bfloat162float(h0), y1 - __bfloat162float(h1));
+                } else {
+                    reinterpret_cast<uint32_t*>(rd.out_bf16)[(size_t) r * W2 + p] = pack2(y0, y1);
+                }
             }
             if (rd.out_mx_codes) {
                 if (rd.out_nv4) {
@@ -476,7 +506,11 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
                     }
 #endif
                     rd.out_mx_codes[(size_t) r * W2 + p] = packed;
-                    if ((lane & 7) == 0) rd.out_mx_scales[(size_t) r * (W >> 4) + (i >> 4)] = sb;
+                    if ((lane & 7) == 0) {
+                        const size_t idx = rd.out_lt ? sf_idx_128x4_st(r, i >> 4, W >> 4)
+                                                     : ((size_t) r * (W >> 4) + (i >> 4));
+                        rd.out_mx_scales[idx] = sb;
+                    }
                 } else {
                     // 16 contiguous lanes x 2 floats = 32 contiguous elements (exact MXFP8 scale block)
                     float amax = fmaxf(fabsf(y0), fabsf(y1));
@@ -498,7 +532,11 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
                     const uint16_t c0 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(y0 * scale_inv, __NV_SATFINITE, __NV_E4M3));
                     const uint16_t c1 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(y1 * scale_inv, __NV_SATFINITE, __NV_E4M3));
                     reinterpret_cast<uint16_t*>(rd.out_mx_codes)[(size_t) r * W2 + p] = (uint16_t) (c0 | (c1 << 8));
-                    if ((lane & 15) == 0) rd.out_mx_scales[(size_t) r * (W >> 5) + (i >> 5)] = sb;
+                    if ((lane & 15) == 0) {
+                        const size_t idx = rd.out_lt ? sf_idx_128x4_st(r, i >> 5, W >> 5)
+                                                     : ((size_t) r * (W >> 5) + (i >> 5));
+                        rd.out_mx_scales[idx] = sb;
+                    }
                 }
             }
         }

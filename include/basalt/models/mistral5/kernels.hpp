@@ -45,9 +45,11 @@ struct StreamRead {
     float* out = nullptr;
     void* out_q = nullptr;
     uint16_t* out_bf16 = nullptr;
+    uint16_t* out_bf16_lo = nullptr;
     uint8_t* out_mx_codes = nullptr;
     uint8_t* out_mx_scales = nullptr;
     bool out_nv4 = false;
+    bool out_lt = false;
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -188,7 +190,10 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
                    void* stream);
 void gdp_conv_prep_bf16(const uint16_t* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                         float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
-                        void* stream);
+                        void* stream, bool state_from_proj = false);
+void gdp_conv_prep_bf16_out(const uint16_t* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
+                            uint16_t* out, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                            void* stream, bool state_from_proj = false);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
@@ -199,11 +204,14 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 /// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
 /// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
 void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
+void gdp_gram_bf16(const uint16_t* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
 /// gdp_scan of a prompt slice from the inner products gdp_gram wrote: the same recurrence, each row's dots with the state
 /// reduced together in one pass and the steps' coupling from the inner products, so a row costs one reduction chain rather
 /// than one a step (the sums associate differently from gdp_scan's).
 void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream);
+void gdp_scan_prompt_bf16(const uint16_t* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                          const GdpShape& s, float* out, void* stream);
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {
@@ -231,7 +239,7 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                          uint8_t* codes, uint8_t* scales, void* stream);
 void gdp_gate_norm_mxfp8_bf16(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                              uint8_t* codes, uint8_t* scales, void* stream);
+                              uint8_t* codes, uint8_t* scales, void* stream, bool swizzle_128x4 = false, int row_off = 0);
 void gdp_gate_norm_nvfp4(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                          uint8_t* codes, uint8_t* scales, void* stream);
 void gdp_gate_norm_nvfp4_bf16(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
@@ -325,7 +333,14 @@ void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
 /// On-card quantizers for SM121 bandwidth-bound decode (mse_clip applies per-group 7-point MSE range shrinking).
 void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse_clip, void* stream);
 /// Convert an MXFP8 matrix [rows][K] on GPU to split-plane NVFP4 (codes [rows][K/2] + UE4M3 scales [rows][K/16] boosted by 64x).
-void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse_clip, void* stream);
+void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse_clip, void* stream,
+                  bool swizzle_128x4 = false);
+/// Unpack packed 132B-block MXFP8 [rows][K] to split-plane E4M3 codes + cuBLASLt F8_128x4 UE8M0 scales (bit-exact).
+void mx8_to_lt_mx8(const uint8_t* w, void* out, int64_t rows, int64_t K, void* stream);
+/// Quantize FP32 [rows][K] to split-plane E4M3 codes + cuBLASLt F8_128x4 UE8M0 scales.
+void quantize_f32_to_mxfp8_lt(const float* x, int rows, int K, uint8_t* codes, uint8_t* scales, void* stream);
+/// Fused relu(cap*tanh(x/cap))^2 on BF16 [rows][K] -> split-plane E4M3 codes + cuBLASLt F8_128x4 UE8M0 scales.
+void relu2_bf16_to_mxfp8_lt(const uint16_t* x, int rows, int K, float cap, uint8_t* codes, uint8_t* scales, void* stream);
 void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream);
 void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream);
 
