@@ -284,11 +284,15 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream);
+void idx_scores_f16(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
+                    int64_t max_keys, uint16_t* scores, int64_t ld, void* stream);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected in two stages over several blocks, with the same result as one block.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream);
+void idx_topk_f16(const uint16_t* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
+                  int32_t* sel, void* scratch, void* stream);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.

@@ -347,7 +347,29 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const bool use_q8 = !prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
-        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+        static const bool scores_f16 = [] {
+            if (const char* e = std::getenv("MISTRAL5_SDSA_SCORES_FP16")) return e[0] != '0';
+            int dev = 0, maj = 0, min = 0;
+            return cudaGetDevice(&dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        const bool use_f16 = scores_f16 && !use_q8 && g_.top_k == 2048 && kb > 8192 && (idx_stride(sc) & 3) == 0;
+        const int64_t cap = use_f16 ? w.score_cap * 2 : w.score_cap;
+        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, cap / std::max<int64_t>(kb, 1)));
+        auto run_idx = [&](int row_off, int n, int32_t* sel_out) {
+            if (use_f16) {
+                uint16_t* s16 = reinterpret_cast<uint16_t*>(w.scores);
+                idx_scores_f16(w.qf + (size_t) row_off * H * g_.idx_dim, w.qw + (size_t) row_off * H, pos + row_off, n, H,
+                               g_.top_k, sc, kb, s16, kb, stream_);
+                idx_topk_f16(s16, kb, pos + row_off, n, g_.top_k, kb, sel_out, w.top_scr, stream_);
+            } else {
+                idx_scores(w.qf + (size_t) row_off * H * g_.idx_dim, w.qw + (size_t) row_off * H, pos + row_off, n, H,
+                           g_.top_k, sc, kb, w.scores, kb, stream_);
+                idx_topk(w.scores, kb, pos + row_off, n, g_.top_k, kb, sel_out, w.top_scr, stream_);
+            }
+        };
         static const bool e6_on = [] {
             const char* e = std::getenv("MISTRAL5_E6");
             if (e && e[0] == '0') return false;
@@ -363,9 +385,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                 const int count = std::min(nrows - start, limit);
                 for (int r = 0; r < count; r += pass) {
                     const int n = std::min(pass, count - r), i = start + r;
-                    idx_scores(w.qf + (size_t) i * H * g_.idx_dim, w.qw + (size_t) i * H, pos + i, n, H, g_.top_k, sc,
-                               kb, w.scores, kb, stream_);
-                    idx_topk(w.scores, kb, pos + i, n, g_.top_k, kb, w.sel + (size_t) r * g_.top_k, w.top_scr, stream_);
+                    run_idx(i, n, w.sel + (size_t) r * g_.top_k);
                 }
                 sdsa_attend_rows(w.proj + (size_t) start * ld, ld, pos + start, w.sel, count, g_.n_head, g_.top_k,
                                  scale, sc, w.att + (size_t) start * qd, stream_);
@@ -374,9 +394,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         }
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
             const int n = std::min(pass, row0 + nrows - r0);
-            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                       kb, stream_);
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
+            run_idx(r0, n, w.sel);
             if (use_q8)
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                  w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
