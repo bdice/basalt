@@ -168,7 +168,7 @@ protected:
     int64_t defer_read{-1};
     /// A text part this short before the prompt's last token is read as decode windows (both the solo request and a batch
     /// slot, so their replies are the same): many slots' prompts then share one pass over the weights.
-    static constexpr int64_t kWindowReadMax = 128;
+    static constexpr int64_t kWindowReadMax = 256;
     double prompt_ms{};
     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.

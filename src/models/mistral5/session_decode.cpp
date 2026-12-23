@@ -56,6 +56,24 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;   // a refusal leaves the state as it was
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (r.n_tokens > kRows && !r.row_tokens) {
+        if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
+        const bool want = r.next_token || r.logits;
+        const int pre = want ? (r.n_tokens - 1) : r.n_tokens;
+        if (pre > 0) {
+            model::PrefillRequest pr;
+            pr.tokens = r.tokens;
+            pr.n_tokens = pre;
+            pr.pos = r.pos;
+            if (model::Result res = prefill_chunk(pr); !res.ok()) return res;
+        }
+        if (!want) return {};
+        model::DecodeRequest tail = r;
+        tail.tokens = r.tokens + pre;
+        tail.n_tokens = 1;
+        tail.pos = r.pos + pre;
+        return decode_window(tail);
+    }
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));

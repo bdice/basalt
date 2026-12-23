@@ -34,6 +34,23 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
+int Session::batch_capacity() const {
+    if (m_.slots() <= 1 || !m_.experts()->all_on_card()) return m_.batch_rows();
+    return std::max(m_.batch_rows(), 2048);
+}
+
+int Session::prompt_fold_window() const {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_PROMPT_FOLD")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return (on && m_.slots() > 1 && m_.experts()->all_on_card()) ? 256 : 1;
+}
+
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
@@ -43,6 +60,31 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             return false;
         }
     BatchScratch& b = m_.batch();
+    batch_prompt_ = v.w.rows > b.w.R;
+    if (batch_prompt_) {
+        if (!prompt_) {
+            err = "batched prompt requires PromptPath";
+            return false;
+        }
+        bool windows = false;
+        if (!prompt_->begin(stream_, v.w.rows, windows, err)) return false;
+        if (windows) {
+            err = "out of device memory for batched prompt";
+            return false;
+        }
+        segs_.clear();
+        any_head_ = false;
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
+            segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
+            any_head_ = any_head_ || v.head[i] > 0;
+        }
+        b.vhead = false;
+        prompt_->stage_batch(v.w.tokens.data(), v.w.positions.data(), v.w.rows, stream_);
+        return check(err);
+    }
     if (v.w.rows > b.w.R) {
         err = "a batch window of " + std::to_string(v.w.rows) + " rows (at most " + std::to_string(b.w.R) + ")";
         return false;
@@ -102,6 +144,30 @@ void Session::stage_row_kv(int slot, bool mtp) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    if (batch_prompt_) {
+        Work& w = prompt_->work();
+        try {
+            if (prefill_bf16_streams_enabled())
+                embed_streams_bf16(m_.embedding(), w.io, v.w.rows, g_.n_embd, reinterpret_cast<uint16_t*>(w.streams), stream_);
+            else
+                embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+            prompt_->start(stream_);
+            body(w, v.w.rows, 0, 0, false);
+            const int E = g_.n_embd;
+            for (int i = 0; i < v.n; ++i) {
+                const int h = v.head[i];
+                if (h <= 0) continue;
+                Session* s = static_cast<Session*>(v.ss[i]);
+                const Seg& sg = segs_[(size_t) i];
+                const float* hx = w.hn + (size_t) (sg.row0 + sg.rows - h) * E;
+                mx8(m_.batch().w, m_.head(), hx, h, s->logits_, true);
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+        return check(err);
+    }
     Work& w = m_.batch().w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
@@ -118,6 +184,24 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+    const bool bp = static_cast<Session*>(v.ss[0])->batch_prompt_;
+    if (bp) {
+        hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+        hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+        win_pos_ = r.pos + r.n_tokens;
+        win_rows_ = 0;   // already committed directly to gs_/gconv_/caches_ by PromptPath
+        win_row0_ = 0;
+        win_tok_.clear();
+        lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
+        const int h = v.head[i];
+        head_rows_ = h;
+        vhead_.record(false, h);
+        if (h > 0 && r.logits) {
+            const size_t V = (size_t) g_.n_vocab;
+            cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
+        }
+        return;
+    }
     if (i == 0) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
         m_.experts()->issue_copies();
         m_.experts()->end_window(v.w.rows, v.stream);
@@ -163,7 +247,7 @@ bool Session::batch_draw_rows(const model::BatchView& v) {
     return true;
 }
 
-bool Session::batch_draw_together(const model::BatchView& v) { return v.n >= 2 && batch_draw_rows(v); }
+bool Session::batch_draw_together(const model::BatchView& v) { return !batch_prompt_ && v.n >= 2 && batch_draw_rows(v); }
 
 // Every slot's pick in one wide sampler call over the window's rows (each slot's logits are still copied to its own too).
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
@@ -196,11 +280,16 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
 bool Session::batch_end(std::optional<cudaError_t> synced) {
     bool ok = synced.has_value() && *synced == cudaSuccess;
     std::string err;
-    if (ok && m_.experts()->failed(err)) ok = false;
+    if (batch_prompt_ && prompt_) {
+        std::string perr;
+        if (!prompt_->end(stream_, perr)) ok = false;
+    }
+    if (ok && !batch_prompt_ && m_.experts()->failed(err)) ok = false;
     if (ok)
         for (const Seg& sg : segs_) sg.s->stale_ = false;
     segs_.clear();
     any_head_ = false;
+    batch_prompt_ = false;
     m_.batch().vhead = false;
     return ok;
 }

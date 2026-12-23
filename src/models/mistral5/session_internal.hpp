@@ -187,6 +187,24 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
+    int batch_capacity() const override;
+    int prompt_fold_window() const override;
+    int round_rows(int slots) const override {
+        static const bool is_sm121 = [] {
+            int d = 0, maj = 0, min = 0;
+            return cudaGetDevice(&d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        if (!is_sm121 || slots <= 1) return m_.batch_rows();
+        static const int cap5 = [] {
+            if (const char* e = std::getenv("MISTRAL5_ROUND_ROWS_5")) return std::atoi(e);
+            return 1;
+        }();
+        if (slots >= 5 && cap5 > 0) return std::min(m_.batch_rows(), slots * cap5);
+        return m_.batch_rows();
+    }
 
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;

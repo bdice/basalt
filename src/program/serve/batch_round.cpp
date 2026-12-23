@@ -616,13 +616,42 @@ bool Runtime::batch_round() {
         }
     }
 
-    std::vector<std::vector<size_t>> groups =
-        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
-    if (any_reading) {
-        // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
-        const int prefix_cap = slot_session(act[0]).round_rows(1);
-        if (prefix_cap < batch_cap)
-            limit_turn_groups(groups, rows, prefix_cap, [&](size_t i) -> const BSlot& { return bs[(size_t) act[i]]; });
+    bool any_wide_read = false;
+    if (any_reading && slot_session(act[0]).prompt_fold_window() > slot_session(act[0]).max_window()) {
+        for (size_t i = 0; i < act.size(); ++i)
+            if (!bs[(size_t) act[i]].pend.empty() && rows[i] > slot_session(act[i]).max_window()) any_wide_read = true;
+    }
+    std::vector<std::vector<size_t>> groups;
+    if (any_wide_read) {
+        // Keep reading slots (PromptPath batched prefill, no speculative drafts) separate from decoding slots.
+        std::vector<size_t> rd_idx, dc_idx;
+        for (size_t i = 0; i < act.size(); ++i)
+            (!bs[(size_t) act[i]].pend.empty() ? rd_idx : dc_idx).push_back(i);
+        const int rd_cap = std::max(batch_cap, slot_session(act[0]).batch_capacity());
+        auto pack = [&](const std::vector<size_t>& idxs, int cap) {
+            std::vector<size_t> cur;
+            int sum = 0;
+            for (const size_t i : idxs) {
+                if (!cur.empty() && (sum + rows[i] > cap || cur.size() >= (size_t) basalt::kernels::kWindowSegsMax)) {
+                    groups.push_back(std::move(cur));
+                    cur.clear();
+                    sum = 0;
+                }
+                cur.push_back(i);
+                sum += rows[i];
+            }
+            if (!cur.empty()) groups.push_back(std::move(cur));
+        };
+        pack(rd_idx, rd_cap);
+        pack(dc_idx, batch_cap);
+    } else {
+        groups = bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+        if (any_reading) {
+            // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
+            const int prefix_cap = slot_session(act[0]).round_rows(1);
+            if (prefix_cap < batch_cap)
+                limit_turn_groups(groups, rows, prefix_cap, [&](size_t i) -> const BSlot& { return bs[(size_t) act[i]]; });
+        }
     }
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)

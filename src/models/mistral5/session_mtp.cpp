@@ -176,6 +176,14 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                               prop.major == 12 && prop.minor == 1;
         return is_sm121 ? 3 : 0;
     }();
+    static const int batch_spec_cap5 = [] {
+        if (const char* env = std::getenv("MISTRAL5_BATCH_SPEC_5")) return std::atoi(env);
+        int dev = 0;
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 1;
+        return is_sm121 ? 1 : 0;
+    }();
     {
         struct Collect {
             BatchScratch::History& q;
@@ -195,6 +203,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             Session* s = static_cast<Session*>(peers[i]);
             int k = n[i];
             if (count == 2 && batch_spec_cap2 > 0) k = std::min(k, std::max(0, batch_spec_cap2 - 1));
+            else if (count >= 5 && batch_spec_cap5 > 0) k = std::min(k, std::max(0, batch_spec_cap5 - 1));
             else if (count >= 3 && batch_spec_cap > 0) k = std::min(k, std::max(0, batch_spec_cap - 1));
             if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) {
                 bad = r;
