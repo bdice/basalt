@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
@@ -166,8 +167,54 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     k.cells = positions;
     k.head_dim = cs_;
     k.k.resize_for_overwrite((size_t) positions * (size_t) cs_);
+    // Copy via a small pinned bounce buffer on stream_ rather than legacy stream 0 cudaMemcpy into pageable host memory,
+    // avoiding stream-0 stalls behind concurrent batch windows and 500-900 ms pageable VMM D2H stalls on unified memory.
+    constexpr size_t kChunk = 4ull << 20;
+    struct PinnedBounce {
+        std::mutex mu;
+        uint8_t* buf[2] = {nullptr, nullptr};
+        bool init() {
+            if (buf[0]) return true;
+            if (cudaHostAlloc(&buf[0], kChunk, cudaHostAllocDefault) != cudaSuccess) {
+                buf[0] = nullptr;
+                return false;
+            }
+            if (cudaHostAlloc(&buf[1], kChunk, cudaHostAllocDefault) != cudaSuccess) {
+                cudaFreeHost(buf[0]);
+                buf[0] = buf[1] = nullptr;
+                return false;
+            }
+            return true;
+        }
+        ~PinnedBounce() {
+            if (buf[0]) cudaFreeHost(buf[0]);
+            if (buf[1]) cudaFreeHost(buf[1]);
+        }
+    };
+    static PinnedBounce bounce;
+    std::lock_guard<std::mutex> lk(bounce.mu);
+    const bool use_bounce = bounce.init();
     if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-            return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (!use_bounce) return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+            size_t off = 0;
+            int cur = 0;
+            size_t first_len = std::min(n, kChunk);
+            if (cudaMemcpyAsync(bounce.buf[0], cells_ + at, first_len, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+                return false;
+            while (off < n) {
+                const size_t len = std::min(n - off, kChunk);
+                const size_t next_off = off + len;
+                if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+                if (next_off < n) {
+                    const size_t nlen = std::min(n - next_off, kChunk);
+                    if (cudaMemcpyAsync(bounce.buf[1 - cur], cells_ + at + next_off, nlen, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+                        return false;
+                }
+                std::memcpy(p + off, bounce.buf[cur], len);
+                off = next_off;
+                cur = 1 - cur;
+            }
+            return true;
         }))
         return {model::Status::Error, "mistral5: reading the cells back failed"};
     kv.push_back(std::move(k));
