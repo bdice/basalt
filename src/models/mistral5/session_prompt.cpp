@@ -70,15 +70,18 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
+    const bool bf16_streams = prefill_bf16_streams_enabled();
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
             prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
             if (embeds) {
                 cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
-                replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
+                if (bf16_streams) replicate_streams_bf16(w.hn, n_of(s), E, reinterpret_cast<uint16_t*>(w.streams), stream_);
+                else replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
-                embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                if (bf16_streams) embed_streams_bf16(m_.embedding(), w.io, n_of(s), E, reinterpret_cast<uint16_t*>(w.streams), stream_);
+                else embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
             }
         }
         prompt_->start(stream_);
@@ -115,7 +118,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             const int32_t* tk = tokens ? tokens + (size_t) s * R : nullptr;
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
-                stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+                if (bf16_streams)
+                    stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), nullptr, nullptr, nullptr, nullptr, g_.max_forget,
+                                     &read, 1, g_.rms_eps, n, E, stream_);
+                else
+                    stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
             if (lp_targets && lp_out) {
                 if (!score_prompt_logprobs(w, w.hn, lp_targets + (size_t) s * R, n, lp_out + (size_t) s * R, err))

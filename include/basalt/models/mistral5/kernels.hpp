@@ -29,10 +29,14 @@ constexpr int kGdpMaxN = 4;          ///< its Householder steps a token at most
 
 /// streams[r][s] = bf16 table[tokens[r]] widened, for every stream s (the table may be mapped host memory).
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream);
+/// streams[r][s] = bf16 table[tokens[r]] directly into BF16 residual streams.
+void embed_streams_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, uint16_t* streams, void* stream);
 /// out[r] = bf16 table[tokens[r]] widened.
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
+/// streams[r][s] = bf16(x[r]) for every stream s.
+void replicate_streams_bf16(const float* x, int rows, int width, uint16_t* streams, void* stream);
 /// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`
 /// its q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of out).
 struct StreamRead {
@@ -43,12 +47,17 @@ struct StreamRead {
     uint16_t* out_bf16 = nullptr;
     uint8_t* out_mx_codes = nullptr;
     uint8_t* out_mx_scales = nullptr;
+    bool out_nv4 = false;
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
 /// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+/// Same as stream_step, storing residual streams in BF16 (exact FP32 accumulation & RMSNorm in registers).
+void stream_step_bf16(uint16_t* streams, const void* update, const void* update2, const float* write, const float* retain,
+                      float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream,
+                      bool update_bf16 = false);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
@@ -165,6 +174,8 @@ void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state,
 /// one after another) moved on by `rows` inputs.
 void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
                      void* stream);
+void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
+                          void* stream);
 /// The rows' scan inputs made ready in place: in `conv` (gdp_conv's output) each head's q and each step's k L2-normed (a
 /// 1e-6 floor under the squared norm); in `ab` (rows `ld_ab` apart) the decay input of head h to its decay
 /// exp(-exp(a_log[h]) softplus(ab[r][h] + dt_bias[h])) and the
@@ -175,6 +186,9 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream);
+void gdp_conv_prep_bf16(const uint16_t* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
+                        float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                        void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
@@ -216,6 +230,12 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 /// Same as gdp_gate_norm, emitting MXFP8 (codes, scales) directly into prefill activation planes (bit-exact with quantize_tokens).
 void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                          uint8_t* codes, uint8_t* scales, void* stream);
+void gdp_gate_norm_mxfp8_bf16(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                              uint8_t* codes, uint8_t* scales, void* stream);
+void gdp_gate_norm_nvfp4(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                         uint8_t* codes, uint8_t* scales, void* stream);
+void gdp_gate_norm_nvfp4_bf16(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                              uint8_t* codes, uint8_t* scales, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
@@ -304,6 +324,8 @@ void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
 
 /// On-card quantizers for SM121 bandwidth-bound decode (mse_clip applies per-group 7-point MSE range shrinking).
 void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse_clip, void* stream);
+/// Convert an MXFP8 matrix [rows][K] on GPU to split-plane NVFP4 (codes [rows][K/2] + UE4M3 scales [rows][K/16] boosted by 64x).
+void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse_clip, void* stream);
 void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream);
 void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream);
 

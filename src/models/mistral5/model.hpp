@@ -28,12 +28,13 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card, with optional SM121 4-bit decode copies (Q4_0 or Q4_K).
+/// An MXFP8 matrix (type 46) [rows][K] on the card, with optional SM121 4-bit decode (Q4_0/Q4_K) and prefill (MXFP4) copies.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     const void* q4 = nullptr;
     const void* q4k = nullptr;
+    const uint8_t* nv4 = nullptr;
 };
 /// A BF16 matrix [rows][K] on the card, with an optional MXFP8 decode copy (MISTRAL5_LATENT=mx8).
 struct Bf16 {
@@ -162,6 +163,7 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
+    void free_device_buf(const void* p);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 

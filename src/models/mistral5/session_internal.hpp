@@ -65,6 +65,18 @@ struct Work {
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
+inline bool prefill_bf16_streams_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_BF16_STREAMS")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
 
@@ -224,7 +236,7 @@ private:
     void stage_row_kv(int slot, bool mtp);
     /// Whether `rows` rows run the prompt path's products: a prompt chunk's, never a window's (a batch window's rows run
     /// the window kernels at any count, each row bitwise what it is alone).
-    bool prompt_rows(int rows) const { return rows > kRows && segs_.empty(); }
+    bool prompt_rows(int rows) const { return rows > kRows && (segs_.empty() || batch_prompt_); }
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
@@ -250,9 +262,9 @@ private:
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, bool use_vhead = false);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool out_bf16 = false);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out, bool xq = false, int state = -1);
+              float* out, bool xq = false, int state = -1, bool out_bf16 = false);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
@@ -267,7 +279,8 @@ private:
                       const int32_t* lp_targets = nullptr, float* lp_out = nullptr);
     bool score_prompt_logprobs(Work& w, const float* hn, const int32_t* targets, int count, float* out, std::string& err);
     bool prompt_end(std::string& err);
-    void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
+    void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false,
+                       bool out_bf16 = false);
     void glu(Work& w, float* h, int64_t n);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
     // session_mtp.cpp
@@ -331,6 +344,7 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    bool batch_prompt_ = false;              // batched short prompts running on PromptPath (> batch_rows())
 };
 
 }  // namespace basalt::models::mistral5

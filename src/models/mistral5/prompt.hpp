@@ -89,17 +89,22 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    /// Stage arbitrary per-row tokens and positions (batched short prompts across multiple sessions).
+    void stage_batch(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st);
     /// The first two MoE layers' staging copies, at a chunk's start.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    void mx8_bf16(const Mx8& m, const float* x, int rows, uint16_t* y, cudaStream_t st);
     /// Same as mx8, using MXFP8 activation planes already written into xq_codes() / xq_scales().
     void mx8_preq(const Mx8& m, int rows, float* y, cudaStream_t st);
+    void mx8_preq_bf16(const Mx8& m, int rows, uint16_t* y, cudaStream_t st);
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
     /// Same as mlp, using MXFP8 activation planes already written into xq_codes() / xq_scales().
     void mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
+    void mlp_preq_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
     /// Same as bf16, using BF16 rows already written into xb_buf().
@@ -107,6 +112,9 @@ public:
     uint8_t* xq_codes() const { return static_cast<uint8_t*>(xq_); }
     uint8_t* xq_scales(int rows, int cols) const {
         return static_cast<uint8_t*>(xq_) + (((size_t) rows * (size_t) cols + 15) & ~(size_t) 15);
+    }
+    uint8_t* xq_scales_w4(int rows, int cols) const {
+        return static_cast<uint8_t*>(xq_) + (((size_t) rows * (size_t) (cols >> 1) + 15) & ~(size_t) 15);
     }
     uint16_t* xb_buf() const { return xb_; }
     uint16_t* aux_xb_buf() const { return aux_xb_; }
@@ -134,6 +142,7 @@ public:
                         float* rw, float* lat);
     void aux_bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void aux_bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y);
+    void aux_bf16_preq_bf16(const uint16_t* w, int64_t n_out, int64_t K, int rows, uint16_t* y, int64_t ld_y);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -155,6 +164,7 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
+    bool cached_small_ = false;         // keeps kMinChunk buffers resident across short prompts when all experts fit on card
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products

@@ -165,6 +165,13 @@ void* Mistral5Model::device_buf(uint64_t bytes) {
     return p;
 }
 
+void Mistral5Model::free_device_buf(const void* p) {
+    if (!p) return;
+    auto it = std::find(dev_.begin(), dev_.end(), const_cast<void*>(p));
+    if (it != dev_.end()) dev_.erase(it);
+    cudaFree(const_cast<void*>(p));
+}
+
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
@@ -643,6 +650,51 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             basalt::log::info("basalt mistral5", "MISTRAL5_TRUNK_Q4=%s (mse_clip=%d): converted %d matrices (%.2f GiB) on card in %.1f ms",
                               q4_mode.c_str(), (int) mse_clip, converted, (double) total_bytes / (double) kGiB, ms);
+        }
+        // Native SM121 NVFP4 (16-elem UE4M3 block-scaled E2M1) prefill on dense projections: converts MXFP8 -> MSE-clipped
+        // NVFP4 and frees superseded MXFP8 whenever decode already uses Q4_0, saving ~1.1-1.9 GiB of resident VRAM.
+        const char* nv4_env = std::getenv("MISTRAL5_PREFILL_NV4");
+        const int nv4_mode = nv4_env ? std::atoi(nv4_env) : (is_sm121 ? 1 : 0);
+        if (nv4_mode > 0) {
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t new_b = 0, freed_b = 0;
+            int converted = 0;
+            auto conv_nv4 = [&](Mx8& m) -> bool {
+                if (!m.w || m.K % 128 != 0 || m.rows % 128 != 0) return true;
+                const uint64_t sc_off = ((uint64_t) m.rows * (uint64_t) (m.K >> 1) + 15) & ~(uint64_t) 15;
+                const uint64_t mb = sc_off + (uint64_t) m.rows * (uint64_t) (m.K >> 4);
+                uint8_t* dst = static_cast<uint8_t*>(device_buf(mb));
+                if (!dst) return false;
+                mx8_to_nvfp4(m.w, dst, m.rows, m.K, mse_clip, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+                m.nv4 = dst;
+                new_b += mb;
+                ++converted;
+                if (m.q4 || m.q4k) {
+                    const uint64_t old_b = mx8_bytes(m.rows, m.K);
+                    free_device_buf(m.w);
+                    m.w = nullptr;
+                    freed_b += old_b;
+                }
+                return true;
+            };
+            for (BlockWeights& b : blocks_) {
+                if (b.b.kind == Kind::Gdp && nv4_mode >= 1 && !conv_nv4(b.gdp.in))
+                    return {model::Status::Error, "mistral5: out of device memory for NVFP4 gdp_in"};
+                if (b.moe.layer >= 0 && nv4_mode >= 2 && (!conv_nv4(b.moe.sh_up) || !conv_nv4(b.moe.sh_down)))
+                    return {model::Status::Error, "mistral5: out of device memory for NVFP4 shared expert"};
+                if (b.b.kind == Kind::Gdp && nv4_mode >= 3 && !conv_nv4(b.gdp.out))
+                    return {model::Status::Error, "mistral5: out of device memory for NVFP4 gdp_out"};
+                if (b.b.kind == Kind::Sdsa && nv4_mode >= 3 && (!conv_nv4(b.sdsa.qkv) || !conv_nv4(b.sdsa.out)))
+                    return {model::Status::Error, "mistral5: out of device memory for NVFP4 sdsa"};
+                if (b.b.kind == Kind::Mlp && nv4_mode >= 4 && (!conv_nv4(b.up) || !conv_nv4(b.down)))
+                    return {model::Status::Error, "mistral5: out of device memory for NVFP4 dense mlp"};
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            basalt::log::info("basalt mistral5",
+                              "MISTRAL5_PREFILL_NV4=%d (mse_clip=%d): converted %d matrices (%.2f GiB NVFP4, freed %.2f GiB MXFP8, net %+.2f GiB) in %.1f ms",
+                              nv4_mode, (int) mse_clip, converted, (double) new_b / (double) kGiB, (double) freed_b / (double) kGiB,
+                              ((double) new_b - (double) freed_b) / (double) kGiB, ms);
         }
         const char* lat_env = std::getenv("MISTRAL5_LATENT");
         const std::string lat_mode = lat_env ? std::string(lat_env) : (is_sm121 ? "mx8" : "bf16");

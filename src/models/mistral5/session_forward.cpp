@@ -143,13 +143,38 @@ bool prefill_fuse_enabled() {
 }
 }  // namespace
 
-void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
+void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool out_bf16) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     const bool preq = prompt_rows(rows) && xq && prompt_ != nullptr;
-    if (preq) prompt_->mx8_preq(b.gdp.in, rows, w.proj, stream_);
+    static const bool bf16_proj_on = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_BF16_PROJ")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const int gdp_slice_rows_cfg = [] {
+        const char* e = std::getenv("MISTRAL5_GDP_SLICE");
+        if (e) {
+            const int v = std::atoi(e);
+            return v <= 0 ? 0 : (v == 1 ? 128 : v);
+        }
+        int dev = 0, l2_bytes = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
+            l2_bytes > 0 && l2_bytes <= 32 * 1024 * 1024) {
+            return 64;
+        }
+        return 128;
+    }();
+    const bool use_bf16_proj = !window && preq && prefill_fuse_enabled() && bf16_proj_on &&
+                               gdp_slice_rows_cfg > 0 && rows > gdp_slice_rows_cfg;
+    if (use_bf16_proj) prompt_->mx8_preq_bf16(b.gdp.in, rows, reinterpret_cast<uint16_t*>(w.proj), stream_);
+    else if (preq) prompt_->mx8_preq(b.gdp.in, rows, w.proj, stream_);
     else mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
@@ -174,38 +199,60 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
-        static const int gdp_slice_rows = [] {
-            const char* e = std::getenv("MISTRAL5_GDP_SLICE");
-            if (e) {
-                const int v = std::atoi(e);
-                return v <= 0 ? 0 : (v == 1 ? 128 : v);
-            }
-            // Keep w.proj + w.conv + w.go + state (~13.8 MiB at 64 rows vs ~24.4 MiB at 128) inside <=32 MiB L2 caches.
-            int dev = 0, l2_bytes = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
-                l2_bytes > 0 && l2_bytes <= 32 * 1024 * 1024) {
-                return 64;
-            }
-            return 128;
-        }();
+        const int gdp_slice_rows = gdp_slice_rows_cfg;
         if (gdp_slice_rows > 0 && rows > gdp_slice_rows && prompt_rows(rows)) {
             if (prefill_fuse_enabled() && prompt_ != nullptr) {
                 const int64_t oc = s.out_cols();
+                const bool out_nv4 = b.gdp.out.nv4 != nullptr;
                 uint8_t* xq_c = prompt_->xq_codes();
-                uint8_t* xq_s = prompt_->xq_scales(rows, (int) oc);
-                for (int r0 = 0; r0 < rows; r0 += gdp_slice_rows) {
-                    const int n = std::min(gdp_slice_rows, rows - r0);
-                    gdp_conv_prep(w.proj + (size_t) r0 * P, P, b.gdp.conv, cst, n, s, w.conv, nullptr,
-                                  ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-                    gdp_conv_commit(w.proj + (size_t) r0 * P, P, 0, cst, 1, n, s, stream_);
-                    gdp_gram(w.conv, ab + (size_t) r0 * lab, lab, n, s, stream_);
-                    // Keep the 128-row scan output (3 MiB) in w.go[0..] so it stays L2-resident into gdp_gate_norm_mxfp8.
-                    gdp_scan_prompt(w.conv, ab + (size_t) r0 * lab, lab, st, st, n, s, w.go, stream_);
-                    gdp_gate_norm_mxfp8(w.go, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
-                                        xq_c + (size_t) r0 * oc, xq_s + (size_t) r0 * (oc >> 5), stream_);
+                uint8_t* xq_s = out_nv4 ? prompt_->xq_scales_w4(rows, (int) oc) : prompt_->xq_scales(rows, (int) oc);
+                const auto run_gdp_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
+                    if (use_bf16_proj) {
+                        const uint16_t* proj_b = reinterpret_cast<const uint16_t*>(w.proj);
+                        for (int off = 0; off < seg_rows; off += gdp_slice_rows) {
+                            const int r0 = seg_r0 + off;
+                            const int n = std::min(gdp_slice_rows, seg_rows - off);
+                            gdp_conv_prep_bf16(proj_b + (size_t) r0 * P, P, b.gdp.conv, cst_s, n, s, w.conv, nullptr,
+                                               ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+                            gdp_conv_commit_bf16(proj_b + (size_t) r0 * P, P, 0, cst_s, 1, n, s, stream_);
+                            gdp_gram(w.conv, ab + (size_t) r0 * lab, lab, n, s, stream_);
+                            gdp_scan_prompt(w.conv, ab + (size_t) r0 * lab, lab, st_s, st_s, n, s, w.go, stream_);
+                            if (out_nv4)
+                                gdp_gate_norm_nvfp4_bf16(w.go, proj_b + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                                                         xq_c + (size_t) r0 * (oc >> 1), xq_s + (size_t) r0 * (oc >> 4), stream_);
+                            else
+                                gdp_gate_norm_mxfp8_bf16(w.go, proj_b + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                                                         xq_c + (size_t) r0 * oc, xq_s + (size_t) r0 * (oc >> 5), stream_);
+                        }
+                    } else {
+                        for (int off = 0; off < seg_rows; off += gdp_slice_rows) {
+                            const int r0 = seg_r0 + off;
+                            const int n = std::min(gdp_slice_rows, seg_rows - off);
+                            gdp_conv_prep(w.proj + (size_t) r0 * P, P, b.gdp.conv, cst_s, n, s, w.conv, nullptr,
+                                          ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+                            gdp_conv_commit(w.proj + (size_t) r0 * P, P, 0, cst_s, 1, n, s, stream_);
+                            gdp_gram(w.conv, ab + (size_t) r0 * lab, lab, n, s, stream_);
+                            gdp_scan_prompt(w.conv, ab + (size_t) r0 * lab, lab, st_s, st_s, n, s, w.go, stream_);
+                            if (out_nv4)
+                                gdp_gate_norm_nvfp4(w.go, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                                                    xq_c + (size_t) r0 * (oc >> 1), xq_s + (size_t) r0 * (oc >> 4), stream_);
+                            else
+                                gdp_gate_norm_mxfp8(w.go, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                                                    xq_c + (size_t) r0 * oc, xq_s + (size_t) r0 * (oc >> 5), stream_);
+                        }
+                    }
+                };
+                if (segs_.empty()) {
+                    run_gdp_range(st, cst, 0, rows);
+                } else {
+                    for (const Seg& sg : segs_) {
+                        float* st_s = sg.s->gs_ + (size_t) b.state * sf;
+                        float* cst_s = sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc;
+                        run_gdp_range(st_s, cst_s, sg.row0, sg.rows);
+                    }
                 }
-                prompt_->mx8_preq(b.gdp.out, rows, w.upd, stream_);
+                if (out_bf16) prompt_->mx8_preq_bf16(b.gdp.out, rows, reinterpret_cast<uint16_t*>(w.upd), stream_);
+                else prompt_->mx8_preq(b.gdp.out, rows, w.upd, stream_);
                 return;
             }
             for (int r0 = 0; r0 < rows; r0 += gdp_slice_rows) {
@@ -228,7 +275,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
-    mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
+    if (out_bf16 && prompt_rows(rows) && prompt_ != nullptr)
+        prompt_->mx8_bf16(b.gdp.out, w.gn, rows, reinterpret_cast<uint16_t*>(w.upd), stream_);
+    else
+        mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -266,8 +316,8 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
-void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   int64_t keys, float* out, bool xq, int state) {
+void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
+                   float* out, bool xq, int state, bool out_bf16) {
     sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
@@ -315,6 +365,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     };
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
+    } else if (batch_prompt_) {
+        for (const Seg& sg : segs_) attend(seg_cache(sg, state), sg.row0, sg.rows, sg.keys);
     } else {
         // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
         // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
@@ -331,7 +383,10 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
-    mx8(w, s.out, w.att, rows, out, !use_q8);
+    if (out_bf16 && prompt_rows(rows) && prompt_ != nullptr)
+        prompt_->mx8_bf16(s.out, w.att, rows, reinterpret_cast<uint16_t*>(out), stream_);
+    else
+        mx8(w, s.out, w.att, rows, out, !use_q8);
 }
 
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the
@@ -451,10 +506,14 @@ void Session::glu(Work& w, float* h, int64_t n) {
     relu2_q8_1(h, h, w.xq, n, g_.clamp, stream_);
 }
 
-void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq) {
+void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq, bool out_bf16) {
     if (prompt_rows(rows)) {
-        if (xq && prompt_ != nullptr) prompt_->mlp_preq(mw.sh_up, mw.sh_down, rows, out, stream_);
-        else prompt_->mlp(mw.sh_up, mw.sh_down, x, rows, out, stream_);
+        if (xq && prompt_ != nullptr) {
+            if (out_bf16) prompt_->mlp_preq_bf16(mw.sh_up, mw.sh_down, rows, reinterpret_cast<uint16_t*>(out), stream_);
+            else prompt_->mlp_preq(mw.sh_up, mw.sh_down, rows, out, stream_);
+        } else {
+            prompt_->mlp(mw.sh_up, mw.sh_down, x, rows, out, stream_);
+        }
         return;
     }
     mx8(w, mw.sh_up, x, rows, w.ffh, !xq);
@@ -481,9 +540,23 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
+    const bool bf16_streams = !window && prefill_bf16_streams_enabled();
+    static const bool bf16_upd_cfg = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_BF16_UPD")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    const bool bf16_upd = bf16_streams && pfuse && prompt_fork && bf16_upd_cfg;
     const auto step = [&](StreamRead a, StreamRead b, int n) {
         const StreamRead rd[2] = {a, b};
-        stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
+        if (bf16_streams)
+            stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), pend.u, pend.u2, pend.write, pend.retain, g_.max_forget,
+                             rd, n, eps, rows, E, stream_, bf16_upd);
+        else
+            stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
     const auto& blocks = m_.blocks();
@@ -493,9 +566,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             if (pfuse) {
-                step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, prompt_->xq_codes(), prompt_->xq_scales(rows, E)},
+                const bool nv4_u = b.up.nv4 != nullptr;
+                step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, prompt_->xq_codes(),
+                      nv4_u ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_u},
                      {}, 1);
-                prompt_->mlp_preq(b.up, b.down, rows, w.upd, stream_);
+                if (bf16_upd) prompt_->mlp_preq_bf16(b.up, b.down, rows, reinterpret_cast<uint16_t*>(w.upd), stream_);
+                else prompt_->mlp_preq(b.up, b.down, rows, w.upd, stream_);
             } else {
                 step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
                 if (prompt_rows(rows)) {
@@ -513,12 +589,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer >= 0) {
             void* lat_xq = (!prompt_rows(rows) && b.moe.lat_down.mx8.w) ? w.lat_xq : nullptr;
             if (pfuse) {
-                // GDP only reads MXFP8 (xq_) and BF16 (xb_), never FP32 w.xa; SDSA still needs w.xa for layernorm_rows.
+                // GDP only reads MXFP8/NVFP4 (xq_) and BF16 (xb_), never FP32 w.xa; SDSA still needs w.xa for layernorm_rows.
                 float* xa_fp32 = b.b.kind == Kind::Gdp ? nullptr : w.xa;
+                const Mx8& in_m = b.b.kind == Kind::Gdp ? b.gdp.in : b.sdsa.qkv;
+                const bool nv4_in = in_m.nv4 != nullptr;
                 uint16_t* r_bf16 = prompt_fork ? prompt_->aux_xb_buf() : nullptr;
                 step({b.moe.read, b.moe.norm, w.xr, nullptr, r_bf16},
                      {b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), prompt_->xq_codes(),
-                      prompt_->xq_scales(rows, E)},
+                      nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in},
                      2);
             } else {
                 step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
@@ -550,7 +628,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
                     latent_combine_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
                                         prompt_->aux_xb_buf(), aux);
-                    prompt_->aux_bf16_preq(b.moe.lat_up.w, E, g_.n_latent, rows, w.routed, E);
+                    if (bf16_upd) prompt_->aux_bf16_preq_bf16(b.moe.lat_up.w, E, g_.n_latent, rows,
+                                                              reinterpret_cast<uint16_t*>(w.routed), E);
+                    else prompt_->aux_bf16_preq(b.moe.lat_up.w, E, g_.n_latent, rows, w.routed, E);
                 } else {
                     prompt_->aux_route(w.xr, rows, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw,
                                        w.lat);
@@ -566,21 +646,25 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         } else {
             if (pfuse) {
                 float* xa_fp32 = b.b.kind == Kind::Gdp ? nullptr : w.xa;
+                const Mx8& in_m = b.b.kind == Kind::Gdp ? b.gdp.in : b.sdsa.qkv;
+                const bool nv4_in = in_m.nv4 != nullptr;
                 step({b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), prompt_->xq_codes(),
-                      prompt_->xq_scales(rows, E)},
+                      nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in},
                      {}, 1);
             } else {
                 step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
             }
         }
-        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, mixer_preq || xq != nullptr);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, mixer_preq || xq != nullptr, b.state);
+        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, mixer_preq || xq != nullptr, bf16_upd);
+        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, mixer_preq || xq != nullptr, b.state, bf16_upd);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         if (pfuse) {
-            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, prompt_->xq_codes(), prompt_->xq_scales(rows, E)},
+            const bool nv4_sh = b.moe.sh_up.nv4 != nullptr;
+            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, prompt_->xq_codes(),
+                  nv4_sh ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_sh},
                  {}, 1);
-            shared_expert(w, b.moe, w.xf, rows, w.upd, true);
+            shared_expert(w, b.moe, w.xf, rows, w.upd, true, bf16_upd);
         } else {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
@@ -601,8 +685,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
-        for (const Seg& sg : segs_)
-            cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+        for (const Seg& sg : segs_) {
+            const int take = std::min(sg.rows, kRows);
+            cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) (sg.row0 + sg.rows - take) * E, (size_t) take * E * 4,
+                            cudaMemcpyDeviceToDevice, stream_);
+        }
         if (head > 0) {
             if (use_vhead && m_.head_vproxy() && m_.vhead_ws() &&
                 bk::mx_vhead_supported(E, (int) m_.head().rows, rows)) {

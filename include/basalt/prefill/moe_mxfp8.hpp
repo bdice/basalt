@@ -28,6 +28,16 @@ inline int64_t max_blocks_w4(int64_t rows, int n) { return (rows + kBlockTokensW
 
 /// Quantizes `rows` FP32 rows (`ld` floats apart) into MXFP8 activation planes (E4M3 codes + UE8M0 per-32 scales).
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes `rows` FP32 rows (`ld` floats apart) into MXFP4 activation planes (ggml split-half E2M1 codes [rows][cols/2]
+/// + UE8M0 per-32 scales [rows][cols/32]) for native SM121 W4A4 mxf4 prefill.
+void quantize_tokens_mxfp4(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes `rows` FP32 rows (`ld` floats apart) into NVFP4 activation planes (contiguous E2M1 codes [rows][cols/2]
+/// + UE4M3 per-16 scales [rows][cols/16]) for native SM121 W4A4 mxf4nvf4 prefill.
+void quantize_tokens_nvfp4(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes `rows` FP32 rows into ggml split-half NVFP4 activation planes: for each 32-value block, sub-block 0 is
+/// {0..7, 16..23} (bytes 0..7) and sub-block 1 is {8..15, 24..31} (bytes 8..15), each with its own UE4M3 scale (boost 8x).
+/// Matches native block_mxfp4 weights on mxf4nvf4.scale_vec::4X with zero weight conversion.
+void quantize_tokens_nvfp4_split(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP16 rows (`ld` halfs apart) into MXFP8 activation planes.
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP32 rows: row r of the planes from row ids[r] of x (`ld` floats apart; ids on the device, or null for
@@ -66,14 +76,21 @@ struct Product {
     int64_t blocks = 0;                 ///< max GEMM blocks: max_blocks(pairs, n), or max_blocks_w4 (w_mxfp4)
     const int32_t* ids = nullptr;       ///< GATHER: row i reads act row ids[i]; null: row i reads act row i
     const int32_t* dst_ids = nullptr;   ///< optional output scatter: row i writes dst[dst_ids[i] * ld_dst]
-    float* dst = nullptr;               ///< FP32 output (when dst_f16 is null)
+    float* dst = nullptr;               ///< FP32 output (when dst_f16 and dst_bf16 are null)
     uint16_t* dst_f16 = nullptr;        ///< optional FP16 output (replaces dst)
+    uint16_t* dst_bf16 = nullptr;       ///< optional BF16 output (replaces dst)
     int64_t ld_dst = 0;
     bool swiglu = false;                ///< fused gate/up + SwiGLU (w_rows = 2 * F, outputs F values per row)
     bool gelu = false;                  ///< with swiglu: the GELU (tanh form) gate, h = gelu(g) u (not with the softcaps)
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    bool a_mxfp4 = false;               ///< activations in ggml split-half MXFP4 planes (W4A4 on SM121, 128-row blocks)
+    bool a_nvfp4_split = false;         ///< activations in ggml split-half NVFP4 planes (with w_mxfp4 weights on mxf4nvf4)
+    bool relu2_mxfp4 = false;           ///< with relu2_act: emit ggml split-half MXFP4 planes instead of MXFP8
+    bool nvfp4 = false;                 ///< split-plane NVFP4 weights & activations (16-elem UE4M3 scales, mxf4nvf4 4X on SM121)
+    bool relu2_nvfp4 = false;           ///< with relu2_act: emit split-plane NVFP4 planes instead of MXFP8
+    float out_scale = 1.0f;             ///< scalar multiplier applied to GEMM accumulators before epilogue (NVFP4 weight boost inverse)
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.

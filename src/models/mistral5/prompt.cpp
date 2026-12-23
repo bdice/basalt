@@ -224,9 +224,19 @@ void PromptPath::use(int s) {
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
-    const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    const int want = (rows > 4096 && m_.experts()->all_on_card())
+        ? fit_
+        : std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
+    if (cached_small_ && !began_ && want <= rows_ && !staging_ && m_.experts()->all_on_card()) {
+        began_ = true;
+        return true;
+    }
     if (began_ && !end(st, err)) return false;
+    if (cached_small_) {
+        cached_small_ = false;
+        free_all();
+    }
     rows_ = want;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
@@ -381,6 +391,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
+    if (!staging_ && m_.experts()->all_on_card()) {
+        size_t free_b = 0, total_b = 0;
+        if (rows_ <= kMinChunk ||
+            (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= 8ull * (1ull << 30))) {
+            cached_small_ = true;
+            return true;
+        }
+    }
+    cached_small_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
     free_all();
@@ -414,6 +433,16 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
         io_h_[i] = tokens ? tokens[i] : 0;
         io_h_[kMaxChunk + i] = (int32_t) (pos0 + i);
     }
+    Work& w = *w_;
+    cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+}
+
+void PromptPath::stage_batch(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st) {
+    cudaEventSynchronize(staged_);
+    std::copy(tokens, tokens + rows, io_h_);
+    std::copy(positions, positions + rows, io_h_ + kMaxChunk);
     Work& w = *w_;
     cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
@@ -513,7 +542,13 @@ void PromptPath::plan_rows(int rows, cudaStream_t st) {
 
 mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     mx::Product p;
-    p.base = m.w;
+    if (m.nv4) {
+        p.base = m.nv4;
+        p.nvfp4 = true;
+        p.out_scale = 1.0f / 512.0f;   // kWBoost(64) * kABoost(8)
+    } else {
+        p.base = m.w;
+    }
     p.w_rows = m.rows;
     p.w_cols = m.K;
     p.n = 1;
@@ -527,9 +562,20 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
-    mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
+    if (m.nv4) mx::quantize_tokens_nvfp4(x, rows, m.K, m.K, xq_, st);
+    else mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
     mx::Product p = one(m, xq_, rows);
     p.dst = y;
+    p.ld_dst = m.rows;
+    mx::run(p, st);
+}
+
+void PromptPath::mx8_bf16(const Mx8& m, const float* x, int rows, uint16_t* y, cudaStream_t st) {
+    plan_rows(rows, st);
+    if (m.nv4) mx::quantize_tokens_nvfp4(x, rows, m.K, m.K, xq_, st);
+    else mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
+    mx::Product p = one(m, xq_, rows);
+    p.dst_bf16 = y;
     p.ld_dst = m.rows;
     mx::run(p, st);
 }
@@ -542,16 +588,27 @@ void PromptPath::mx8_preq(const Mx8& m, int rows, float* y, cudaStream_t st) {
     mx::run(p, st);
 }
 
+void PromptPath::mx8_preq_bf16(const Mx8& m, int rows, uint16_t* y, cudaStream_t st) {
+    plan_rows(rows, st);
+    mx::Product p = one(m, xq_, rows);
+    p.dst_bf16 = y;
+    p.ld_dst = m.rows;
+    mx::run(p, st);
+}
+
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
-    mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
+    if (up.nv4) mx::quantize_tokens_nvfp4(x, rows, up.K, up.K, xq_, st);
+    else mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mx::Product u = one(up, xq_, rows);
     void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
-    u.relu2_act = h_act;   // H [rows][up.rows] in MXFP8 planes straight from the product
+    u.relu2_act = h_act;
+    u.relu2_nvfp4 = down.nv4 != nullptr;
     u.relu2_rows = rows;
     u.relu2_cap = m_.geo().clamp;
     mx::run(u, st);
     mx::Product d = one(down, h_act, rows);
+    if (down.nv4) d.out_scale = 1.0f / 64.0f;   // post-ReLU^2 NVFP4 activations use kABoost=1 (no clip up to 2688)
     d.dst = y;
     d.ld_dst = down.rows;
     mx::run(d, st);
@@ -562,11 +619,29 @@ void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cu
     mx::Product u = one(up, xq_, rows);
     void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
     u.relu2_act = h_act;
+    u.relu2_nvfp4 = down.nv4 != nullptr;
     u.relu2_rows = rows;
     u.relu2_cap = m_.geo().clamp;
     mx::run(u, st);
     mx::Product d = one(down, h_act, rows);
+    if (down.nv4) d.out_scale = 1.0f / 64.0f;   // post-ReLU^2 NVFP4 activations use kABoost=1 (no clip up to 2688)
     d.dst = y;
+    d.ld_dst = down.rows;
+    mx::run(d, st);
+}
+
+void PromptPath::mlp_preq_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y, cudaStream_t st) {
+    plan_rows(rows, st);
+    mx::Product u = one(up, xq_, rows);
+    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    u.relu2_act = h_act;
+    u.relu2_nvfp4 = down.nv4 != nullptr;
+    u.relu2_rows = rows;
+    u.relu2_cap = m_.geo().clamp;
+    mx::run(u, st);
+    mx::Product d = one(down, h_act, rows);
+    if (down.nv4) d.out_scale = 1.0f / 64.0f;
+    d.dst_bf16 = y;
     d.ld_dst = down.rows;
     mx::run(d, st);
 }
@@ -630,6 +705,19 @@ void PromptPath::aux_bf16_preq(const uint16_t* w, int64_t n_out, int64_t K, int 
     gemm_aux_xb(w, n_out, K, rows, y, ld_y, false);
 }
 
+void PromptPath::aux_bf16_preq_bf16(const uint16_t* w, int64_t n_out, int64_t K, int rows, uint16_t* y, int64_t ld_y) {
+    if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt aux_bf16_bf16: K past the model width");
+    const cublasHandle_t h = (cublasHandle_t) aux_blas_;
+    cublasSetStream(h, aux_);
+    cublasSetWorkspace(h, aux_blas_ws_, kBlasWorkspace);
+    const float one = 1.0f, beta = 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
+                                          aux_xb_, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_16BF, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("mistral5 prompt aux_bf16_bf16: cuBLAS status " + std::to_string((int) e));
+}
+
 void PromptPath::aux_route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
                            const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat) {
     const Geometry& g = m_.geo();
@@ -657,13 +745,35 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
     return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
 }
 
+namespace {
+int prefill_w4a4_mode() {
+    static const int mode = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_W4A4")) return std::atoi(e);
+        int d = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            maj == 12 && min == 1)
+            return 3;
+        return 0;
+    }();
+    return mode;
+}
+}  // namespace
+
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    const int w4a4 = prefill_w4a4_mode();
+    const bool up_nv4 = w4a4 >= 3;
+    const bool up_w4a4 = w4a4 == 2;
+    const bool up_fast = up_nv4 || up_w4a4;
+    const bool dn_w4a4 = w4a4 >= 1;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
-    mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+    if (up_fast) mx::plan_blocks(b.bounds, NE, b.blk, st);
+    else mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+    mx::Product up;
     up.blobs = up_blobs;
     up.w_rows = F;
     up.w_cols = LT;
@@ -672,15 +782,25 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.act_rows = lat_rows;
     up.bounds = b.bounds;
     up.blk_off = b.blk;
-    up.blocks = mx::max_blocks_w4(max_pairs, NE);
+    up.blocks = up_fast ? mx::max_blocks(max_pairs, NE) : mx::max_blocks_w4(max_pairs, NE);
     up.ids = b.tok;
     up.w_mxfp4 = true;
-    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
+    up.a_mxfp4 = up_w4a4;
+    up.a_nvfp4_split = up_nv4;
+    up.out_scale = up_nv4 ? (1.0f / 512.0f) : 1.0f;
+    up.relu2_act = b.xq_h;
+    up.relu2_mxfp4 = dn_w4a4;
     up.relu2_rows = max_pairs;
     up.relu2_cap = g.clamp;
     mx::run(up, st);
+    if (dn_w4a4 != up_fast) mx::plan_blocks(b.bounds, NE, b.blk, st);
     mx::Product dn = up;
     dn.relu2_act = nullptr;
+    dn.relu2_mxfp4 = false;
+    dn.a_nvfp4_split = false;
+    dn.out_scale = 1.0f;
+    dn.a_mxfp4 = dn_w4a4;
+    dn.blocks = dn_w4a4 ? mx::max_blocks(max_pairs, NE) : mx::max_blocks_w4(max_pairs, NE);
     dn.blobs = dn_blobs;
     dn.neuron_major = b.neuron_major;
     dn.w_rows = LT;
@@ -696,7 +816,10 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
+    const int w4a4 = prefill_w4a4_mode();
+    if (w4a4 >= 3) mx::quantize_tokens_nvfp4_split(lat, rows, LT, LT, xq_lat_, st);
+    else if (w4a4 == 2) mx::quantize_tokens_mxfp4(lat, rows, LT, LT, xq_lat_, st);
+    else mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
 }
 
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {

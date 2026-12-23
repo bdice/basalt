@@ -81,11 +81,45 @@ __global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t*
     }
 }
 
+__global__ void __launch_bounds__(kThreads) embed_streams_bf16_kernel(const uint16_t* __restrict__ table,
+                                                                       const int32_t* __restrict__ tokens, int width, int copies,
+                                                                       uint16_t* __restrict__ out) {
+    constexpr int kUnroll = 12;
+    const int r = blockIdx.x;
+    const uint16_t* row = table + (size_t) tokens[r] * width;
+    uint16_t* o = out + (size_t) r * copies * width;
+    for (int base = 0; base < width; base += kThreads * kUnroll) {
+        uint16_t b[kUnroll];
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            const int i = base + u * kThreads + threadIdx.x;
+            b[u] = i < width ? row[i] : (uint16_t) 0;
+        }
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            const int i = base + u * kThreads + threadIdx.x;
+            if (i < width)
+                for (int s = 0; s < copies; ++s) o[(size_t) s * width + i] = b[u];
+        }
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) replicate_kernel(const float* __restrict__ x, int width, float* __restrict__ out) {
     const int r = blockIdx.x;
     float* o = out + (size_t) r * kStreams * width;
     for (int i = threadIdx.x; i < width; i += kThreads) {
         const float v = x[(size_t) r * width + i];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) o[(size_t) s * width + i] = v;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) replicate_bf16_kernel(const float* __restrict__ x, int width,
+                                                                  uint16_t* __restrict__ out) {
+    const int r = blockIdx.x;
+    uint16_t* o = out + (size_t) r * kStreams * width;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const uint16_t v = __bfloat16_as_ushort(__float2bfloat16_rn(x[(size_t) r * width + i]));
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) o[(size_t) s * width + i] = v;
     }
@@ -221,18 +255,22 @@ __global__ void gdp_conv_kernel(const float* __restrict__ proj, int64_t ld, cons
     out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
 }
 
+__device__ __forceinline__ float load_proj_elem(const float* p) { return *p; }
+__device__ __forceinline__ float load_proj_elem(const uint16_t* p) { return __uint_as_float((uint32_t) (*p) << 16); }
+
 // Thread per (channel, layer): the layer's last taps - 1 inputs after `rows` more rows (before the call: the state's).
-__global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld, int64_t in_stride, float* __restrict__ state,
+template <typename ProjT>
+__global__ void gdp_conv_commit_kernel(const ProjT* __restrict__ in, int64_t ld, int64_t in_stride, float* __restrict__ state,
                                        int64_t state_stride, int rows, int cols, int taps) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= cols) return;
-    const float* src = in + (size_t) blockIdx.y * in_stride;
+    const ProjT* src = in + (size_t) blockIdx.y * in_stride;
     float* st = state + (size_t) blockIdx.y * state_stride;
     float keep[8];
     const int n = taps - 1;
     for (int i = 0; i < n; ++i) {   // the inputs at rows - n + i (before the call: the state's)
         const int t = rows - n + i;
-        keep[i] = t >= 0 ? src[(size_t) t * ld + c] : st[(size_t) (n + t) * cols + c];
+        keep[i] = t >= 0 ? load_proj_elem(src + (size_t) t * ld + c) : st[(size_t) (n + t) * cols + c];
     }
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
 }
@@ -340,10 +378,11 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __res
 // conv_prep_row's (the bits of gdp_conv_prep_kernel).
 constexpr int kConvRows = 8;
 constexpr int kConvRowsFrom = 64;    // rows from which gdp_conv_prep runs kConvRows rows a block
-template <int TAPS>
-__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
-                                                                   const float* __restrict__ state, int cols, float* __restrict__ out,
-                                                                   float* __restrict__ in_copy, float* __restrict__ ab, int64_t ld_ab,
+template <int TAPS, typename ProjT = float>
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const ProjT* __restrict__ proj, int64_t ld,
+                                                                   const float* __restrict__ w, const float* __restrict__ state,
+                                                                   int cols, float* __restrict__ out, float* __restrict__ in_copy,
+                                                                   float* __restrict__ ab, int64_t ld_ab,
                                                                    const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                                                                    int heads, int n, int rows) {
     bk::pdl_wait();
@@ -368,11 +407,11 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* 
 #pragma unroll
     for (int j = 0; j < TAPS - 1; ++j) {
         const int tt = r0 - (TAPS - 1) + j;
-        xs[j] = tt >= 0 ? proj[(size_t) tt * ld + c] : state[(size_t) (TAPS - 1 + tt) * cols + c];
+        xs[j] = tt >= 0 ? load_proj_elem(proj + (size_t) tt * ld + c) : state[(size_t) (TAPS - 1 + tt) * cols + c];
     }
     const bool norm = vec < heads * (1 + n);   // q of each head, then k of each (head, step): L2-normed
     for (int r = r0; r < r1; ++r) {
-        xs[TAPS - 1] = proj[(size_t) r * ld + c];
+        xs[TAPS - 1] = load_proj_elem(proj + (size_t) r * ld + c);
         float acc = 0.f;
 #pragma unroll
         for (int j = 0; j < TAPS; ++j) acc += wt[j] * xs[j];
@@ -754,7 +793,8 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
     }
 }
 
-__global__ void gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
+template <typename ProjT = float>
+__global__ void gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const ProjT* __restrict__ gate, int64_t ld,
                                            const float* __restrict__ w, float eps, int heads,
                                            uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
     const int lane = threadIdx.x & 31;
@@ -766,11 +806,11 @@ __global__ void gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const fl
     bk::pdl_wait();
     if (h >= heads) return;
     const float* xr = x + ((size_t) r * heads + h) * kGdpV;
-    const float* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
+    const ProjT* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
     float t[2], ss = 0.f;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const float g = gr[lane + 32 * i];
+        const float g = load_proj_elem(gr + lane + 32 * i);
         t[i] = xr[lane + 32 * i] * (g / (1.0f + expf(-g)));
         ss += t[i] * t[i];
     }
@@ -799,6 +839,59 @@ __global__ void gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const fl
     }
 }
 
+template <typename ProjT = float>
+__global__ void gdp_gate_norm_nvfp4_kernel(const float* __restrict__ x, const ProjT* __restrict__ gate, int64_t ld,
+                                           const float* __restrict__ w, float eps, int heads,
+                                           uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    float wn[2] = {0.f, 0.f};
+    if (h < heads)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) wn[i] = w[h * kGdpV + lane + 32 * i];
+    bk::pdl_wait();
+    if (h >= heads) return;
+    const float* xr = x + ((size_t) r * heads + h) * kGdpV;
+    const ProjT* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
+    float t[2], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float g = load_proj_elem(gr + lane + 32 * i);
+        t[i] = xr[lane + 32 * i] * (g / (1.0f + expf(-g)));
+        ss += t[i] * t[i];
+    }
+    const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
+    const int sub = lane >> 4, tl = lane & 15;
+    uint8_t* cr = codes + ((size_t) r * heads + h) * (kGdpV >> 1);
+    uint8_t* sr = scales + ((size_t) r * heads + h) * (kGdpV >> 4);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float v = t[i] * inv * wn[i];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int m = 8; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+        uint8_t sb = 0u;
+        float inv_s = 0.0f;
+        if (amax > 0.0f) {
+            sb = (uint8_t) __nv_cvt_float_to_fp8(fminf(amax * (8.0f / 6.0f), 448.0f), __NV_SATFINITE, __NV_E4M3) & 0x7Fu;
+            const float s_real = __half2float(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3));
+            inv_s = s_real > 0.0f ? (8.0f / s_real) : 0.0f;
+        }
+        const float v_odd = __shfl_xor_sync(0xffffffffu, v, 1);
+        if ((tl & 1) == 0) {
+#if __CUDA_ARCH__ >= 1200
+            uint32_t out = 0;
+            asm volatile("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; cvt.u32.u8 %0, b; }"
+                         : "=r"(out) : "f"(v_odd * inv_s), "f"(v * inv_s));
+            cr[i * 16 + sub * 8 + (tl >> 1)] = (uint8_t) out;
+#else
+            cr[i * 16 + sub * 8 + (tl >> 1)] = 0;
+#endif
+        }
+        if (tl == 0) sr[i * 2 + sub] = sb;
+    }
+}
+
 unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 65535); }
 
 }  // namespace
@@ -807,6 +900,12 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
     if (rows <= 0) return;
     embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, kStreams, streams);
     check("embed_streams");
+}
+
+void embed_streams_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, uint16_t* streams, void* stream) {
+    if (rows <= 0) return;
+    embed_streams_bf16_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, kStreams, streams);
+    check("embed_streams_bf16");
 }
 
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream) {
@@ -819,6 +918,12 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
     if (rows <= 0) return;
     replicate_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, width, streams);
     check("replicate_streams");
+}
+
+void replicate_streams_bf16(const float* x, int rows, int width, uint16_t* streams, void* stream) {
+    if (rows <= 0) return;
+    replicate_bf16_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, width, streams);
+    check("replicate_streams_bf16");
 }
 
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
@@ -885,9 +990,18 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
                      void* stream) {
     if (rows <= 0 || layers <= 0) return;
     const int cols = s.conv_cols();
-    gdp_conv_commit_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
+    gdp_conv_commit_kernel<float><<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
         in, ld, in_stride, state, (int64_t) (s.conv - 1) * cols, rows, cols, s.conv);
     check("gdp_conv_commit");
+}
+
+void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
+                          void* stream) {
+    if (rows <= 0 || layers <= 0) return;
+    const int cols = s.conv_cols();
+    gdp_conv_commit_kernel<uint16_t><<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
+        in, ld, in_stride, state, (int64_t) (s.conv - 1) * cols, rows, cols, s.conv);
+    check("gdp_conv_commit_bf16");
 }
 
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
@@ -903,14 +1017,14 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
                            dt_bias, s.heads, s.n, rows);
         };
         switch (s.conv) {
-        case 2: go(gdp_conv_prep_rows_kernel<2>); break;
-        case 3: go(gdp_conv_prep_rows_kernel<3>); break;
-        case 4: go(gdp_conv_prep_rows_kernel<4>); break;
-        case 5: go(gdp_conv_prep_rows_kernel<5>); break;
-        case 6: go(gdp_conv_prep_rows_kernel<6>); break;
-        case 7: go(gdp_conv_prep_rows_kernel<7>); break;
-        case 8: go(gdp_conv_prep_rows_kernel<8>); break;
-        default: go(gdp_conv_prep_rows_kernel<9>); break;
+        case 2: go(gdp_conv_prep_rows_kernel<2, float>); break;
+        case 3: go(gdp_conv_prep_rows_kernel<3, float>); break;
+        case 4: go(gdp_conv_prep_rows_kernel<4, float>); break;
+        case 5: go(gdp_conv_prep_rows_kernel<5, float>); break;
+        case 6: go(gdp_conv_prep_rows_kernel<6, float>); break;
+        case 7: go(gdp_conv_prep_rows_kernel<7, float>); break;
+        case 8: go(gdp_conv_prep_rows_kernel<8, float>); break;
+        default: go(gdp_conv_prep_rows_kernel<9, float>); break;
         }
     } else {
         bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
@@ -918,6 +1032,30 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
                        s.heads, s.n);
     }
     check("gdp_conv_prep");
+}
+
+void gdp_conv_prep_bf16(const uint16_t* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
+                        float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                        void* stream) {
+    if (rows <= 0) return;
+    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep_bf16: 2 to 9 taps");
+    const int cols = s.conv_cols();
+    const dim3 grid((unsigned) (cols / kGdpK + 1), (unsigned) ((rows + kConvRows - 1) / kConvRows));
+    const auto go = [&](auto kernel) {
+        bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w, state, cols, out, in_copy, ab, ld_ab, a_log,
+                       dt_bias, s.heads, s.n, rows);
+    };
+    switch (s.conv) {
+    case 2: go(gdp_conv_prep_rows_kernel<2, uint16_t>); break;
+    case 3: go(gdp_conv_prep_rows_kernel<3, uint16_t>); break;
+    case 4: go(gdp_conv_prep_rows_kernel<4, uint16_t>); break;
+    case 5: go(gdp_conv_prep_rows_kernel<5, uint16_t>); break;
+    case 6: go(gdp_conv_prep_rows_kernel<6, uint16_t>); break;
+    case 7: go(gdp_conv_prep_rows_kernel<7, uint16_t>); break;
+    case 8: go(gdp_conv_prep_rows_kernel<8, uint16_t>); break;
+    default: go(gdp_conv_prep_rows_kernel<9, uint16_t>); break;
+    }
+    check("gdp_conv_prep_bf16");
 }
 
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
@@ -1026,9 +1164,33 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                          uint8_t* codes, uint8_t* scales, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(gdp_gate_norm_mxfp8_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+    bk::launch_pdl(gdp_gate_norm_mxfp8_kernel<float>, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
                    (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, codes, scales);
     check("gdp_gate_norm_mxfp8");
+}
+
+void gdp_gate_norm_mxfp8_bf16(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                              uint8_t* codes, uint8_t* scales, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(gdp_gate_norm_mxfp8_kernel<uint16_t>, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+                   (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, codes, scales);
+    check("gdp_gate_norm_mxfp8_bf16");
+}
+
+void gdp_gate_norm_nvfp4(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                         uint8_t* codes, uint8_t* scales, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(gdp_gate_norm_nvfp4_kernel<float>, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+                   (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, codes, scales);
+    check("gdp_gate_norm_nvfp4");
+}
+
+void gdp_gate_norm_nvfp4_bf16(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
+                              uint8_t* codes, uint8_t* scales, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(gdp_gate_norm_nvfp4_kernel<uint16_t>, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+                   (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, codes, scales);
+    check("gdp_gate_norm_nvfp4_bf16");
 }
 
 namespace {
@@ -1200,6 +1362,30 @@ __global__ void bf16_to_mx8_kernel(const uint16_t* __restrict__ src, uint8_t* __
 
 }  // namespace
 
+__device__ __forceinline__ uint8_t cvt_f32x2_e2m1_ops(float lo, float hi) {
+#if __CUDA_ARCH__ >= 1200
+    uint32_t out = 0;
+    asm volatile("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; cvt.u32.u8 %0, b; }"
+                 : "=r"(out) : "f"(hi), "f"(lo));
+    return (uint8_t) out;
+#else
+    auto q1 = [](float x) -> uint8_t {
+        uint8_t s = x < 0.0f ? 8u : 0u;
+        float a = fabsf(x);
+        uint8_t c = a < 0.25f ? 0u : a < 0.75f ? 1u : a < 1.25f ? 2u : a < 1.75f ? 3u :
+                    a < 2.5f  ? 4u : a < 3.5f  ? 5u : a < 5.0f  ? 6u : 7u;
+        return s | c;
+    };
+    return (uint8_t) (q1(lo) | (q1(hi) << 4));
+#endif
+}
+
+__device__ __forceinline__ float e2m1_deq(uint8_t nib) {
+    constexpr float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = kMag[nib & 7u];
+    return (nib & 8u) ? -v : v;
+}
+
 void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse_clip, void* stream) {
     if (rows <= 0 || K <= 0 || K % 128 != 0) throw std::invalid_argument("mistral5 mx8_to_q4_0: K must be a multiple of 128");
     const int64_t blocks = rows * (K / 32);
@@ -1210,6 +1396,70 @@ void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse
         mx8_to_q4_0_kernel<false><<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
             w, static_cast<uint8_t*>(q4_0), blocks, (int) (K / 32));
     check("mx8_to_q4_0");
+}
+
+// 16 half-warps/block, one half-warp (16 lanes) per 16-value NVFP4 block (8 contiguous E2M1 bytes + 1 UE4M3 scale boosted 64x).
+template <bool kMseClip>
+__global__ void mx8_to_nvfp4_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                    int64_t blocks, int kb16) {
+    constexpr float kBoost = 64.0f;
+    const int64_t b = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 4);
+    if (b >= blocks) return;
+    const int t = threadIdx.x & 15;
+    const int64_t row = b / kb16;
+    const int bi = (int) (b % kb16);
+    const uint8_t* blk = w + (row * (int64_t) (kb16 >> 3) + (bi >> 3)) * 132;
+    const float v = decode_mx8_elem(blk, (bi & 7) * 16 + t);
+    const float vb = v * kBoost;
+
+    float amax = fabsf(vb);
+#pragma unroll
+    for (int m = 8; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, m));
+
+    uint8_t best_sb = 0u;
+    float best_inv = 0.0f;
+    if (amax > 0.0f) {
+        const float s0 = amax * (1.0f / 6.0f);
+        if constexpr (kMseClip) {
+            constexpr float kShrinks[7] = {1.0f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f, 0.64f};
+            float best_err = 1e38f;
+#pragma unroll
+            for (int si = 0; si < 7; ++si) {
+                const uint8_t sb = (uint8_t) __nv_cvt_float_to_fp8(fminf(s0 * kShrinks[si], 448.0f), __NV_SATFINITE, __NV_E4M3) & 0x7Fu;
+                const float sr = __half2float(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3));
+                const float inv = sr > 0.0f ? (1.0f / sr) : 0.0f;
+                const uint8_t qn = cvt_f32x2_e2m1_ops(vb * inv, 0.0f) & 15u;
+                const float d = vb - e2m1_deq(qn) * sr;
+                float err = d * d;
+#pragma unroll
+                for (int m = 8; m >= 1; m >>= 1) err += __shfl_xor_sync(0xFFFFFFFFu, err, m);
+                if (err < best_err) { best_err = err; best_sb = sb; best_inv = inv; }
+            }
+        } else {
+            best_sb = (uint8_t) __nv_cvt_float_to_fp8(fminf(s0, 448.0f), __NV_SATFINITE, __NV_E4M3) & 0x7Fu;
+            const float sr = __half2float(__nv_cvt_fp8_to_halfraw(best_sb, __NV_E4M3));
+            best_inv = sr > 0.0f ? (1.0f / sr) : 0.0f;
+        }
+    }
+    const float vb_odd = __shfl_xor_sync(0xFFFFFFFFu, vb, 1);
+    if ((t & 1) == 0) codes[b * 8 + (t >> 1)] = cvt_f32x2_e2m1_ops(vb * best_inv, vb_odd * best_inv);
+    if (t == 0) scales[b] = best_sb;
+}
+
+void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse_clip, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) throw std::invalid_argument("mistral5 mx8_to_nvfp4: K must be a multiple of 128");
+    const int kb16 = (int) (K / 16);
+    const int64_t blocks = rows * kb16;
+    const size_t sc_off = ((size_t) rows * (size_t) (K >> 1) + 15) & ~(size_t) 15;
+    auto* codes = static_cast<uint8_t*>(nv4);
+    uint8_t* scales = codes + sc_off;
+    if (mse_clip)
+        mx8_to_nvfp4_kernel<true><<<(unsigned) ((blocks + 15) / 16), 256, 0, (cudaStream_t) stream>>>(
+            w, codes, scales, blocks, kb16);
+    else
+        mx8_to_nvfp4_kernel<false><<<(unsigned) ((blocks + 15) / 16), 256, 0, (cudaStream_t) stream>>>(
+            w, codes, scales, blocks, kb16);
+    check("mx8_to_nvfp4");
 }
 
 void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream) {
