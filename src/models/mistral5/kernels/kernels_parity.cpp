@@ -399,6 +399,40 @@ void test_gdp() {
         same = same && host(d_go, (size_t) R * H * kGdpV) == host(d_go_ref, (size_t) R * H * kGdpV);
         std::printf("gdp segments in one launch: %s\n", same ? "each the bits of its own window" : "DIFFER");
         expect(same, "gdp_conv_prep_segs / gdp_scan_segs");
+        {   // gdp_decode_mega parity against conv_prep + scan + gate_norm
+            const int RM = 4;
+            std::vector<float> nw((size_t) H * kGdpV);
+            for (size_t i = 0; i < nw.size(); ++i) nw[i] = 0.8f + 0.1f * (float) (i % 7);
+            float* d_nw = dev(nw);
+            float *m_in = zeros<float>((size_t) RM * C), *m_cv = zeros<float>((size_t) RM * C);
+            float *m_ab = dev(std::vector<float>(ab.begin(), ab.begin() + (size_t) RM * ABW));
+            float *m_sw = zeros<float>(S0.size()), *m_y = zeros<float>((size_t) RM * H * kGdpV);
+            float *r_in = zeros<float>((size_t) RM * C), *r_cv = zeros<float>((size_t) RM * C);
+            float *r_ab = dev(std::vector<float>(ab.begin(), ab.begin() + (size_t) RM * ABW));
+            float *r_sw = zeros<float>(S0.size()), *r_go = zeros<float>((size_t) RM * H * kGdpV), *r_y = zeros<float>((size_t) RM * H * kGdpV);
+            float *d_st = dev(S0);
+            const size_t yq_b = (size_t) RM * (H * kGdpV / 32) * 36;
+            uint8_t *m_yq = zeros<uint8_t>(yq_b), *r_yq = zeros<uint8_t>(yq_b);
+            gdp_conv_prep(d_proj, ld, d_w, d_st0, RM, s, r_cv, r_in, r_ab, ABW, d_al, d_dt, nullptr);
+            gdp_scan(r_cv, r_ab, ABW, d_st, r_sw, RM, s, r_go, nullptr);
+            gdp_gate_norm(r_go, d_proj + C, ld, d_nw, 1e-5f, RM, s, r_y, r_yq, nullptr);
+            gdp_decode_mega(d_proj, ld, d_w, d_st0, m_ab, m_ab, ABW, d_al, d_dt, d_st, m_sw, m_cv, m_in, d_nw, 1e-5f, RM, s, m_y, m_yq, nullptr);
+            auto md = [](const std::vector<float>& a, const std::vector<float>& b) {
+                float m = 0.f; for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i])); return m;
+            };
+            const float d_in = md(host(m_in, (size_t) RM * C), host(r_in, (size_t) RM * C));
+            const float d_cv = md(host(m_cv, (size_t) RM * C), host(r_cv, (size_t) RM * C));
+            const float d_ab = md(host(m_ab, (size_t) RM * ABW), host(r_ab, (size_t) RM * ABW));
+            const float d_sw = md(host(m_sw, S0.size()), host(r_sw, S0.size()));
+            const float d_y = md(host(m_y, (size_t) RM * H * kGdpV), host(r_y, (size_t) RM * H * kGdpV));
+            const bool yq_eq = host(m_yq, yq_b) == host(r_yq, yq_b);
+            std::printf("gdp_decode_mega diffs: in=%.3e conv=%.3e ab=%.3e sw=%.3e y=%.3e yq_eq=%d\n",
+                        d_in, d_cv, d_ab, d_sw, d_y, (int) yq_eq);
+            expect(d_in == 0.f && d_cv < 1e-6f && d_ab == 0.f && d_sw < 1e-5f && d_y < 1e-5f && yq_eq, "gdp_decode_mega");
+            for (void* p : {(void*) d_nw, (void*) m_in, (void*) m_cv, (void*) m_ab, (void*) m_sw, (void*) m_y,
+                            (void*) r_in, (void*) r_cv, (void*) r_ab, (void*) r_sw, (void*) r_go, (void*) r_y,
+                            (void*) d_st, (void*) m_yq, (void*) r_yq}) cudaFree(p);
+        }
         own.insert(own.end(), {(void*) d_sg, (void*) d_abin, (void*) d_go, (void*) d_go_ref});
         for (void* p : own) cudaFree(p);
     }

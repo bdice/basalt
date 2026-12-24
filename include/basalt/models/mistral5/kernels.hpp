@@ -238,6 +238,15 @@ void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows,
                         void* stream);
 /// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
+/// Single-launch fused decode/verify GDP megakernel (N==3, conv==4, K==128, V==64): conv1d + SiLU + L2-norm + rank-3
+/// state scan + gated RMSNorm + Q8_1 quantization in one launch (writing rec_in/rec_conv/rec_ab for MTP rollback).
+void gdp_decode_mega(const float* proj, int64_t ld, const float* conv_w, const float* conv_state, const float* ab_in,
+                     float* rec_ab, int64_t ld_ab, const float* a_log, const float* dt_bias, const float* state,
+                     float* state_out, float* rec_conv, float* rec_in, const float* norm_w, float eps, int rows,
+                     const GdpShape& s, float* y, void* yq, void* stream);
+void gdp_decode_mega_segs(const float* proj, int64_t ld, const float* conv_w, const float* ab_in, int64_t ld_ab,
+                          const float* a_log, const float* dt_bias, const float* norm_w, float eps, const GdpShape& s,
+                          float* y, void* yq, const GdpSeg* segs, int nseg, GdpOff off, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
 /// apart. With `yq`, also y's q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of y).
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,

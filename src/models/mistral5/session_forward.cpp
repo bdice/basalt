@@ -184,6 +184,30 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
+        static const bool use_mega = [] {
+            if (const char* e = std::getenv("MISTRAL5_GDP_DECODE_MEGA")) return e[0] != '0';
+            int d = 0, maj = 0, min = 0;
+            return cudaGetDevice(&d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        if (use_mega && s.n == 3 && s.conv == 4 && !prompt_rows(rows)) {
+            if (batch) {
+                const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc,
+                                 (int64_t) b.state * kRows * abw, (int64_t) b.state * (int64_t) sf};
+                gdp_decode_mega_segs(w.proj, P, b.gdp.conv, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, b.gdp.norm,
+                                     g_.rms_eps, s, nullptr, w.xq, m_.batch().gseg, (int) segs_.size(), off, stream_);
+            } else {
+                float* in = rec_in_ + (size_t) b.state * kRows * cc;
+                float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
+                gdp_decode_mega(w.proj, P, b.gdp.conv, cst, ab, ab, abw, b.gdp.a_log, b.gdp.dt_bias, st,
+                                gs_win_ + (size_t) b.state * sf, conv, in, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
+                                w.xq, stream_);
+            }
+            mx8(w, b.gdp.out, w.gn, rows, w.upd, false);
+            return;
+        }
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
                              (int64_t) b.state * (int64_t) sf};
