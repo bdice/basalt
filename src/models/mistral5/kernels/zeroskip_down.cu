@@ -480,6 +480,7 @@ a37_split_k(const unsigned long long* __restrict__ grp_wt_ptr,
             if (has3) reduce_and_store(ent_dst[e0 + eb + 3], d0, d1, d2, d3, d4, d5, d6, d7);
         }
     }
+    kernels::pdl_launch_dependents();
 }
 
 __global__ void a37_join_k(const float* partial, float* out) {
@@ -488,6 +489,7 @@ __global__ void a37_join_k(const float* partial, float* out) {
     float val = partial[e * 4 * kLat + c];
     for (int i = 1; i < 4; i++) val += partial[(e * 4 + i) * kLat + c];
     out[e * kLat + c] = val;
+    kernels::pdl_launch_dependents();
 }
 
 __global__ void __launch_bounds__(256)
@@ -793,6 +795,7 @@ a37_fast_up_nm_tiled(const unsigned long long* blobs, const int* gs, const int* 
             }
         }
     }
+    pdl_launch_dependents();
 }
 }  // namespace
 }  // namespace basalt::kernels
@@ -802,8 +805,8 @@ namespace basalt::models::mistral5 {
 void zeroskip_up_nm(const unsigned long long* bp, const int32_t* gs, const int32_t* ng, const int32_t* et,
                     int cap_groups, int cap_entries, const void* xq, void* scr, void* stream) {
     cudaStream_t st = (cudaStream_t) stream;
-    kernels::a37_fast_up_nm_tiled<false><<<dim3(32, (unsigned) cap_groups), 256, 0, st>>>(
-        bp, gs, ng, et, static_cast<const block_q8_1*>(xq), cap_entries, static_cast<float*>(scr));
+    kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<false>, dim3(32, (unsigned) cap_groups), dim3(256), 0, st,
+                        bp, gs, ng, et, static_cast<const block_q8_1*>(xq), cap_entries, static_cast<float*>(scr));
     check("zeroskip_up_nm");
 }
 
@@ -814,13 +817,13 @@ void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp
     cudaStream_t st = (cudaStream_t) stream;
     float* s = static_cast<float*>(scr);
     if (up_nm) {
-        kernels::a37_fast_up_nm_tiled<true><<<dim3(32, 2, (unsigned) np), 256, 0, st>>>(
-            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<true>, dim3(32, 2, (unsigned) np), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
         kernels::launch_pdl(relu2_compact_groups_kernel<true>, dim3((unsigned) np), dim3(512), 0, st,
                             s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt, np);
     } else {
-        kernels::a37_fast_up<<<dim3(128, (unsigned) np), 256, 0, st>>>(
-            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        kernels::launch_pdl(kernels::a37_fast_up, dim3(128, (unsigned) np), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
         kernels::launch_pdl(relu2_compact_groups_kernel<false>, dim3((unsigned) np), dim3(512), 0, st,
                             s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt, 0);
     }
@@ -840,13 +843,13 @@ void zeroskip_a37_moe_combine_q8(const unsigned long long* bp, const unsigned lo
     const int np = rows * k;
     float* s = static_cast<float*>(scr);
     if (up_nm) {
-        kernels::a37_fast_up_nm_tiled<true><<<dim3(32, 2, (unsigned) np), 256, 0, st>>>(
-            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<true>, dim3(32, 2, (unsigned) np), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
         kernels::launch_pdl(relu2_compact_groups_kernel<true>, dim3((unsigned) np), dim3(512), 0, st,
                             s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt, np);
     } else {
-        kernels::a37_fast_up<<<dim3(128, (unsigned) np), 256, 0, st>>>(
-            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        kernels::launch_pdl(kernels::a37_fast_up, dim3(128, (unsigned) np), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
         kernels::launch_pdl(relu2_compact_groups_kernel<false>, dim3((unsigned) np), dim3(512), 0, st,
                             s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt, 0);
     }
