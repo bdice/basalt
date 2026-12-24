@@ -171,9 +171,7 @@ public:
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
-    // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
-    // graph's capture and instantiation cost more than the launches it saves
-    bool batch_captured() const override { return false; }
+    bool batch_captured() const override;
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
     model::Result kv_back(int64_t positions) override;
@@ -367,6 +365,7 @@ private:
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
     bool batch_prompt_ = false;              // batched short prompts running on PromptPath (> batch_rows())
+    bool batch_capture_ok_ = false;          // true on uniform 1-row batch steps safe for CUDA graph capture
 };
 
 }  // namespace basalt::models::mistral5

@@ -19,6 +19,20 @@ namespace basalt::models::mistral5 {
 
 model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
+bool Session::batch_captured() const {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_GRAPH")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    // Capture only uniform 1-row batch steps (c>=5 steady state / spec=0) where compositions repeat
+    // hundreds of times; variable draft-length mixes at c=2..4 churn graph captures.
+    return on && batch_capture_ok_ && m_.experts()->all_on_card();
+}
+
 void Session::batch_reserve_begin() {
     if (!m_.mtp()) return;
     BatchScratch& b = m_.batch();
@@ -82,6 +96,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         }
     BatchScratch& b = m_.batch();
     batch_prompt_ = v.w.rows > b.w.R;
+    batch_capture_ok_ = false;
     if (batch_prompt_) {
         if (!prompt_) {
             err = "batched prompt requires PromptPath";
@@ -113,6 +128,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
+    bool all_one = true;
     VheadBatchSlot bslots[kBatchCap];
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
@@ -121,8 +137,10 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
+        all_one = all_one && sg.rows == 1;
         bslots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.reqs[i], v.w.rows, v.reqs[i].logits != nullptr)};
     }
+    batch_capture_ok_ = all_one;
     b.vhead = any_head_ &&
               vhead_batch_eligible(m_.head_vproxy() != nullptr, m_.vhead_ws() != nullptr,
                                    bk::mx_vhead_supported((int) g_.n_embd, (int) g_.n_vocab, v.w.rows), bslots, v.n);
