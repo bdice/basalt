@@ -178,7 +178,16 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     else mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
-    const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
+    static const bool use_wy = [] {
+        if (const char* e = std::getenv("MISTRAL5_GDP_WY")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    const bool wy_compact_ab = use_bf16_proj && use_wy && s.n == 3 && s.conv == 4;
+    const int64_t lab = (window || wy_compact_ab) ? abw : abw + (int64_t) s.heads * s.rec_n();   // WY skips Gram tail in w.ab
     if (preq) prompt_->bf16_preq(b.gdp.ab.w, abw, E, rows, ab, lab, stream_);
     else bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     float* st = gs_ + (size_t) b.state * sf;
@@ -234,14 +243,6 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                 const auto run_gdp_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
                     static const bool conv_bf16 = [] {
                         if (const char* e = std::getenv("MISTRAL5_GDP_CONV_BF16")) return e[0] != '0';
-                        int d = 0, maj = 0, min = 0;
-                        return cudaGetDevice(&d) == cudaSuccess &&
-                               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-                               maj == 12 && min == 1;
-                    }();
-                    static const bool use_wy = [] {
-                        if (const char* e = std::getenv("MISTRAL5_GDP_WY")) return e[0] != '0';
                         int d = 0, maj = 0, min = 0;
                         return cudaGetDevice(&d) == cudaSuccess &&
                                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&

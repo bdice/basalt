@@ -306,10 +306,10 @@ __global__ void quantize_nvfp4_kernel(const float* __restrict__ x, int64_t rows,
 
 __device__ __forceinline__ uint8_t ue8m0_to_ue4m3_boost6(uint8_t sb) {
     const int e = (int) sb - 114;
-    if (e >= 15) return 0x78u;
-    if (e >= 1) return (uint8_t) (e << 3);
-    if (e >= -2) return (uint8_t) (1u << (e + 2));
-    return 0u;
+    const uint32_t hi = (uint32_t) min(e, 15) << 3;
+    const uint32_t d = (uint32_t) (114 - (int) sb);
+    const uint32_t lo = d < 3u ? (4u >> d) : 0u;
+    return (uint8_t) (e >= 1 ? hi : lo);
 }
 
 __global__ void quantize_nvfp4_split_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
@@ -768,8 +768,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     if (!row_live) continue;
                     const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
                     uint8_t* row_base = a.mx_codes + out_row * (F >> 1) + rb * (kBR >> 1) + warp_n * 16;
-                    *reinterpret_cast<uint32_t*>(row_base + tig * 4) = my_w;
-                    if (tig == 0) a.mx_scales[out_row * (F >> 5) + blk] = sb;
+                    __stcs(reinterpret_cast<uint32_t*>(row_base + tig * 4), my_w);
+                    if (tig == 0) __stcs(a.mx_scales + out_row * (F >> 5) + blk, sb);
                     continue;
                 }
                 uint8_t sb = 0u;
@@ -1164,8 +1164,8 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_w4a4_kernel(const GemmArgs a
                     if (!row_live) continue;
                     const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
                     uint8_t* row_base = a.mx_codes + out_row * (F >> 1) + rb * (kBR >> 1) + warp_n * 16;
-                    *reinterpret_cast<uint32_t*>(row_base + tig * 4) = my_w;
-                    if (tig == 0) a.mx_scales[out_row * (F >> 5) + blk] = sb;
+                    __stcs(reinterpret_cast<uint32_t*>(row_base + tig * 4), my_w);
+                    if (tig == 0) __stcs(a.mx_scales + out_row * (F >> 5) + blk, sb);
                 } else {
                     uint8_t sb = 0u;
                     float inv = 0.0f;
@@ -1192,8 +1192,8 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_w4a4_kernel(const GemmArgs a
                     if (!row_live) continue;
                     const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
                     uint8_t* row_base = a.mx_codes + out_row * F + rb * kBR + warp_n * 32;
-                    *reinterpret_cast<uint2*>(row_base + tig * 8) = (tig & 2) ? make_uint2(y0, x0) : make_uint2(x0, y0);
-                    if (tig == 0) a.mx_scales[out_row * (F >> 5) + blk] = sb;
+                    __stcs(reinterpret_cast<uint2*>(row_base + tig * 8), (tig & 2) ? make_uint2(y0, x0) : make_uint2(x0, y0));
+                    if (tig == 0) __stcs(a.mx_scales + out_row * (F >> 5) + blk, sb);
                 }
             }
         }
