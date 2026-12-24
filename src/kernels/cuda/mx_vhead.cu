@@ -612,6 +612,395 @@ __global__ void __launch_bounds__(VRESCORE) mx_vrescore_kernel(const uint8_t* __
     }
 }
 
+__device__ __forceinline__ uint32_t spread1_pm1(uint32_t b4) {
+    const uint32_t m = ((b4 & 15u) * 0x00204081u) & 0x01010101u;
+    return ~(m * 0xFEu);
+}
+
+inline bool vhead_1bit_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_VHEAD_1BIT")) return e[0] != '0';
+        int dev = 0, maj = 0, min = 0;
+        return cudaGetDevice(&dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
+inline float vhead_1bit_delta() {
+    static const float d = [] {
+        const char* e = std::getenv("MISTRAL5_VHEAD_1BIT_DELTA");
+        return e ? (float) std::atof(e) : 3.5f;
+    }();
+    return d;
+}
+
+__host__ __device__ inline size_t vbits1_bytes(int n_in, int64_t n) {
+    return vtiles(n) * (size_t) v_quads(n_in) * 32 * sizeof(uint2);
+}
+
+template <int N_IN>
+__global__ void mx_vproxy1_pack_kernel(const uint8_t* __restrict__ head, int64_t n, uint32_t* __restrict__ wb,
+                                       __half* __restrict__ sc) {
+    constexpr int VQ = v_quads(N_IN);
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * VQ) return;
+    const int64_t row = i / VQ;
+    const int quad = (int) (i % VQ);
+    const uint8_t* blk = head + (size_t) row * VQ * kMxBlock + (size_t) quad * kMxBlock;
+    const size_t tile = (size_t) (row >> 4);
+    const int rr = (int) (row & 15), gg = rr & 7, hi8 = rr >> 3;
+    float sum_abs = 0.0f;
+    uint16_t bits_kt[4][4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float d = mxmma::ue8m0_f32(blk[k]);
+        const uint8_t* q = blk + 4 + 32 * k;
+        float w[32];
+        for (int l = 0; l < 32; l += 2) {
+            const uint32_t h2 = mxmma::e4m3x2_half2((uint32_t) q[l] | ((uint32_t) q[l + 1] << 8));
+            const __half2 v = *reinterpret_cast<const __half2*>(&h2);
+            w[l] = d * __low2float(v);
+            w[l + 1] = d * __high2float(v);
+            sum_abs += fabsf(w[l]) + fabsf(w[l + 1]);
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            uint32_t b_lo = 0u, b_hi = 0u;
+#pragma unroll
+            for (int bb = 0; bb < 4; ++bb) {
+                if (w[4 * t + bb] >= 0.0f) b_lo |= (1u << bb);
+                if (w[16 + 4 * t + bb] >= 0.0f) b_hi |= (1u << bb);
+            }
+            bits_kt[k][t] = (uint16_t) ((b_lo << (hi8 ? 4 : 0)) | (b_hi << (hi8 ? 12 : 8)));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const size_t base = ((tile * VQ + quad) * 32 + gg * 4 + t) * 2;
+        atomicOr(wb + base + 0, (uint32_t) bits_kt[0][t] | ((uint32_t) bits_kt[1][t] << 16));
+        atomicOr(wb + base + 1, (uint32_t) bits_kt[2][t] | ((uint32_t) bits_kt[3][t] << 16));
+    }
+    sc[((tile * VQ + quad) * 8 + gg) * 2 + hi8] = __float2half(sum_abs * (1.0f / 128.0f));
+}
+
+template <int N_IN, int NC>
+__global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore1_kernel(const uint2* __restrict__ wb,
+                                                                           const uint32_t* __restrict__ sc,
+                                                                           const Q81Block* __restrict__ x,
+                                                                           float* __restrict__ y, int n_out,
+                                                                           VScratch* __restrict__ vs,
+                                                                           const int* __restrict__ col_from,
+                                                                           float vdelta) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int XBLK = v_xblk(N_IN);
+    constexpr int VQ = v_quads(N_IN);
+    constexpr int WARPS = v_warps(N_IN);
+    constexpr int QPW = v_qpw(N_IN);
+    constexpr int GPW = v_gpw(N_IN);
+    constexpr int THREADS = WARPS * WARP;
+    __shared__ float2 xf[XBLK][4];
+    __shared__ float red[WARPS][16][9];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int n_tiles = n_out / 16;
+    int tile = blockIdx.x;
+    uint2 cw[QPW];
+    uint32_t cs[QPW];
+    if (tile < n_tiles) {
+#pragma unroll
+        for (int j = 0; j < QPW; ++j) {
+            cw[j] = __ldcs(wb + ((size_t) tile * VQ + warp * QPW + j) * 32 + lane);
+            cs[j] = __ldcs(sc + ((size_t) tile * VQ + warp * QPW + j) * 8 + g);
+        }
+    }
+    pdl_wait();
+    if (col_from != nullptr && *(volatile const int*) col_from >= NC) return;
+    for (int i = tid; i < XBLK * 8; i += THREADS) {
+        const int grp = i >> 3, col = i & 7;
+        const float dd = (col < NC) ? __low2float(x[(size_t) col * XBLK + grp].ds) : 0.0f;
+        reinterpret_cast<float*>(&xf[grp][col >> 1])[col & 1] = dd;
+    }
+    uint32_t bf[GPW][2];
+#pragma unroll
+    for (int j = 0; j < GPW; ++j) {
+        const int grp = warp * GPW + j;
+        if (g < NC) {
+            const int* q = reinterpret_cast<const int*>(x[(size_t) g * XBLK + grp].qs);
+            bf[j][0] = (uint32_t) __ldg(q + t);
+            bf[j][1] = (uint32_t) __ldg(q + 4 + t);
+        } else {
+            bf[j][0] = bf[j][1] = 0u;
+        }
+    }
+    __syncthreads();
+    const int orow = tid & 15, ocol = tid >> 4;
+    const int chunk = max(1, n_tiles / VTARGET);
+    int sub = 0;
+    float vmax = __int_as_float(0xff800000);
+    for (; tile < n_tiles; tile += gridDim.x) {
+        const int nt = tile + gridDim.x;
+        uint2 nw[QPW];
+        uint32_t ns[QPW];
+        if (nt < n_tiles) {
+#pragma unroll
+            for (int j = 0; j < QPW; ++j) {
+                nw[j] = __ldcs(wb + ((size_t) nt * VQ + warp * QPW + j) * 32 + lane);
+                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * QPW + j) * 8 + g);
+            }
+        }
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int j = 0; j < QPW; ++j) {
+            float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int jj = j * 4 + k;
+                const uint32_t w16 = (k < 2) ? (k == 0 ? cw[j].x : (cw[j].x >> 16))
+                                             : (k == 2 ? cw[j].y : (cw[j].y >> 16));
+                const uint32_t a[4] = {spread1_pm1(w16), spread1_pm1(w16 >> 4),
+                                       spread1_pm1(w16 >> 8), spread1_pm1(w16 >> 12)};
+                int c[4];
+                mma_s8(c, a, bf[jj][0], bf[jj][1]);
+                const float2 f = xf[warp * GPW + jj][t];
+                q0 = fmaf(f.x, (float) c[0], q0);
+                q1 = fmaf(f.y, (float) c[1], q1);
+                q2 = fmaf(f.x, (float) c[2], q2);
+                q3 = fmaf(f.y, (float) c[3], q3);
+            }
+            const float2 s2 = __half22float2(*reinterpret_cast<const half2*>(&cs[j]));
+            acc[0] = fmaf(s2.x, q0, acc[0]);
+            acc[1] = fmaf(s2.x, q1, acc[1]);
+            acc[2] = fmaf(s2.y, q2, acc[2]);
+            acc[3] = fmaf(s2.y, q3, acc[3]);
+        }
+        red[warp][g][2 * t] = acc[0];
+        red[warp][g][2 * t + 1] = acc[1];
+        red[warp][g + 8][2 * t] = acc[2];
+        red[warp][g + 8][2 * t + 1] = acc[3];
+        __syncthreads();
+        if (ocol < NC) {
+            float v = red[0][orow][ocol];
+#pragma unroll
+            for (int w = 1; w < WARPS; ++w) v += red[w][orow][ocol];
+            y[(size_t) ocol * n_out + (size_t) tile * 16 + orow] = v;
+            vmax = fmaxf(vmax, v);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < QPW; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
+        if (++sub == chunk) {
+            emit_vscore_max<NC>(vmax, lane, ocol, vs);
+            sub = 0;
+        }
+    }
+    if (sub > 0) emit_vscore_max<NC>(vmax, lane, ocol, vs);
+    __shared__ bool last;
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        last = atomicAdd(&vs->done_score, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int c = warp; c < NC; c += WARPS) {
+        unsigned v[VHIST / 32], tot[VHIST / 32];
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        unsigned run = 0, row_v = 0;
+        int row = -1;
+#pragma unroll
+        for (int i = VHIST / 32 - 1; i >= 0; --i)
+            if (row < 0) {
+                if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
+                else run += tot[i];
+            }
+        int bin = -1;
+        if (row >= 0) {
+            unsigned suf = row_v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += u;
+            }
+            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
+            bin = row * 32 + 31 - __clz((int) m);
+        }
+        if (lane == 0)
+            vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - vdelta : __int_as_float(0xff800000);
+        for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
+    }
+    if (tid == 0) vs->done_score = 0u;
+#else
+    (void) wb; (void) sc; (void) x; (void) y; (void) n_out; (void) vs; (void) col_from; (void) vdelta;
+    __trap();
+#endif
+}
+
+template <int N_IN>
+__global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore1_wide_kernel(const uint2* __restrict__ wb,
+                                                                               const uint32_t* __restrict__ sc,
+                                                                               const Q81Block* __restrict__ x,
+                                                                               float* __restrict__ y, int n_out,
+                                                                               int ncols, VScratch* __restrict__ vs,
+                                                                               const int* __restrict__ col_from,
+                                                                               float vdelta) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int XBLK = v_xblk(N_IN);
+    constexpr int VQ = v_quads(N_IN);
+    constexpr int WARPS = v_warps(N_IN);
+    constexpr int QPW = v_qpw(N_IN);
+    constexpr int GPW = v_gpw(N_IN);
+    constexpr int THREADS = WARPS * WARP;
+    extern __shared__ __align__(16) uint32_t xf1_dyn[];   // half2 per (slab, grp, t)
+    __shared__ float red[WARPS][16][9];
+    __shared__ float vmax_s[kMxVheadMaxCols][16];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int n_tiles = n_out / 16;
+    int tile = blockIdx.x;
+    uint2 cw[QPW];
+    uint32_t cs[QPW];
+    if (tile < n_tiles) {
+#pragma unroll
+        for (int j = 0; j < QPW; ++j) {
+            cw[j] = __ldcs(wb + ((size_t) tile * VQ + warp * QPW + j) * 32 + lane);
+            cs[j] = __ldcs(sc + ((size_t) tile * VQ + warp * QPW + j) * 8 + g);
+        }
+    }
+    pdl_wait();
+    if (col_from != nullptr && *(volatile const int*) col_from >= ncols) return;
+    const int nslabs = (ncols + 7) >> 3;
+    const int orow = tid & 15, ocol = tid >> 4;
+    for (int sl = 0; sl < nslabs; ++sl) {
+        for (int i = tid; i < XBLK * 8; i += THREADS) {
+            const int grp = i >> 3, lc = i & 7, col = sl * 8 + lc;
+            const uint16_t dd_bits = (col < ncols) ? __half_as_ushort(__low2half(x[(size_t) col * XBLK + grp].ds)) : 0u;
+            reinterpret_cast<uint16_t*>(&xf1_dyn[((size_t) sl * XBLK + grp) * 4 + (lc >> 1)])[lc & 1] = dd_bits;
+        }
+        const int col = sl * 8 + ocol;
+        if (ocol < 8 && col < ncols) vmax_s[col][orow] = __int_as_float(0xff800000);
+    }
+    __syncthreads();
+    const int chunk = max(1, n_tiles / VTARGET);
+    int sub = 0;
+    for (; tile < n_tiles; tile += gridDim.x) {
+        const int nt = tile + gridDim.x;
+        uint2 nw[QPW];
+        uint32_t ns[QPW];
+        if (nt < n_tiles) {
+#pragma unroll
+            for (int j = 0; j < QPW; ++j) {
+                nw[j] = __ldcs(wb + ((size_t) nt * VQ + warp * QPW + j) * 32 + lane);
+                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * QPW + j) * 8 + g);
+            }
+        }
+        for (int sl = 0; sl < nslabs; ++sl) {
+            const int c0 = sl * 8, col_g = c0 + g;
+            const bool valid_g = col_g < ncols;
+            const Q81Block* xg = valid_g ? (x + (size_t) col_g * XBLK + warp * GPW) : nullptr;
+            const uint32_t* xf_sl = xf1_dyn + ((size_t) sl * XBLK + warp * GPW) * 4;
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int j = 0; j < QPW; ++j) {
+                float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int jj = j * 4 + k;
+                    const uint32_t w16 = (k < 2) ? (k == 0 ? cw[j].x : (cw[j].x >> 16))
+                                                 : (k == 2 ? cw[j].y : (cw[j].y >> 16));
+                    const uint32_t a[4] = {spread1_pm1(w16), spread1_pm1(w16 >> 4),
+                                           spread1_pm1(w16 >> 8), spread1_pm1(w16 >> 12)};
+                    uint32_t b0 = 0u, b1 = 0u;
+                    if (valid_g) {
+                        const int* q = reinterpret_cast<const int*>(xg[jj].qs);
+                        b0 = (uint32_t) __ldg(q + t);
+                        b1 = (uint32_t) __ldg(q + 4 + t);
+                    }
+                    int c[4];
+                    mma_s8(c, a, b0, b1);
+                    const float2 f = __half22float2(*reinterpret_cast<const half2*>(&xf_sl[jj * 4 + t]));
+                    q0 = fmaf(f.x, (float) c[0], q0);
+                    q1 = fmaf(f.y, (float) c[1], q1);
+                    q2 = fmaf(f.x, (float) c[2], q2);
+                    q3 = fmaf(f.y, (float) c[3], q3);
+                }
+                const float2 s2 = __half22float2(*reinterpret_cast<const half2*>(&cs[j]));
+                acc[0] = fmaf(s2.x, q0, acc[0]);
+                acc[1] = fmaf(s2.x, q1, acc[1]);
+                acc[2] = fmaf(s2.y, q2, acc[2]);
+                acc[3] = fmaf(s2.y, q3, acc[3]);
+            }
+            red[warp][g][2 * t] = acc[0];
+            red[warp][g][2 * t + 1] = acc[1];
+            red[warp][g + 8][2 * t] = acc[2];
+            red[warp][g + 8][2 * t + 1] = acc[3];
+            __syncthreads();
+            if (ocol < 8 && c0 + ocol < ncols) {
+                float v = red[0][orow][ocol];
+#pragma unroll
+                for (int w = 1; w < WARPS; ++w) v += red[w][orow][ocol];
+                y[(size_t) (c0 + ocol) * n_out + (size_t) tile * 16 + orow] = v;
+                vmax_s[c0 + ocol][orow] = fmaxf(vmax_s[c0 + ocol][orow], v);
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < QPW; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
+        if (++sub == chunk) {
+            emit_vscore_wide_max(vmax_s, nslabs, ncols, lane, orow, ocol, vs);
+            sub = 0;
+        }
+    }
+    if (sub > 0) emit_vscore_wide_max(vmax_s, nslabs, ncols, lane, orow, ocol, vs);
+    __shared__ bool last;
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        last = atomicAdd(&vs->done_score, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int c = warp; c < ncols; c += WARPS) {
+        unsigned v[VHIST / 32], tot[VHIST / 32];
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        unsigned run = 0, row_v = 0;
+        int row = -1;
+#pragma unroll
+        for (int i = VHIST / 32 - 1; i >= 0; --i)
+            if (row < 0) {
+                if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
+                else run += tot[i];
+            }
+        int bin = -1;
+        if (row >= 0) {
+            unsigned suf = row_v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += u;
+            }
+            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
+            bin = row * 32 + 31 - __clz((int) m);
+        }
+        if (lane == 0)
+            vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - vdelta : __int_as_float(0xff800000);
+        for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
+    }
+    if (tid == 0) vs->done_score = 0u;
+#else
+    (void) wb; (void) sc; (void) x; (void) y; (void) n_out; (void) ncols; (void) vs; (void) col_from; (void) vdelta;
+    __trap();
+#endif
+}
+
 template <int N_IN>
 constexpr size_t vscore_wide_smem(int ncols) {
     return (size_t) ((ncols + 7) / 8) * (size_t) v_xblk(N_IN) * 4 * sizeof(uint2);
@@ -656,6 +1045,13 @@ template <int N_IN, int NC>
 void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScratch* vs, const int* col_from,
                    cudaStream_t s) {
     const unsigned grid = (unsigned) vscore_grid<N_IN>(n_out);
+    if (vhead_1bit_enabled()) {
+        const uint2* wb = (const uint2*) proxy;
+        const uint32_t* sc = (const uint32_t*) ((const char*) proxy + vbits1_bytes(N_IN, n_out));
+        launch_pdl(mx_vscore1_kernel<N_IN, NC>, dim3(grid), dim3(v_warps(N_IN) * WARP), 0, s, wb, sc, (const Q81Block*) x,
+                   y, n_out, vs, col_from, vhead_1bit_delta());
+        return;
+    }
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(N_IN, n_out));
     launch_pdl(mx_vscore_kernel<N_IN, NC>, dim3(grid), dim3(v_warps(N_IN) * WARP), 0, s, wq, sc, (const Q81Block*) x, y,
@@ -666,6 +1062,14 @@ template <int N_IN>
 void vscore_wide_launch(const void* proxy, const void* x, float* y, int n_out, int ncols, VScratch* vs,
                         const int* col_from, cudaStream_t s) {
     const unsigned grid = (unsigned) vscore_grid<N_IN>(n_out);
+    if (vhead_1bit_enabled()) {
+        const uint2* wb = (const uint2*) proxy;
+        const uint32_t* sc = (const uint32_t*) ((const char*) proxy + vbits1_bytes(N_IN, n_out));
+        const size_t smem = (size_t) ((ncols + 7) / 8) * (size_t) v_xblk(N_IN) * 4 * sizeof(uint32_t);
+        launch_pdl(mx_vscore1_wide_kernel<N_IN>, dim3(grid), dim3(v_warps(N_IN) * WARP), smem, s, wb, sc,
+                   (const Q81Block*) x, y, n_out, ncols, vs, col_from, vhead_1bit_delta());
+        return;
+    }
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(N_IN, n_out));
     launch_pdl(mx_vscore_wide_kernel<N_IN>, dim3(grid), dim3(v_warps(N_IN) * WARP), vscore_wide_smem<N_IN>(ncols), s, wq,
@@ -689,6 +1093,13 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
                 basalt::log::error("basalt", "mx_vhead: shared-memory opt-in failed: %s", cudaGetErrorString(we));
                 std::abort();
             }
+            const cudaError_t we1 = cudaFuncSetAttribute(
+                mx_vscore1_wide_kernel<N_IN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                (int) ((size_t) ((kMxVheadMaxCols + 7) / 8) * (size_t) v_xblk(N_IN) * 4 * sizeof(uint32_t)));
+            if (we1 != cudaSuccess) {
+                basalt::log::error("basalt", "mx_vhead: 1-bit shared-memory opt-in failed: %s", cudaGetErrorString(we1));
+                std::abort();
+            }
             if (sms[dev] <= 0) sms[dev] = 1;
             ready[dev].store(true, std::memory_order_release);
         }
@@ -710,6 +1121,13 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
 
 template <int N_IN>
 void vproxy_pack_dispatch(const void* mxfp8_rows, int64_t n, void* proxy, cudaStream_t s) {
+    if (vhead_1bit_enabled()) {
+        cudaMemsetAsync(proxy, 0, vbits1_bytes(N_IN, n), s);
+        const int64_t total = n * v_quads(N_IN);
+        mx_vproxy1_pack_kernel<N_IN><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
+            (const uint8_t*) mxfp8_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vbits1_bytes(N_IN, n)));
+        return;
+    }
     cudaMemsetAsync(proxy, 0, vlevels_bytes(N_IN, n), s);
     const int64_t total = n * v_xblk(N_IN);
     mx_vproxy_pack_kernel<N_IN><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
@@ -722,6 +1140,8 @@ constexpr bool supported_width(int n_in) { return n_in == 2048 || n_in == 3072 |
 
 size_t mx_vproxy_bytes(int n_in, int64_t n) {
     if (!supported_width(n_in) || n <= 0 || n % 16 != 0) return 0;
+    if (vhead_1bit_enabled())
+        return vbits1_bytes(n_in, n) + vtiles(n) * (size_t) v_quads(n_in) * 8 * sizeof(uint32_t);
     return vlevels_bytes(n_in, n) + vtiles(n) * (size_t) v_quads(n_in) * 8 * 16;
 }
 
