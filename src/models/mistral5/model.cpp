@@ -726,12 +726,27 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             for (BlockWeights& b : blocks_) {
                 if (b.b.kind == Kind::Gdp && (!conv_lt(b.gdp.in) || !conv_lt(b.gdp.out)))
                     return {model::Status::Error, "mistral5: out of device memory for LT MXFP8 gdp"};
-                if (b.b.kind == Kind::Sdsa && (!conv_lt(b.sdsa.qkv) || !conv_lt(b.sdsa.out)))
+                if (b.b.kind == Kind::Sdsa && (!conv_lt(b.sdsa.qkv) || !conv_lt(b.sdsa.out) || !conv_lt(b.sdsa.idx_q)))
                     return {model::Status::Error, "mistral5: out of device memory for LT MXFP8 sdsa"};
                 if (b.b.kind == Kind::Mlp && (!conv_lt(b.up) || !conv_lt(b.down)))
                     return {model::Status::Error, "mistral5: out of device memory for LT MXFP8 mlp"};
                 if (b.moe.layer >= 0 && (!conv_lt(b.moe.sh_up) || !conv_lt(b.moe.sh_down)))
                     return {model::Status::Error, "mistral5: out of device memory for LT MXFP8 shared expert"};
+            }
+            if (mtp_) {
+                if (!conv_lt(mtp_w_.eh))
+                    return {model::Status::Error, "mistral5: out of device memory for LT MXFP8 mtp eh"};
+                const int64_t qd = (int64_t) geo().n_head * geo().head_dim;
+                const int64_t kv_rows = mtp_w_.sdsa.qkv.rows - qd;
+                if (mtp_w_.sdsa.qkv.w && kv_rows > 0 && kv_rows % 128 == 0 && mtp_w_.sdsa.qkv.K % 128 == 0) {
+                    Mx8 kv{};
+                    kv.w = mtp_w_.sdsa.qkv.w + mx8_bytes(qd, mtp_w_.sdsa.qkv.K);
+                    kv.rows = kv_rows;
+                    kv.K = mtp_w_.sdsa.qkv.K;
+                    if (!conv_lt(kv))
+                        return {model::Status::Error, "mistral5: out of device memory for LT MXFP8 mtp qkv_kv"};
+                    mtp_w_.sdsa.qkv_kv = kv;
+                }
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             basalt::log::info("basalt mistral5",

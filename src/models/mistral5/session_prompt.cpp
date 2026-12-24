@@ -5,6 +5,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -84,6 +85,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 else embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
             }
         }
+        const basalt::kernels::PdlScope pdl(true, true);
         prompt_->start(stream_);
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
         bool stopped = false;

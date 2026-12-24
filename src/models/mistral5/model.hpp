@@ -49,7 +49,7 @@ struct Ports {
 };
 
 struct SdsaWeights {
-    Mx8 qkv, out, idx_q;
+    Mx8 qkv, qkv_kv, out, idx_q;
     Bf16 idx_kw;   ///< the indexer's key projection (kIdxDim rows), its head weights, zero rows to a multiple of 16
     const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
 };

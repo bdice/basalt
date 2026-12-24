@@ -350,10 +350,14 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                         bool keys_only, bool xq, int state) {
     const int E = g_.n_embd;
-    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kwr = s.idx_kw.rows;
+    const bool kv_only = keys_only && prompt_rows(rows) && s.qkv_kv.mx8_lt != nullptr;
+    const int64_t ld = kv_only ? s.qkv_kv.rows : s.qkv.rows;
+    const int64_t kv_off = kv_only ? 0 : qd;
     const int H = keys_only ? 0 : g_.idx_heads;
     const bool preq = prompt_rows(rows) && xq && prompt_ != nullptr;
-    if (preq) prompt_->mx8_preq(s.qkv, rows, w.proj, stream_);
+    if (kv_only) mx8(w, s.qkv_kv, x, rows, w.proj, !xq);
+    else if (preq) prompt_->mx8_preq(s.qkv, rows, w.proj, stream_);
     else mx8(w, s.qkv, x, rows, w.proj, !xq);
     if (preq) prompt_->bf16_preq(s.idx_kw.w, kwr, E, rows, w.kw, kwr, stream_);
     else bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
@@ -363,7 +367,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
-        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, stream_);
+        kv_store(w.proj + (size_t) r0 * ld + kv_off, w.proj + (size_t) r0 * ld + kv_off + g_.head_dim, ld, pos + r0, n, sc, stream_);
         idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
