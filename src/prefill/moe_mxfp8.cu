@@ -866,20 +866,39 @@ __device__ __forceinline__ void load_stage_w4a4(int stage, int kt, uint8_t* smem
     }
     if constexpr (NeuronMajor) {
         const int pitch = half * 2;
+        if constexpr (ActNvfp4) {
+            const uint8_t* w_tile = w_src + (size_t) rb * (size_t) w_cols * 64 + (size_t) kt * kBK * 64;
 #pragma unroll
-        for (int i = threadIdx.x; i < kBK * kBR / 32; i += kThreads) {
-            const int k = kt * kBK + i / 4;
+            for (int i = threadIdx.x; i < kBK * kBR / 32; i += kThreads) {
+                const int k = kt * kBK + (i >> 2);
 #if __CUDA_ARCH__ == 1210
-            const int dst = i ^ ((k >> 1) & 3);
+                const int dst = i ^ ((k >> 1) & 3);
 #else
-            const int dst = i;
+                const int dst = i;
 #endif
-            cp_async16(bs + 16 * dst, w_src + (size_t) k * half + rb * 64 + (i % 4) * 16);
-        }
-        if (threadIdx.x < 32) {
-            const int b = kt * 4 + threadIdx.x / 8;
-            cp_async16(bs + 8192 + threadIdx.x * 16,
-                       w_src + (size_t) w_cols * half + b * pitch + rb * kBR + (threadIdx.x % 8) * 16);
+                cp_async16(bs + 16 * dst, w_tile + (size_t) i * 16);
+            }
+            if (threadIdx.x < 32) {
+                cp_async16(bs + 8192 + threadIdx.x * 16,
+                           w_src + (size_t) w_cols * half + (size_t) rb * (size_t) (w_cols >> 5) * kBR +
+                               (size_t) kt * 512 + threadIdx.x * 16);
+            }
+        } else {
+#pragma unroll
+            for (int i = threadIdx.x; i < kBK * kBR / 32; i += kThreads) {
+                const int k = kt * kBK + i / 4;
+#if __CUDA_ARCH__ == 1210
+                const int dst = i ^ ((k >> 1) & 3);
+#else
+                const int dst = i;
+#endif
+                cp_async16(bs + 16 * dst, w_src + (size_t) k * half + rb * 64 + (i % 4) * 16);
+            }
+            if (threadIdx.x < 32) {
+                const int b = kt * 4 + threadIdx.x / 8;
+                cp_async16(bs + 8192 + threadIdx.x * 16,
+                           w_src + (size_t) w_cols * half + b * pitch + rb * kBR + (threadIdx.x % 8) * 16);
+            }
         }
     } else {
         // 5x 16-byte aligned cp.async per 68-byte row (640 total vs 2176 4-byte cp.async4).
