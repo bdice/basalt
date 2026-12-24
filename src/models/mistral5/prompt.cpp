@@ -710,6 +710,11 @@ void PromptPath::mx8_preq_bf16(const Mx8& m, int rows, uint16_t* y, cudaStream_t
     mx::run(p, st);
 }
 
+void PromptPath::mx8_lt_from(const Mx8& m, const uint8_t* ac, const uint8_t* as, int rows, float* y, cudaStream_t st) {
+    const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+    lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, ac, as, (int) m.rows, rows, (int) m.K, 1.0f, y, false, st);
+}
+
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
         uint8_t* ac = xq_codes();

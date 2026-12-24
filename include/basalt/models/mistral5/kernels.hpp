@@ -69,6 +69,11 @@ struct StreamStepExt {
     const float* h_base_retain = nullptr;
     bool h_base_bf16 = false;
     bool skip_store = false;
+    const float* ln_w = nullptr;
+    const float* ln_b = nullptr;
+    float ln_eps = 0.f;
+    uint8_t* ln_mx_codes = nullptr;
+    uint8_t* ln_mx_scales = nullptr;
 };
 void stream_step_bf16(uint16_t* streams, const void* update, const void* update2, const float* write, const float* retain,
                       float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream,
@@ -345,6 +350,10 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream);
+/// Same as sdsa_attend_rows for KvFmt::Fp8, emitting F8_128x4 MXFP8 codes/scales directly (eliminates FP32 w.att round-trip).
+void sdsa_attend_rows_mxfp8(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
+                            int top_k, float scale, const SdsaCache& c, uint8_t* mx_codes, uint8_t* mx_scales,
+                            int row_off, void* stream);
 
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 

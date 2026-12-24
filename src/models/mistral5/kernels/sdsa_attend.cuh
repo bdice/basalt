@@ -149,11 +149,60 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem& sm
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
 // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
 // normalised directly into out.
-template <KvFmt F, bool WHOLE_ROW>
+__device__ __forceinline__ size_t sdsa_sf_idx_128x4(int r, int kb, int k_blocks) {
+    const int kt = (k_blocks + 3) >> 2;
+    return (((size_t) (r >> 7) * kt + (kb >> 2)) << 9) + ((r & 31) << 4) + (((r >> 5) & 3) << 2) + (kb & 3);
+}
+
+__device__ __forceinline__ void sdsa_emit_mxfp8_block32(const float (&v)[8], int r_glob, int h, int grp, int wq, int t,
+                                                        int heads, uint8_t* __restrict__ mx_codes,
+                                                        uint8_t* __restrict__ mx_scales) {
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    uint8_t sb = 0u;
+    float scale_inv = 0.f;
+    if (amax > 0.f) {
+        const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+        int exp = (int) ((bits >> 23) & 0xffu);
+        if (bits & 0x7fffffu) ++exp;
+        if (exp < 0) exp = 0;
+        if (exp > 254) exp = 254;
+        sb = (uint8_t) exp;
+        scale_inv = __uint_as_float((uint32_t) (254 - exp) << 23);
+    }
+    uint16_t p[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint16_t c0 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(v[2 * j] * scale_inv, __NV_SATFINITE, __NV_E4M3));
+        const uint16_t c1 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(v[2 * j + 1] * scale_inv, __NV_SATFINITE, __NV_E4M3));
+        p[j] = (uint16_t) (c0 | (c1 << 8));
+    }
+    const uint16_t s0 = __shfl_xor_sync(0xffffffffu, (t & 1) ? p[0] : p[1], 1);
+    const uint32_t a0 = (t & 1) ? ((uint32_t) s0 | ((uint32_t) p[1] << 16))
+                                : ((uint32_t) p[0] | ((uint32_t) s0 << 16));
+    const uint16_t s1 = __shfl_xor_sync(0xffffffffu, (t & 1) ? p[2] : p[3], 1);
+    const uint32_t a1 = (t & 1) ? ((uint32_t) s1 | ((uint32_t) p[3] << 16))
+                                : ((uint32_t) p[2] | ((uint32_t) s1 << 16));
+    const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (t & 2) ? a0 : a1, 2);
+    const uint2 out2 = (t & 2) ? make_uint2(u0, a1) : make_uint2(a0, u0);
+    const size_t base = ((size_t) r_glob * heads + h) * kSdsaHeadDim + grp * 128 + wq * 32 + t * 8;
+    __stcs(reinterpret_cast<uint2*>(mx_codes + base), out2);
+    if (t == 0) {
+        const int kb = h * (kSdsaHeadDim >> 5) + grp * 4 + wq;
+        mx_scales[sdsa_sf_idx_128x4(r_glob, kb, (heads * kSdsaHeadDim) >> 5)] = sb;
+    }
+}
+
+template <KvFmt F, bool WHOLE_ROW, bool MX8_OUT = false>
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
-                                   float* __restrict__ outs, float* __restrict__ out, int r0) {
+                                   float* __restrict__ outs, float* __restrict__ out, int r0,
+                                   uint8_t* __restrict__ mx_codes = nullptr, uint8_t* __restrict__ mx_scales = nullptr,
+                                   int row_off = 0) {
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
     const int c = WHOLE_ROW ? 0 : (int) blockIdx.x;
@@ -302,15 +351,29 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 
     if constexpr (WHOLE_ROW) {
         const float l0 = sm.l[g], l1 = g + 8 < kSdsaMaxHeads ? sm.l[g + 8] : 1.f;
+        if constexpr (MX8_OUT) {
+            float v0[8], v1[8];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-            if (g < heads)
-                *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
-                    make_float2(o[j][0] / l0, o[j][1] / l0);
-            if (g + 8 < heads)
-                *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
-                    make_float2(o[j][2] / l1, o[j][3] / l1);
+            for (int j = 0; j < 4; ++j) {
+                v0[2 * j] = o[j][0] / l0;
+                v0[2 * j + 1] = o[j][1] / l0;
+                v1[2 * j] = o[j][2] / l1;
+                v1[2 * j + 1] = o[j][3] / l1;
+            }
+            const int r_glob = row_off + r;
+            if (g < heads) sdsa_emit_mxfp8_block32(v0, r_glob, g, grp, wq, t, heads, mx_codes, mx_scales);
+            if (g + 8 < heads) sdsa_emit_mxfp8_block32(v1, r_glob, g + 8, grp, wq, t, heads, mx_codes, mx_scales);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+                if (g < heads)
+                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
+                        make_float2(o[j][0] / l0, o[j][1] / l0);
+                if (g + 8 < heads)
+                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
+                        make_float2(o[j][2] / l1, o[j][3] / l1);
+            }
         }
     } else {
         const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;

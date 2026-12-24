@@ -504,6 +504,15 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_kernel(const floa
     attend_tiles_stage<F, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr, nullptr, out, r0);
 }
 
+__global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_fp8_mxfp8_kernel(
+    const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, uint8_t* __restrict__ mx_codes,
+    uint8_t* __restrict__ mx_scales, int row_off) {
+    bk::pdl_wait();
+    attend_tiles_stage<KvFmt::Fp8, true, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr,
+                                               nullptr, nullptr, 0, mx_codes, mx_scales, row_off);
+}
+
 template <bool Q8>
 __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k,
                                                              int chunks, const Part* __restrict__ parts,
@@ -1162,6 +1171,19 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
             break;
     }
     check("sdsa_attend_rows");
+}
+
+void sdsa_attend_rows_mxfp8(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
+                            int top_k, float scale, const SdsaCache& c, uint8_t* mx_codes, uint8_t* mx_scales,
+                            int row_off, void* stream) {
+    if (rows <= 0) return;
+    if (heads > kSdsaMaxHeads || c.fmt != KvFmt::Fp8)
+        throw std::runtime_error("mistral5 sdsa_attend_rows_mxfp8: unsupported geometry");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t cs = kv_stride(c);
+    bk::launch_pdl(attend_rows_fp8_mxfp8_kernel, dim3((unsigned) rows), dim3(kAttnThreads), 0, st, q, ld_q, pos, sel,
+                   heads, top_k, scale, c.kv, cs, mx_codes, mx_scales, row_off);
+    check("sdsa_attend_rows_mxfp8");
 }
 
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

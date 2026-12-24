@@ -349,7 +349,7 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 // weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
 // to its session's cache; the products run over every row.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only, bool xq, int state) {
+                        bool keys_only, bool xq, int state, bool idx_q_preq) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kwr = s.idx_kw.rows;
     const bool kv_only = keys_only && prompt_rows(rows) && s.qkv_kv.mx8_lt != nullptr;
@@ -363,8 +363,14 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     if (preq) prompt_->bf16_preq(s.idx_kw.w, kwr, E, rows, w.kw, kwr, stream_);
     else bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
-        bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
-        mx8(w, s.idx_q, w.xln, rows, w.iq);
+        if (idx_q_preq && preq && m_.prefill_lt() && s.idx_q.mx8_lt != nullptr) {
+            const uint8_t* lc = reinterpret_cast<const uint8_t*>(w.xln);
+            const uint8_t* ls = lc + (((size_t) rows * (size_t) E + 15) & ~(size_t) 15);
+            prompt_->mx8_lt_from(s.idx_q, lc, ls, rows, w.iq, stream_);
+        } else {
+            bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
+            mx8(w, s.idx_q, w.xln, rows, w.iq);
+        }
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
@@ -381,12 +387,27 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-                   float* out, bool xq, int state, bool out_bf16) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+                   float* out, bool xq, int state, bool out_bf16, bool idx_q_preq) {
+    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, idx_q_preq);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const bool use_q8 = !prompt_rows(rows);
+    static const int sdsa_mx8_fuse = [] {
+        if (const char* e = std::getenv("MISTRAL5_SDSA_MX8_FUSE")) return std::atoi(e);
+        int dev = 0, maj = 0, min = 0;
+        return (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                maj == 12 && min == 1)
+                   ? 1
+                   : 0;
+    }();
+    const bool att_mx8 = (sdsa_mx8_fuse == 1 || sdsa_mx8_fuse == 3) && !use_q8 && prompt_ != nullptr && m_.prefill_lt() &&
+                         s.out.mx8_lt != nullptr && !s.out.nv4 && c.fmt == KvFmt::Fp8 && segs_.empty() &&
+                         g_.n_head == 16 && g_.head_dim == 256;
+    uint8_t* att_mc = att_mx8 ? prompt_->xq_codes() : nullptr;
+    uint8_t* att_ms = att_mx8 ? prompt_->xq_scales(rows, (int) qd) : nullptr;
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         static const bool scores_f16 = [] {
@@ -429,8 +450,12 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     const int n = std::min(pass, count - r), i = start + r;
                     run_idx(i, n, w.sel + (size_t) r * g_.top_k);
                 }
-                sdsa_attend_rows(w.proj + (size_t) start * ld, ld, pos + start, w.sel, count, g_.n_head, g_.top_k,
-                                 scale, sc, w.att + (size_t) start * qd, stream_);
+                if (att_mx8)
+                    sdsa_attend_rows_mxfp8(w.proj + (size_t) start * ld, ld, pos + start, w.sel, count, g_.n_head,
+                                           g_.top_k, scale, sc, att_mc, att_ms, start, stream_);
+                else
+                    sdsa_attend_rows(w.proj + (size_t) start * ld, ld, pos + start, w.sel, count, g_.n_head, g_.top_k,
+                                     scale, sc, w.att + (size_t) start * qd, stream_);
             }
             return;
         }
@@ -440,6 +465,9 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             if (use_q8)
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                  w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
+            else if (att_mx8)
+                sdsa_attend_rows_mxfp8(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale,
+                                       sc, att_mc, att_ms, r0, stream_);
             else   // a prompt chunk: a block per row, no chunk scratch
                 sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc,
                                  w.att + (size_t) r0 * qd, stream_);
@@ -465,7 +493,10 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
-    if (out_bf16 && prompt_rows(rows) && prompt_ != nullptr)
+    if (att_mx8) {
+        if (out_bf16) prompt_->mx8_preq_bf16(s.out, rows, reinterpret_cast<uint16_t*>(out), stream_);
+        else prompt_->mx8_preq(s.out, rows, out, stream_);
+    } else if (out_bf16 && prompt_rows(rows) && prompt_ != nullptr)
         prompt_->mx8_bf16(s.out, w.att, rows, reinterpret_cast<uint16_t*>(out), stream_);
     else
         mx8(w, s.out, w.att, rows, out, !use_q8);
@@ -644,6 +675,17 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }();
     const bool stream_k2 = bf16_upd && stream_k2_cfg > 0 && rows >= 512 && E == 3072;
     const bool stream_k2_bf16 = stream_k2_cfg >= 2;
+    static const int sdsa_mx8_fuse = [] {
+        if (const char* e = std::getenv("MISTRAL5_SDSA_MX8_FUSE")) return std::atoi(e);
+        int d = 0, maj = 0, min = 0;
+        return (cudaGetDevice(&d) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                maj == 12 && min == 1)
+                   ? 1
+                   : 0;
+    }();
+    const bool fuse_idx_q = (sdsa_mx8_fuse == 1 || sdsa_mx8_fuse == 2) && bf16_upd && m_.prefill_lt() && rows >= 256 && E == 3072;
     struct PendingPrev {
         const float* u = nullptr;
         const float* write = nullptr;
@@ -651,7 +693,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     } pend_prev{};
     const auto step = [&](StreamRead a, StreamRead b, int n, void* h_base_out = nullptr,
                           const float* h_base_read = nullptr, const float* h_base_retain = nullptr,
-                          bool skip_store = false) {
+                          bool skip_store = false, const SdsaWeights* ln_sdsa = nullptr) {
         const StreamRead rd[2] = {a, b};
         if (bf16_streams) {
             StreamStepExt ext{};
@@ -663,7 +705,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             ext.h_base_retain = h_base_retain;
             ext.h_base_bf16 = stream_k2_bf16;
             ext.skip_store = skip_store;
-            const bool has_ext = ext.write_prev || ext.h_base_out || ext.skip_store;
+            if (ln_sdsa) {
+                ext.ln_w = ln_sdsa->q_norm;
+                ext.ln_b = ln_sdsa->q_norm_b;
+                ext.ln_eps = g_.idx_eps;
+                ext.ln_mx_codes = reinterpret_cast<uint8_t*>(w.xln);
+                ext.ln_mx_scales = ext.ln_mx_codes + (((size_t) rows * (size_t) E + 15) & ~(size_t) 15);
+            }
+            const bool has_ext = ext.write_prev || ext.h_base_out || ext.skip_store || ext.ln_mx_codes != nullptr;
             stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), pend.u, pend.u2, pend.write, pend.retain, g_.max_forget,
                              rd, n, eps, rows, E, stream_, bf16_upd, has_ext ? &ext : nullptr);
         } else {
@@ -700,11 +749,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             continue;
         }
         const bool mixer_preq = pfuse;
+        const bool idx_q_fused = fuse_idx_q && b.b.kind == Kind::Sdsa && b.sdsa.idx_q.mx8_lt != nullptr;
         if (b.moe.layer >= 0) {
             void* lat_xq = (!prompt_rows(rows) && b.moe.lat_down.mx8.w) ? w.lat_xq : nullptr;
             if (pfuse) {
-                // GDP only reads MXFP8/NVFP4 (xq_) and BF16 (xb_), never FP32 w.xa; SDSA still needs w.xa for layernorm_rows.
-                float* xa_fp32 = b.b.kind == Kind::Gdp ? nullptr : w.xa;
+                // GDP and idx_q-fused SDSA never read FP32 w.xa.
+                float* xa_fp32 = (b.b.kind == Kind::Gdp || idx_q_fused) ? nullptr : w.xa;
                 const Mx8& in_m = b.b.kind == Kind::Gdp ? b.gdp.in : b.sdsa.qkv;
                 const bool nv4_in = in_m.nv4 != nullptr;
                 const bool lt_in = m_.prefill_lt() && (in_m.nv4 != nullptr || in_m.mx8_lt != nullptr);
@@ -723,7 +773,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                      {b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), nullptr, prompt_->xq_codes(),
                       nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in, lt_in},
                      2, stream_k2 ? static_cast<void*>(w.xf) : nullptr, stream_k2 ? b.ffn.read : nullptr,
-                     stream_k2 ? b.attn.retain : nullptr);
+                     stream_k2 ? b.attn.retain : nullptr, false, idx_q_fused ? &b.sdsa : nullptr);
             } else {
                 step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             }
@@ -779,19 +829,19 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
         } else {
             if (pfuse) {
-                float* xa_fp32 = b.b.kind == Kind::Gdp ? nullptr : w.xa;
+                float* xa_fp32 = (b.b.kind == Kind::Gdp || idx_q_fused) ? nullptr : w.xa;
                 const Mx8& in_m = b.b.kind == Kind::Gdp ? b.gdp.in : b.sdsa.qkv;
                 const bool nv4_in = in_m.nv4 != nullptr;
                 const bool lt_in = m_.prefill_lt() && (in_m.nv4 != nullptr || in_m.mx8_lt != nullptr);
                 step({b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), nullptr, prompt_->xq_codes(),
                       nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in, lt_in},
-                     {}, 1);
+                     {}, 1, nullptr, nullptr, nullptr, false, idx_q_fused ? &b.sdsa : nullptr);
             } else {
                 step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
             }
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, mixer_preq || xq != nullptr, bf16_upd);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, mixer_preq || xq != nullptr, b.state, bf16_upd);
+        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, mixer_preq || xq != nullptr, b.state, bf16_upd, idx_q_fused);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         if (pfuse) {

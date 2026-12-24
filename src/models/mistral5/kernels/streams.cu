@@ -366,6 +366,11 @@ struct StepVec2Ext {
     const float* h_base_retain = nullptr;
     bool h_base_bf16 = false;
     bool skip_store = false;
+    const float* ln_w = nullptr;
+    const float* ln_b = nullptr;
+    float ln_eps = 0.f;
+    uint8_t* ln_mx_codes = nullptr;
+    uint8_t* ln_mx_scales = nullptr;
 };
 
 __device__ __forceinline__ void emit_read_pair(const StreamRead& rd, int r, int p, int i, int W2, int lane, float y0,
@@ -539,8 +544,10 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
                 __stcs(reinterpret_cast<float2*>(ext.h_base_out) + (size_t) r * W2 + p, make_float2(hx, hy));
         }
     }
-    bk::pdl_launch_dependents();
-    if (a.reads == 0) return;
+    if (a.reads == 0) {
+        bk::pdl_launch_dependents();
+        return;
+    }
 
     float f[2][kStreams];
 #pragma unroll
@@ -587,6 +594,9 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
         const float2* nrm2 = reinterpret_cast<const float2*>(rd.norm);
+        const bool do_ln = (j == a.reads - 1) && (ext.ln_mx_codes != nullptr);
+        float2 y_ln[3];
+        float sum_y = 0.f;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
             const int p = k * 512 + tid;
@@ -595,8 +605,71 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
             const float y0 = o[j][k].x * inv[j] * nw.x;
             const float y1 = o[j][k].y * inv[j] * nw.y;
             emit_read_pair(rd, r, p, i, W2, lane, y0, y1);
+            if (do_ln) {
+                y_ln[k] = make_float2(y0, y1);
+                sum_y += y0 + y1;
+            }
+        }
+        if (do_ln) {
+            __syncthreads();
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum_y += __shfl_xor_sync(0xffffffffu, sum_y, off);
+            if (lane == 0) part[0][warp] = sum_y;
+            __syncthreads();
+            float mean = 0.f;
+#pragma unroll
+            for (int w = 0; w < 16; ++w) mean += part[0][w];
+            mean /= (float) W;
+            float vsq = 0.f;
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                const float d0 = y_ln[k].x - mean;
+                const float d1 = y_ln[k].y - mean;
+                vsq += d0 * d0 + d1 * d1;
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) vsq += __shfl_xor_sync(0xffffffffu, vsq, off);
+            if (lane == 0) part[1][warp] = vsq;
+            __syncthreads();
+            float vsum = 0.f;
+#pragma unroll
+            for (int w = 0; w < 16; ++w) vsum += part[1][w];
+            const float inv_std = rsqrtf(vsum / (float) W + ext.ln_eps);
+            const float2* lnw2 = reinterpret_cast<const float2*>(ext.ln_w);
+            const float2* lnb2 = reinterpret_cast<const float2*>(ext.ln_b);
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                const int p = k * 512 + tid;
+                const int i = p << 1;
+                const float2 lw = lnw2[p];
+                const float2 lb = lnb2[p];
+                const float z0 = (y_ln[k].x - mean) * inv_std * lw.x + lb.x;
+                const float z1 = (y_ln[k].y - mean) * inv_std * lw.y + lb.y;
+                float amax = fmaxf(fabsf(z0), fabsf(z1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                uint8_t sb = 0u;
+                float scale_inv = 0.f;
+                if (amax > 0.f) {
+                    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+                    int exp = (int) ((bits >> 23) & 0xffu);
+                    if (bits & 0x7fffffu) ++exp;
+                    if (exp < 0) exp = 0;
+                    if (exp > 254) exp = 254;
+                    sb = (uint8_t) exp;
+                    scale_inv = __uint_as_float((uint32_t) (254 - exp) << 23);
+                }
+                const uint16_t c0 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(z0 * scale_inv, __NV_SATFINITE, __NV_E4M3));
+                const uint16_t c1 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(z1 * scale_inv, __NV_SATFINITE, __NV_E4M3));
+                __stcs(reinterpret_cast<uint16_t*>(ext.ln_mx_codes) + (size_t) r * W2 + p, (uint16_t) (c0 | (c1 << 8)));
+                if ((lane & 15) == 0)
+                    ext.ln_mx_scales[sf_idx_128x4_st(r, i >> 5, W >> 5)] = sb;
+            }
         }
     }
+    bk::pdl_launch_dependents();
 }
 
 __global__ void __launch_bounds__(512, 3) step_rows_deferred_bf16_vec2_kernel(const void* __restrict__ h_base,
@@ -631,7 +704,6 @@ __global__ void __launch_bounds__(512, 3) step_rows_deferred_bf16_vec2_kernel(co
         o[k] = make_float2(ox, oy);
         ss += ox * ox + oy * oy;
     }
-    bk::pdl_launch_dependents();
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
     if (lane == 0) part[warp] = ss;
@@ -648,6 +720,7 @@ __global__ void __launch_bounds__(512, 3) step_rows_deferred_bf16_vec2_kernel(co
         const float2 nw = nrm2[p];
         emit_read_pair(rd, r, p, i, W2, lane, o[k].x * inv * nw.x, o[k].y * inv * nw.y);
     }
+    bk::pdl_launch_dependents();
 }
 
 void stream_step_bf16(uint16_t* streams, const void* update, const void* update2, const float* write, const float* retain,
@@ -675,6 +748,11 @@ void stream_step_bf16(uint16_t* streams, const void* update, const void* update2
             vx.h_base_retain = ext->h_base_retain;
             vx.h_base_bf16 = ext->h_base_bf16;
             vx.skip_store = ext->skip_store;
+            vx.ln_w = ext->ln_w;
+            vx.ln_b = ext->ln_b;
+            vx.ln_eps = ext->ln_eps;
+            vx.ln_mx_codes = ext->ln_mx_codes;
+            vx.ln_mx_scales = ext->ln_mx_scales;
         }
         if (vec2_ok)
             bk::launch_pdl(step_rows_bf16_vec2_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, a, vx);

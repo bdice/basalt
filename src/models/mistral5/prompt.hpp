@@ -99,6 +99,7 @@ public:
     /// Same as mx8, using MXFP8 activation planes already written into xq_codes() / xq_scales().
     void mx8_preq(const Mx8& m, int rows, float* y, cudaStream_t st);
     void mx8_preq_bf16(const Mx8& m, int rows, uint16_t* y, cudaStream_t st);
+    void mx8_lt_from(const Mx8& m, const uint8_t* ac, const uint8_t* as, int rows, float* y, cudaStream_t st);
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
