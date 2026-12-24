@@ -216,6 +216,35 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
 }
 
+__global__ void __launch_bounds__(kThreads) latent_combine_q8_kernel(const float* __restrict__ e, const float* __restrict__ w,
+                                                                      int k, int width, const float* __restrict__ norm,
+                                                                      float eps, Q81* __restrict__ out_q8) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    float wj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
+    float vals[4];
+    float ss = 0.f;
+    int t = 0;
+    for (int i = threadIdx.x; i < width; i += kThreads, ++t) {
+        float ev[kMaxSlots];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k) v += wj[j] * ev[j];
+        vals[t] = v;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    Q81* oq = out_q8 + (size_t) r * (width / 32);
+    t = 0;
+    for (int i = threadIdx.x; i < width; i += kThreads, ++t) q8_1_put(vals[t] * inv * norm[i], oq, i);
+    bk::pdl_launch_dependents();
+}
+
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
                                                                const float* __restrict__ we, const float* __restrict__ wh,
                                                                float eps, int width, float* __restrict__ out) {
@@ -1825,6 +1854,16 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
         eps, out);
     check("latent_combine");
+}
+
+void latent_combine_q8(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
+                       void* out_q8, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots || width > 4 * kThreads || (width % 32) != 0)
+        throw std::runtime_error("mistral5 latent_combine_q8: k or width out of range");
+    bk::launch_pdl(latent_combine_q8_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
+        eps, static_cast<Q81*>(out_q8));
+    check("latent_combine_q8");
 }
 
 void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,

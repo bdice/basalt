@@ -92,6 +92,9 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Same as latent_combine, emitting q8_1 rows directly (eliminates FP32 round-trip + native_quantize_q8_1 in decode).
+void latent_combine_q8(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
+                       void* out_q8, void* stream);
 /// Same as latent_combine, emitting BF16 rows directly (eliminates FP32 round-trip + separate to_bf16 pass in prefill).
 void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
                          uint16_t* out_bf16, void* stream);
@@ -401,5 +404,10 @@ void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp
                       const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et, int np,
                       const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream,
                       bool up_nm = false);
+void zeroskip_a37_moe_combine_q8(const unsigned long long* bp, const unsigned long long* wp,
+                                 const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
+                                 int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
+                                 const float* rw, const float* lat_norm, float eps, void* out_q8, void* stream,
+                                 bool up_nm = false);
 
 }  // namespace basalt::models::mistral5

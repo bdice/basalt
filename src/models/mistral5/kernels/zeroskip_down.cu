@@ -2,6 +2,7 @@
 // kernels for Clamped-ReLU^2 MoE experts (n_latent = 768, n_ff_exp = 4096).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "q8_1_put.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -482,6 +483,53 @@ __global__ void a37_join_k(const float* partial, float* out) {
     out[e * kLat + c] = val;
 }
 
+__global__ void __launch_bounds__(256)
+a37_join_combine_q8_kernel(const float* __restrict__ partial, const float* __restrict__ rw, int k,
+                           const float* __restrict__ norm, float eps, Q81* __restrict__ out_q8) {
+    kernels::pdl_wait();
+    const int r = blockIdx.x, tid = threadIdx.x;
+    constexpr int kMaxK = 16;
+    float wj[kMaxK];
+#pragma unroll
+    for (int j = 0; j < kMaxK; ++j) wj[j] = j < k ? rw[(size_t) r * k + j] : 0.f;
+    float vals[3];
+    float ss = 0.f;
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        const int c = m * 256 + tid;
+        float v = 0.f;
+        for (int j = 0; j < k; ++j) {
+            const size_t e = (size_t) r * k + j;
+            const float p0 = partial[(e * 4 + 0) * kLat + c];
+            const float p1 = partial[(e * 4 + 1) * kLat + c];
+            const float p2 = partial[(e * 4 + 2) * kLat + c];
+            const float p3 = partial[(e * 4 + 3) * kLat + c];
+            v += wj[j] * ((p0 + p1) + (p2 + p3));
+        }
+        vals[m] = v;
+        ss += v * v;
+    }
+    __shared__ float part[8];
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((tid & 31) == 0) part[tid >> 5] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.f;
+        for (int w = 0; w < 8; ++w) t += part[w];
+        part[0] = 1.0f / sqrtf(t / (float) kLat + eps);
+    }
+    __syncthreads();
+    const float inv = part[0];
+    Q81* oq = out_q8 + (size_t) r * (kLat / 32);
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        const int c = m * 256 + tid;
+        q8_1_put(vals[m] * inv * norm[c], oq, c);
+    }
+    kernels::pdl_launch_dependents();
+}
+
 }  // namespace
 
 void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, void* stream) {
@@ -774,6 +822,30 @@ void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp
                         wp, gs, ng, ds, s + (size_t) 2 * np * kNff, ids, cnt, s);
     kernels::launch_pdl(a37_join_k, dim3((unsigned) np, 3), dim3(256), 0, st, s, out);
     check("zeroskip_a37_moe");
+}
+
+void zeroskip_a37_moe_combine_q8(const unsigned long long* bp, const unsigned long long* wp,
+                                 const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
+                                 int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
+                                 const float* rw, const float* lat_norm, float eps, void* out_q8, void* stream,
+                                 bool up_nm) {
+    static_assert(4 * kLat <= kNff);
+    cudaStream_t st = (cudaStream_t) stream;
+    const int np = rows * k;
+    float* s = static_cast<float*>(scr);
+    if (up_nm)
+        kernels::launch_pdl(kernels::a37_fast_up_nm, dim3(32, (unsigned) np), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+    else
+        kernels::a37_fast_up<<<dim3(128, (unsigned) np), 256, 0, st>>>(
+            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+    kernels::launch_pdl(relu2_compact_groups_kernel, dim3((unsigned) np), dim3(512), 0, st,
+                        s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt);
+    kernels::launch_pdl(a37_split_k, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
+                        wp, gs, ng, ds, s + (size_t) 2 * np * kNff, ids, cnt, s);
+    kernels::launch_pdl(a37_join_combine_q8_kernel, dim3((unsigned) rows), dim3(256), 0, st,
+                        s, rw, k, lat_norm, eps, static_cast<Q81*>(out_q8));
+    check("zeroskip_a37_moe_combine_q8");
 }
 
 }  // namespace basalt::models::mistral5

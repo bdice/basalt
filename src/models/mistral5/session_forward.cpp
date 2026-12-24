@@ -102,24 +102,28 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     return ok && check(err) && !ex->failed(err);
 }
 
-void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
-    if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
-        prompt_->mx8(m, x, rows, y, stream_);
-        return;
-    }
-    if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+void Session::mx8_xq(const Mx8& m, const void* xq_in, int rows, float* y) {
     if (m.q4 || m.q4k) {
         const size_t xq_row_b = (size_t) (m.K / 32) * 36;
         for (int r0 = 0; r0 < rows; r0 += 8) {
             const int n = std::min(8, rows - r0);
-            const void* xq = static_cast<const uint8_t*>(w.xq) + (size_t) r0 * xq_row_b;
+            const void* xq = static_cast<const uint8_t*>(xq_in) + (size_t) r0 * xq_row_b;
             float* yr = y + (size_t) r0 * m.rows;
             if (m.q4) bk::native_q4_0_mmvq(m.q4, xq, yr, (int) m.K, (int) m.rows, n, stream_);
             else bk::native_q4_k_mmvq(m.q4k, xq, yr, (int) m.K, (int) m.rows, n, stream_);
         }
         return;
     }
-    bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    bk::native_mxfp8_mmvq(m.w, xq_in, y, (int) m.K, (int) m.rows, rows, stream_);
+}
+
+void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
+    if (prompt_rows(rows)) {   // a prompt chunk: the tensor cores
+        prompt_->mx8(m, x, rows, y, stream_);
+        return;
+    }
+    if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    mx8_xq(m, w.xq, rows, y);
 }
 
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
@@ -618,6 +622,45 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
     }
 }
 
+void Session::decode_own_fused(Work& w, const MoeWeights& mw, int rows, float* out) {
+    const int LT = g_.n_latent, k = effective_moe_k(g_, mw.layer, rows);
+    TierExperts& ex = *m_.experts();
+    const int zs_mode = ex.all_on_card() ? ex.zeroskip_mode() : 0;
+    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                 nullptr, nullptr, nullptr, zs_mode ? ex.wt_tab(mw.layer) : nullptr, zs_mode ? w.ex_wt_ptr : nullptr);
+    const int pairs = rows * k;
+    const int cap_g = std::min(pairs, g_.n_expert);
+    static const bool a37_on = [] {
+        const char* e = std::getenv("MISTRAL5_A37");
+        return !e || e[0] != '0';
+    }();
+    const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
+    if (a37_on && zs_mode == 3 && rows <= 8 && LT == 768 && g_.n_ff_exp == 4096 && g_.clamp == 16.f && cap_g == pairs) {
+        zeroskip_a37_moe_combine_q8(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, rows, k, w.exq, w.ex_scr,
+                                    w.ex_act_ids, w.ex_act_cnt, w.rw, mw.lat_norm, g_.rms_eps, w.exq, stream_, up_nm);
+    } else {
+        if (zs_mode == 3) {
+            if (up_nm)
+                zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+            else {
+                bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+                bk::native_expert_gateless(L, g_.clamp);
+                bk::native_expert_grouped_gu_only(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+            }
+            zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
+                                w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
+        } else {
+            bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+            bk::native_expert_gateless(L, g_.clamp);
+            bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cap_g, pairs, w.exq,
+                                      w.ex_scr, w.ex_rows, stream_);
+        }
+        latent_combine_q8(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.exq, stream_);
+    }
+    mx8_xq(mw.lat_up.mx8, w.exq, rows, out);
+}
+
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.
 void Session::glu(Work& w, float* h, int64_t n) {
     relu2_q8_1(h, h, w.xq, n, g_.clamp, stream_);
@@ -754,6 +797,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         const bool mixer_preq = pfuse;
         const bool idx_q_fused = fuse_idx_q && b.b.kind == Kind::Sdsa && b.sdsa.idx_q.mx8_lt != nullptr;
+        bool side_finish = false;
         if (b.moe.layer >= 0) {
             void* lat_xq = (!prompt_rows(rows) && b.moe.lat_down.mx8.w) ? w.lat_xq : nullptr;
             if (pfuse) {
@@ -781,6 +825,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else {
                 step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             }
+            static const bool moe_decode_fuse = [] {
+                if (const char* e = std::getenv("MISTRAL5_MOE_DECODE_FUSE")) return e[0] != '0';
+                int d = 0, maj = 0, min = 0;
+                return cudaGetDevice(&d) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                       maj == 12 && min == 1;
+            }();
+            side_finish = fork && moe_decode_fuse && m_.experts()->all_on_card() &&
+                          b.moe.lat_up.mx8.w != nullptr && g_.n_latent == 768;
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 if (route_first) moe_route(w, b.moe, w.xr, rows, true);
@@ -790,7 +844,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 {
                     const bk::PdlScope pdl(true, true);
                     if (route_first) decode_own(w, b.moe, rows);
-                    else moe_start(w, b.moe, w.xr, rows, true);
+                    else if (side_finish) {
+                        moe_route(w, b.moe, w.xr, rows, true);
+                        decode_own_fused(w, b.moe, rows, w.routed);
+                    } else moe_start(w, b.moe, w.xr, rows, true);
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
@@ -868,7 +925,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         if (prompt_fork) {
             cudaStreamWaitEvent(stream_, prompt_->join_ev(), 0);
-        } else {
+        } else if (!side_finish) {
             const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
             const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
             moe_finish(w, b.moe, rows, true, w.routed, warm);
