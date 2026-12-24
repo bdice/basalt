@@ -206,6 +206,8 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
                      void* stream);
 void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
                           void* stream);
+/// Vectorized 1-hop GPU copy for unified-memory hosts (pageableMemoryAccessUsesHostPageTables).
+void uma_copy_bytes(void* dst, const void* src, size_t bytes, void* stream);
 /// The rows' scan inputs made ready in place: in `conv` (gdp_conv's output) each head's q and each step's k L2-normed (a
 /// 1e-6 floor under the squared norm); in `ab` (rows `ld_ab` apart) the decay input of head h to its decay
 /// exp(-exp(a_log[h]) softplus(ab[r][h] + dt_bias[h])) and the

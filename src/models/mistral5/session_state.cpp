@@ -39,6 +39,20 @@ void advise_hugepage(void* p, size_t n) {
 #endif
 }
 
+// Direct GPU copy over host page tables (ATS/HMM) bypasses the 60 GB/s copy engine cap on GB10 UMA (~107 GB/s).
+bool has_uma_host_pt() {
+    static const bool enabled = []() {
+        if (const char* e = std::getenv("MISTRAL5_UMA_KV_COPY")) return e[0] != '0';
+        int dev = 0, integrated = 0, host_pt = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&host_pt, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess)
+            return false;
+        return integrated != 0 && host_pt != 0;
+    }();
+    return enabled;
+}
+
 struct CellTransferPool {
     static constexpr size_t kChunk = 16ull << 20;
     std::mutex mu;
@@ -54,6 +68,7 @@ struct CellTransferPool {
     uint64_t gen = 0;
     int pending = 0;
     int nthreads = 0;
+    bool prefault_mode = false;
     bool stop = false;
 
     bool init_bounce() {
@@ -83,6 +98,7 @@ struct CellTransferPool {
                     uint8_t* d;
                     const uint8_t* s;
                     size_t l;
+                    bool pf;
                     {
                         std::unique_lock<std::mutex> lk(work_mu);
                         cv.wait(lk, [&]() { return stop || gen != seen; });
@@ -91,10 +107,21 @@ struct CellTransferPool {
                         d = dst;
                         s = src;
                         l = len;
+                        pf = prefault_mode;
                     }
                     const size_t per = (l + (size_t) nthreads - 1) / (size_t) nthreads;
                     const size_t s0 = (size_t) i * per;
-                    if (s0 < l) std::memcpy(d + s0, s + s0, std::min(per, l - s0));
+                    if (s0 < l) {
+                        const size_t n = std::min(per, l - s0);
+                        if (pf) {
+                            // Touch 1 byte per 4 KiB page on CPU before GPU write to prevent 0.6 GB/s HMM fault storms.
+                            volatile uint8_t* vp = d + s0;
+                            for (size_t off = 0; off < n; off += 4096) vp[off] = 0;
+                            vp[n - 1] = 0;
+                        } else {
+                            std::memcpy(d + s0, s + s0, n);
+                        }
+                    }
                     {
                         std::lock_guard<std::mutex> lk(work_mu);
                         if (--pending == 0) done_cv.notify_one();
@@ -104,14 +131,26 @@ struct CellTransferPool {
         }
     }
 
-    void copy(uint8_t* d, const uint8_t* s, size_t l) {
+    void run_parallel(uint8_t* d, const uint8_t* s, size_t l, bool pf) {
         if (l < (2ull << 20)) {
-            std::memcpy(d, s, l);
+            if (pf) {
+                volatile uint8_t* vp = d;
+                for (size_t off = 0; off < l; off += 4096) vp[off] = 0;
+                if (l > 0) vp[l - 1] = 0;
+            } else {
+                std::memcpy(d, s, l);
+            }
             return;
         }
         ensure_workers();
         if (nthreads <= 1) {
-            std::memcpy(d, s, l);
+            if (pf) {
+                volatile uint8_t* vp = d;
+                for (size_t off = 0; off < l; off += 4096) vp[off] = 0;
+                vp[l - 1] = 0;
+            } else {
+                std::memcpy(d, s, l);
+            }
             return;
         }
         {
@@ -119,6 +158,7 @@ struct CellTransferPool {
             dst = d;
             src = s;
             len = l;
+            prefault_mode = pf;
             pending = nthreads;
             ++gen;
         }
@@ -126,6 +166,9 @@ struct CellTransferPool {
         std::unique_lock<std::mutex> lk(work_mu);
         done_cv.wait(lk, [&]() { return pending == 0; });
     }
+
+    void copy(uint8_t* d, const uint8_t* s, size_t l) { run_parallel(d, s, l, false); }
+    void prefault(uint8_t* d, size_t l) { run_parallel(d, nullptr, l, true); }
 
     ~CellTransferPool() {
         if (!workers.empty()) {
@@ -294,9 +337,27 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     k.cells = positions;
     k.head_dim = cs_;
     k.k.resize_for_overwrite((size_t) positions * (size_t) cs_);
-    // Double-buffered 16 MiB pinned bounce + THP + multi-threaded memcpy avoids stream-0 stalls and
-    // cuts 1 GiB unified-memory park latency from ~330 ms (single-threaded 4 KiB page faults) to ~25 ms.
     CellTransferPool& bounce = cell_transfer_pool();
+    if (has_uma_host_pt()) {
+        std::lock_guard<std::mutex> lk(bounce.mu);
+        // Advise THP and CPU-prefault all segments BEFORE launching GPU ATS copies so madvise() never
+        // takes mmap_lock / fires MMU notifiers while uma_copy_bytes is executing on the GPU.
+        k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t) {
+            advise_hugepage(p, n);
+            bounce.prefault(p, n);
+            return true;
+        });
+        if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                uma_copy_bytes(p, cells_ + at, n, stream_);
+                return true;
+            }))
+            return {model::Status::Error, "mistral5: reading the cells back failed"};
+        if (cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: reading the cells back failed"};
+        kv.push_back(std::move(k));
+        return {};
+    }
+    // Non-UMA fallback: double-buffered 16 MiB pinned bounce + THP + multi-threaded memcpy.
     std::lock_guard<std::mutex> lk(bounce.mu);
     const bool use_bounce = bounce.init_bounce();
     if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
@@ -334,6 +395,16 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    if (has_uma_host_pt()) {
+        if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
+                uma_copy_bytes(cells_ + at, p, n, stream_);
+                return true;
+            }))
+            return {model::Status::Error, "mistral5: writing the cells back failed"};
+        if (cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: writing the cells back failed"};
+        return {};
+    }
     CellTransferPool& bounce = cell_transfer_pool();
     std::lock_guard<std::mutex> lk(bounce.mu);
     const bool use_bounce = bounce.init_bounce();

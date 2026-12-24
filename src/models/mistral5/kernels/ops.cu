@@ -1984,6 +1984,41 @@ void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, int64_t in_stride, flo
     check("gdp_conv_commit_bf16");
 }
 
+__global__ void uma_copy_u4_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t n16, size_t tail) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += stride)
+        d4[i] = s4[i];
+    if (blockIdx.x == 0 && threadIdx.x < tail) {
+        const size_t base = n16 << 4;
+        dst[base + threadIdx.x] = src[base + threadIdx.x];
+    }
+}
+
+__global__ void uma_copy_u1_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t bytes) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < bytes; i += stride)
+        dst[i] = src[i];
+}
+
+void uma_copy_bytes(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 15u) == 0u) {
+        const size_t n16 = bytes >> 4;
+        const size_t tail = bytes & 15u;
+        const unsigned blocks = (unsigned) std::max<size_t>(1, std::min<size_t>((n16 + 255u) >> 8, 1024u));
+        uma_copy_u4_kernel<<<blocks, 256, 0, st>>>(d, s, n16, tail);
+    } else {
+        const unsigned blocks = (unsigned) std::max<size_t>(1, std::min<size_t>((bytes + 255u) >> 8, 1024u));
+        uma_copy_u1_kernel<<<blocks, 256, 0, st>>>(d, s, bytes);
+    }
+    check("uma_copy_bytes");
+}
+
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream) {
