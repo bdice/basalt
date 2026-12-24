@@ -677,8 +677,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 const Mx8& in_m = b.b.kind == Kind::Gdp ? b.gdp.in : b.sdsa.qkv;
                 const bool nv4_in = in_m.nv4 != nullptr;
                 const bool lt_in = m_.prefill_lt() && (in_m.nv4 != nullptr || in_m.mx8_lt != nullptr);
+                static const bool router_bf16_single = [] {
+                    if (const char* e = std::getenv("MISTRAL5_ROUTER_BF16_SINGLE")) return e[0] != '0';
+                    int d = 0, maj = 0, min = 0;
+                    return cudaGetDevice(&d) == cudaSuccess &&
+                           cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                           cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                           maj == 12 && min == 1;
+                }();
                 uint16_t* r_bf16 = prompt_fork ? prompt_->aux_xb_buf() : nullptr;
-                uint16_t* r_bf16_lo = prompt_fork ? reinterpret_cast<uint16_t*>(w.xr) : nullptr;
+                uint16_t* r_bf16_lo = (prompt_fork && !router_bf16_single) ? reinterpret_cast<uint16_t*>(w.xr) : nullptr;
                 float* r_fp32 = prompt_fork ? nullptr : w.xr;
                 step({b.moe.read, b.moe.norm, r_fp32, nullptr, r_bf16, r_bf16_lo},
                      {b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), nullptr, prompt_->xq_codes(),
@@ -708,8 +716,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale,
                 ra.gate = bk::RouterGate::Sigmoid;
                 if (pfuse) {
-                    prompt_->aux_route_preq_lo(reinterpret_cast<const uint16_t*>(w.xr), rows, b.moe.router.w, b.moe.bias, ra,
-                                               b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat);
+                    static const bool router_bf16_single = [] {
+                        if (const char* e = std::getenv("MISTRAL5_ROUTER_BF16_SINGLE")) return e[0] != '0';
+                        int d = 0, maj = 0, min = 0;
+                        return cudaGetDevice(&d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                               maj == 12 && min == 1;
+                    }();
+                    prompt_->aux_route_preq_lo(router_bf16_single ? nullptr : reinterpret_cast<const uint16_t*>(w.xr), rows,
+                                               b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat);
                     prompt_->latent(w.lat, rows, aux);
                     prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
                     latent_combine_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,

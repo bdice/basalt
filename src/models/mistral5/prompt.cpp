@@ -900,6 +900,10 @@ void PromptPath::aux_route_preq_lo(const uint16_t* x_lo, int rows, const uint16_
     const int64_t E = g.n_embd;
     gemm_aux_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false);
     gemm_aux_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false);
+    if (!x_lo) {
+        bk::router_select(rlog, bias, rows, ra, ids, rw, aux_);
+        return;
+    }
     const cublasHandle_t h = (cublasHandle_t) aux_blas_;
     cublasSetStream(h, aux_);
     cublasSetWorkspace(h, aux_blas_ws_, kBlasWorkspace);
