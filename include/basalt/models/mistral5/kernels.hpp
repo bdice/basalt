@@ -57,9 +57,26 @@ struct StreamRead {
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 /// Same as stream_step, storing residual streams in BF16 (exact FP32 accumulation & RMSNorm in registers).
+/// Optional `h_base_*` pre-collapses `sum_s sigmoid(h_base_read[s]) * (1 - max_forget*sigmoid(-h_base_retain[s])) * streams[s]`
+/// so the following sublayer read can run via `stream_step_deferred_bf16` without touching `streams`, and the next call
+/// commits both `(update_prev, write_prev, retain_prev)` and `(update+update2, write, retain)` in one pass over `streams`.
+struct StreamStepExt {
+    const void* update_prev = nullptr;
+    const float* write_prev = nullptr;
+    const float* retain_prev = nullptr;
+    void* h_base_out = nullptr;
+    const float* h_base_read = nullptr;
+    const float* h_base_retain = nullptr;
+    bool h_base_bf16 = false;
+    bool skip_store = false;
+};
 void stream_step_bf16(uint16_t* streams, const void* update, const void* update2, const float* write, const float* retain,
                       float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream,
-                      bool update_bf16 = false);
+                      bool update_bf16 = false, const StreamStepExt* ext = nullptr);
+/// Deferred single-stream read: `o = h_base + (sum_s sigmoid(read.logit[s]) * 2*sigmoid(write[s])) * update`,
+/// then RMSNorm + MXFP8/NVFP4 quantize into `read` without reading or writing the 4 residual streams.
+void stream_step_deferred_bf16(const void* h_base, bool h_base_bf16, const uint16_t* update, const float* write,
+                               const StreamRead& read, float eps, int rows, int width, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 

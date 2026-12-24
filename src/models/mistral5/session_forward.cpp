@@ -632,14 +632,45 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                maj == 12 && min == 1;
     }();
     const bool bf16_upd = bf16_streams && pfuse && prompt_fork && bf16_upd_cfg;
-    const auto step = [&](StreamRead a, StreamRead b, int n) {
+    static const int stream_k2_cfg = [] {
+        if (const char* e = std::getenv("MISTRAL5_STREAM_K2")) return std::atoi(e);
+        int d = 0, maj = 0, min = 0;
+        return (cudaGetDevice(&d) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                maj == 12 && min == 1)
+                   ? 2
+                   : 0;
+    }();
+    const bool stream_k2 = bf16_upd && stream_k2_cfg > 0 && rows >= 512 && E == 3072;
+    const bool stream_k2_bf16 = stream_k2_cfg >= 2;
+    struct PendingPrev {
+        const float* u = nullptr;
+        const float* write = nullptr;
+        const float* retain = nullptr;
+    } pend_prev{};
+    const auto step = [&](StreamRead a, StreamRead b, int n, void* h_base_out = nullptr,
+                          const float* h_base_read = nullptr, const float* h_base_retain = nullptr,
+                          bool skip_store = false) {
         const StreamRead rd[2] = {a, b};
-        if (bf16_streams)
+        if (bf16_streams) {
+            StreamStepExt ext{};
+            ext.update_prev = pend_prev.u;
+            ext.write_prev = pend_prev.write;
+            ext.retain_prev = pend_prev.retain;
+            ext.h_base_out = h_base_out;
+            ext.h_base_read = h_base_read;
+            ext.h_base_retain = h_base_retain;
+            ext.h_base_bf16 = stream_k2_bf16;
+            ext.skip_store = skip_store;
+            const bool has_ext = ext.write_prev || ext.h_base_out || ext.skip_store;
             stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), pend.u, pend.u2, pend.write, pend.retain, g_.max_forget,
-                             rd, n, eps, rows, E, stream_, bf16_upd);
-        else
+                             rd, n, eps, rows, E, stream_, bf16_upd, has_ext ? &ext : nullptr);
+        } else {
             stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
+        }
         pend = {};
+        pend_prev = {};
     };
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
@@ -691,7 +722,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 step({b.moe.read, b.moe.norm, r_fp32, nullptr, r_bf16, r_bf16_lo},
                      {b.attn.read, b.attn_norm, xa_fp32, nullptr, prompt_->xb_buf(), nullptr, prompt_->xq_codes(),
                       nv4_in ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_in, lt_in},
-                     2);
+                     2, stream_k2 ? static_cast<void*>(w.xf) : nullptr, stream_k2 ? b.ffn.read : nullptr,
+                     stream_k2 ? b.attn.retain : nullptr);
             } else {
                 step({b.moe.read, b.moe.norm, w.xr, lat_xq}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             }
@@ -765,10 +797,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (pfuse) {
             const bool nv4_sh = b.moe.sh_up.nv4 != nullptr;
             const bool lt_sh = m_.prefill_lt() && (b.moe.sh_up.nv4 != nullptr || b.moe.sh_up.mx8_lt != nullptr);
-            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, nullptr, prompt_->xq_codes(),
-                  nv4_sh ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_sh, lt_sh},
-                 {}, 1);
-            shared_expert(w, b.moe, w.xf, rows, w.upd, true, bf16_upd);
+            const StreamRead sh_rd{b.ffn.read, b.ffn_norm, nullptr, nullptr, nullptr, nullptr, prompt_->xq_codes(),
+                                   nv4_sh ? prompt_->xq_scales_w4(rows, E) : prompt_->xq_scales(rows, E), nv4_sh, lt_sh};
+            if (stream_k2) {
+                stream_step_deferred_bf16(w.xf, stream_k2_bf16, reinterpret_cast<const uint16_t*>(w.upd), b.attn.write,
+                                          sh_rd, eps, rows, E, stream_);
+                shared_expert(w, b.moe, w.xf, rows, w.xa, true, bf16_upd);
+            } else {
+                step(sh_rd, {}, 1);
+                shared_expert(w, b.moe, w.xf, rows, w.upd, true, bf16_upd);
+            }
         } else {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
@@ -781,13 +819,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
             moe_finish(w, b.moe, rows, true, w.routed, warm);
         }
-        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        if (stream_k2) {
+            pend_prev = {w.upd, b.attn.write, b.attn.retain};
+            pend = {w.xa, w.routed, b.ffn.write, b.ffn.retain};
+        } else {
+            pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        }
     }
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
         return;
     }
-    step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
+    step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1, nullptr, nullptr, nullptr, stream_k2);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_) {
             const int take = std::min(sg.rows, kRows);

@@ -357,16 +357,120 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 }
 
 // Vectorized 512-thread (100% SM occupancy, 3 CTAs/SM) BF16-stream + BF16-update step kernel for prefill rows
+struct StepVec2Ext {
+    const uint16_t* update_prev = nullptr;
+    const float* write_prev = nullptr;
+    const float* retain_prev = nullptr;
+    void* h_base_out = nullptr;
+    const float* h_base_read = nullptr;
+    const float* h_base_retain = nullptr;
+    bool h_base_bf16 = false;
+    bool skip_store = false;
+};
+
+__device__ __forceinline__ void emit_read_pair(const StreamRead& rd, int r, int p, int i, int W2, int lane, float y0,
+                                               float y1) {
+    auto pack2 = [](float a0, float a1) -> uint32_t {
+        const uint32_t lo = (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(a0));
+        const uint32_t hi = (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(a1));
+        return lo | (hi << 16);
+    };
+    if (rd.out) {
+        reinterpret_cast<float2*>(rd.out)[(size_t) r * W2 + p] = make_float2(y0, y1);
+    }
+    if (rd.out_bf16) {
+        if (rd.out_bf16_lo) {
+            const __nv_bfloat16 h0 = __float2bfloat16_rn(y0);
+            const __nv_bfloat16 h1 = __float2bfloat16_rn(y1);
+            reinterpret_cast<uint32_t*>(rd.out_bf16)[(size_t) r * W2 + p] =
+                (uint32_t) __bfloat16_as_ushort(h0) | ((uint32_t) __bfloat16_as_ushort(h1) << 16);
+            reinterpret_cast<uint32_t*>(rd.out_bf16_lo)[(size_t) r * W2 + p] =
+                pack2(y0 - __bfloat162float(h0), y1 - __bfloat162float(h1));
+        } else {
+            reinterpret_cast<uint32_t*>(rd.out_bf16)[(size_t) r * W2 + p] = pack2(y0, y1);
+        }
+    }
+    if (rd.out_mx_codes) {
+        if (rd.out_nv4) {
+            float amax = fmaxf(fabsf(y0), fabsf(y1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            uint8_t sb = 0u;
+            float scale_inv = 0.f;
+            if (amax > 0.f) {
+                sb = (uint8_t) __nv_cvt_float_to_fp8(fminf(amax * (8.0f / 6.0f), 448.0f), __NV_SATFINITE, __NV_E4M3) & 0x7Fu;
+                const float sr = __half2float(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3));
+                scale_inv = sr > 0.f ? (8.0f / sr) : 0.f;
+            }
+            uint8_t packed = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            {
+                uint32_t out_u32 = 0u;
+                asm("{\n"
+                    "  .reg .b8 b;\n"
+                    "  cvt.rn.satfinite.e2m1x2.f32 b, %2, %1;\n"
+                    "  cvt.u32.u8 %0, b;\n"
+                    "}\n"
+                    : "=r"(out_u32) : "f"(y0 * scale_inv), "f"(y1 * scale_inv));
+                packed = (uint8_t) out_u32;
+            }
+#endif
+            rd.out_mx_codes[(size_t) r * W2 + p] = packed;
+            if ((lane & 7) == 0) {
+                const size_t idx = rd.out_lt ? sf_idx_128x4_st(r, i >> 4, (W2 << 1) >> 4)
+                                             : ((size_t) r * ((W2 << 1) >> 4) + (i >> 4));
+                rd.out_mx_scales[idx] = sb;
+            }
+        } else {
+            float amax = fmaxf(fabsf(y0), fabsf(y1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            uint8_t sb = 0u;
+            float scale_inv = 0.f;
+            if (amax > 0.f) {
+                const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+                int exp = (int) ((bits >> 23) & 0xffu);
+                if (bits & 0x7fffffu) ++exp;
+                if (exp < 0) exp = 0;
+                if (exp > 254) exp = 254;
+                sb = (uint8_t) exp;
+                scale_inv = __uint_as_float((uint32_t) (254 - exp) << 23);
+            }
+            const uint16_t c0 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(y0 * scale_inv, __NV_SATFINITE, __NV_E4M3));
+            const uint16_t c1 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(y1 * scale_inv, __NV_SATFINITE, __NV_E4M3));
+            reinterpret_cast<uint16_t*>(rd.out_mx_codes)[(size_t) r * W2 + p] = (uint16_t) (c0 | (c1 << 8));
+            if ((lane & 15) == 0) {
+                const size_t idx = rd.out_lt ? sf_idx_128x4_st(r, i >> 5, (W2 << 1) >> 5)
+                                             : ((size_t) r * ((W2 << 1) >> 5) + (i >> 5));
+                rd.out_mx_scales[idx] = sb;
+            }
+        }
+    }
+}
+
 // (W = 3072, 1536 bfloat162 pairs = 3 pairs/thread -> 128B full-cacheline coalesced loads/stores).
-__global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepArgs<uint16_t, uint16_t> a) {
+__global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepArgs<uint16_t, uint16_t> a,
+                                                                     const StepVec2Ext ext) {
     __shared__ float part[2][16];
     bk::pdl_wait();
     const int r = blockIdx.x, W = a.width, W2 = W >> 1;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const uint32_t* upd2 = reinterpret_cast<const uint32_t*>(a.update) + (size_t) r * W2;
     const uint32_t* upd2b = a.update2 ? (reinterpret_cast<const uint32_t*>(a.update2) + (size_t) r * W2) : nullptr;
+    const uint32_t* upd2p = ext.update_prev ? (reinterpret_cast<const uint32_t*>(ext.update_prev) + (size_t) r * W2) : nullptr;
     uint32_t* x2 = reinterpret_cast<uint32_t*>(a.streams) + (size_t) r * kStreams * W2;
 
+    float wr_p[kStreams], ret_p[kStreams];
+    if (ext.write_prev) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            wr_p[s] = 2.0f * sigmoidf(ext.write_prev[s]);
+            ret_p[s] = 1.0f - a.max_forget * sigmoidf(-ext.retain_prev[s]);
+        }
+    }
     float wr[kStreams], ret[kStreams];
     if (a.write) {
 #pragma unroll
@@ -384,10 +488,13 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
         return lo | (hi << 16);
     };
 
+    const bool do_write = (ext.write_prev != nullptr || a.write != nullptr) && !ext.skip_store;
     float2 v[kStreams][3];
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const int p = k * 512 + tid;
+        float2 up = make_float2(0.f, 0.f);
+        if (ext.write_prev) up = unpack2(upd2p[p]);
         float2 u = make_float2(0.f, 0.f);
         if (a.write) {
             u = unpack2(upd2[p]);
@@ -400,12 +507,36 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
             float2 xs = unpack2(x2[(size_t) s * W2 + p]);
+            if (ext.write_prev) {
+                xs.x = xs.x * ret_p[s] + up.x * wr_p[s];
+                xs.y = xs.y * ret_p[s] + up.y * wr_p[s];
+            }
             if (a.write) {
                 xs.x = xs.x * ret[s] + u.x * wr[s];
                 xs.y = xs.y * ret[s] + u.y * wr[s];
-                x2[(size_t) s * W2 + p] = pack2(xs.x, xs.y);
             }
+            if (do_write) x2[(size_t) s * W2 + p] = pack2(xs.x, xs.y);
             v[s][k] = xs;
+        }
+    }
+    if (ext.h_base_out) {
+        float hw[kStreams];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s)
+            hw[s] = sigmoidf(ext.h_base_read[s]) * (1.0f - a.max_forget * sigmoidf(-ext.h_base_retain[s]));
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int p = k * 512 + tid;
+            float hx = 0.f, hy = 0.f;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                hx += hw[s] * v[s][k].x;
+                hy += hw[s] * v[s][k].y;
+            }
+            if (ext.h_base_bf16)
+                __stcs(reinterpret_cast<uint32_t*>(ext.h_base_out) + (size_t) r * W2 + p, pack2(hx, hy));
+            else
+                __stcs(reinterpret_cast<float2*>(ext.h_base_out) + (size_t) r * W2 + p, make_float2(hx, hy));
         }
     }
     bk::pdl_launch_dependents();
@@ -463,89 +594,65 @@ __global__ void __launch_bounds__(512, 3) step_rows_bf16_vec2_kernel(const StepA
             const float2 nw = nrm2[p];
             const float y0 = o[j][k].x * inv[j] * nw.x;
             const float y1 = o[j][k].y * inv[j] * nw.y;
-            if (rd.out) {
-                reinterpret_cast<float2*>(rd.out)[(size_t) r * W2 + p] = make_float2(y0, y1);
-            }
-            if (rd.out_bf16) {
-                if (rd.out_bf16_lo) {
-                    const __nv_bfloat16 h0 = __float2bfloat16_rn(y0);
-                    const __nv_bfloat16 h1 = __float2bfloat16_rn(y1);
-                    reinterpret_cast<uint32_t*>(rd.out_bf16)[(size_t) r * W2 + p] =
-                        (uint32_t) __bfloat16_as_ushort(h0) | ((uint32_t) __bfloat16_as_ushort(h1) << 16);
-                    reinterpret_cast<uint32_t*>(rd.out_bf16_lo)[(size_t) r * W2 + p] =
-                        pack2(y0 - __bfloat162float(h0), y1 - __bfloat162float(h1));
-                } else {
-                    reinterpret_cast<uint32_t*>(rd.out_bf16)[(size_t) r * W2 + p] = pack2(y0, y1);
-                }
-            }
-            if (rd.out_mx_codes) {
-                if (rd.out_nv4) {
-                    // 8 contiguous lanes x 2 floats = 16 contiguous elements (exact NVFP4 scale block)
-                    float amax = fmaxf(fabsf(y0), fabsf(y1));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                    uint8_t sb = 0u;
-                    float scale_inv = 0.f;
-                    if (amax > 0.f) {
-                        sb = (uint8_t) __nv_cvt_float_to_fp8(fminf(amax * (8.0f / 6.0f), 448.0f), __NV_SATFINITE, __NV_E4M3) & 0x7Fu;
-                        const float sr = __half2float(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3));
-                        scale_inv = sr > 0.f ? (8.0f / sr) : 0.f;
-                    }
-                    uint8_t packed = 0u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-                    {
-                        uint32_t out_u32 = 0u;
-                        asm("{\n"
-                            "  .reg .b8 b;\n"
-                            "  cvt.rn.satfinite.e2m1x2.f32 b, %2, %1;\n"
-                            "  cvt.u32.u8 %0, b;\n"
-                            "}\n"
-                            : "=r"(out_u32) : "f"(y0 * scale_inv), "f"(y1 * scale_inv));
-                        packed = (uint8_t) out_u32;
-                    }
-#endif
-                    rd.out_mx_codes[(size_t) r * W2 + p] = packed;
-                    if ((lane & 7) == 0) {
-                        const size_t idx = rd.out_lt ? sf_idx_128x4_st(r, i >> 4, W >> 4)
-                                                     : ((size_t) r * (W >> 4) + (i >> 4));
-                        rd.out_mx_scales[idx] = sb;
-                    }
-                } else {
-                    // 16 contiguous lanes x 2 floats = 32 contiguous elements (exact MXFP8 scale block)
-                    float amax = fmaxf(fabsf(y0), fabsf(y1));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                    uint8_t sb = 0u;
-                    float scale_inv = 0.f;
-                    if (amax > 0.f) {
-                        const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-                        int exp = (int) ((bits >> 23) & 0xffu);
-                        if (bits & 0x7fffffu) ++exp;
-                        if (exp < 0) exp = 0;
-                        if (exp > 254) exp = 254;
-                        sb = (uint8_t) exp;
-                        scale_inv = __uint_as_float((uint32_t) (254 - exp) << 23);
-                    }
-                    const uint16_t c0 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(y0 * scale_inv, __NV_SATFINITE, __NV_E4M3));
-                    const uint16_t c1 = (uint16_t) ((uint8_t) __nv_cvt_float_to_fp8(y1 * scale_inv, __NV_SATFINITE, __NV_E4M3));
-                    reinterpret_cast<uint16_t*>(rd.out_mx_codes)[(size_t) r * W2 + p] = (uint16_t) (c0 | (c1 << 8));
-                    if ((lane & 15) == 0) {
-                        const size_t idx = rd.out_lt ? sf_idx_128x4_st(r, i >> 5, W >> 5)
-                                                     : ((size_t) r * (W >> 5) + (i >> 5));
-                        rd.out_mx_scales[idx] = sb;
-                    }
-                }
-            }
+            emit_read_pair(rd, r, p, i, W2, lane, y0, y1);
         }
+    }
+}
+
+__global__ void __launch_bounds__(512, 3) step_rows_deferred_bf16_vec2_kernel(const void* __restrict__ h_base,
+                                                                              bool h_base_bf16,
+                                                                              const uint16_t* __restrict__ update,
+                                                                              const float* __restrict__ write,
+                                                                              const StreamRead rd, float eps,
+                                                                              int width) {
+    __shared__ float part[16];
+    bk::pdl_wait();
+    const int r = blockIdx.x, W = width, W2 = W >> 1;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint32_t* upd2 = reinterpret_cast<const uint32_t*>(update) + (size_t) r * W2;
+    auto unpack2 = [](uint32_t u) -> float2 {
+        return make_float2(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+    };
+    float cu = 0.f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) cu += sigmoidf(rd.logit[s]) * (2.0f * sigmoidf(write[s]));
+
+    float2 o[3];
+    float ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int p = k * 512 + tid;
+        const float2 h = h_base_bf16
+                             ? unpack2(__ldcs(reinterpret_cast<const uint32_t*>(h_base) + (size_t) r * W2 + p))
+                             : __ldcs(reinterpret_cast<const float2*>(h_base) + (size_t) r * W2 + p);
+        const float2 u = unpack2(upd2[p]);
+        const float ox = h.x + cu * u.x;
+        const float oy = h.y + cu * u.y;
+        o[k] = make_float2(ox, oy);
+        ss += ox * ox + oy * oy;
+    }
+    bk::pdl_launch_dependents();
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    if (lane == 0) part[warp] = ss;
+    __syncthreads();
+    float sum = 0.f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) sum += part[w];
+    const float inv = rsqrtf(sum / (float) W + eps);
+    const float2* nrm2 = reinterpret_cast<const float2*>(rd.norm);
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int p = k * 512 + tid;
+        const int i = p << 1;
+        const float2 nw = nrm2[p];
+        emit_read_pair(rd, r, p, i, W2, lane, o[k].x * inv * nw.x, o[k].y * inv * nw.y);
     }
 }
 
 void stream_step_bf16(uint16_t* streams, const void* update, const void* update2, const float* write, const float* retain,
                       float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream,
-                      bool update_bf16) {
+                      bool update_bf16, const StreamStepExt* ext) {
     if (rows <= 0) return;
     if (width % (kSplit * 32) != 0 || width > kSplit * kThreads * kPer || n_reads < 0 || n_reads > 2 ||
         (write && !update))
@@ -558,8 +665,19 @@ void stream_step_bf16(uint16_t* streams, const void* update, const void* update2
             a.read[j] = reads[j];
             if (reads[j].out_q) vec2_ok = false;
         }
+        StepVec2Ext vx{};
+        if (ext) {
+            vx.update_prev = static_cast<const uint16_t*>(ext->update_prev);
+            vx.write_prev = ext->write_prev;
+            vx.retain_prev = ext->retain_prev;
+            vx.h_base_out = ext->h_base_out;
+            vx.h_base_read = ext->h_base_read;
+            vx.h_base_retain = ext->h_base_retain;
+            vx.h_base_bf16 = ext->h_base_bf16;
+            vx.skip_store = ext->skip_store;
+        }
         if (vec2_ok)
-            bk::launch_pdl(step_rows_bf16_vec2_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, a);
+            bk::launch_pdl(step_rows_bf16_vec2_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, a, vx);
         else if (rows >= kStepRowsFrom)
             bk::launch_pdl(step_rows_kernel<uint16_t, uint16_t>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
         else
@@ -575,6 +693,16 @@ void stream_step_bf16(uint16_t* streams, const void* update, const void* update2
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step_bf16: ") + cudaGetErrorString(e));
+}
+
+void stream_step_deferred_bf16(const void* h_base, bool h_base_bf16, const uint16_t* update, const float* write,
+                               const StreamRead& read, float eps, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    if (width != 3072) throw std::runtime_error("mistral5 stream_step_deferred_bf16: width != 3072");
+    bk::launch_pdl(step_rows_deferred_bf16_vec2_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream,
+                   h_base, h_base_bf16, update, write, read, eps, width);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 stream_step_deferred_bf16: ") + cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::mistral5
