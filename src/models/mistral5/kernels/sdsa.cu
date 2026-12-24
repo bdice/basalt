@@ -513,6 +513,15 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_fp8_mxfp8_kernel(
                                                nullptr, nullptr, 0, mx_codes, mx_scales, row_off);
 }
 
+__global__ void __launch_bounds__(kAttnThreads, 3) attend_rows_fp8_e4m3_mxfp8_kernel(
+    const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, uint8_t* __restrict__ mx_codes,
+    uint8_t* __restrict__ mx_scales, int row_off) {
+    bk::pdl_wait();
+    attend_tiles_fp8_e4m3_mxfp8_stage<false>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, mx_codes,
+                                             mx_scales, row_off);
+}
+
 template <bool Q8>
 __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k,
                                                              int chunks, const Part* __restrict__ parts,
@@ -1181,8 +1190,22 @@ void sdsa_attend_rows_mxfp8(const float* q, int64_t ld_q, const int32_t* pos, co
         throw std::runtime_error("mistral5 sdsa_attend_rows_mxfp8: unsupported geometry");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
-    bk::launch_pdl(attend_rows_fp8_mxfp8_kernel, dim3((unsigned) rows), dim3(kAttnThreads), 0, st, q, ld_q, pos, sel,
-                   heads, top_k, scale, c.kv, cs, mx_codes, mx_scales, row_off);
+    static const bool use_e4m3 = [] {
+        if (const char* e = std::getenv("MISTRAL5_SDSA_ATTEND_E4M3")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    const bool aligned16 = (((uintptr_t) c.kv | (size_t) cs) & 15u) == 0;
+    if (use_e4m3 && aligned16) {
+        bk::launch_pdl(attend_rows_fp8_e4m3_mxfp8_kernel, dim3((unsigned) rows), dim3(kAttnThreads), 0, st, q, ld_q, pos,
+                       sel, heads, top_k, scale, c.kv, cs, mx_codes, mx_scales, row_off);
+    } else {
+        bk::launch_pdl(attend_rows_fp8_mxfp8_kernel, dim3((unsigned) rows), dim3(kAttnThreads), 0, st, q, ld_q, pos, sel,
+                       heads, top_k, scale, c.kv, cs, mx_codes, mx_scales, row_off);
+    }
     check("sdsa_attend_rows_mxfp8");
 }
 
