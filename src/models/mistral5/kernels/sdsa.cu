@@ -633,7 +633,7 @@ bool sdsa_opt_enabled() {
 }
 
 template <typename ScoreT = float>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
                        const int32_t* __restrict__ pos, int rows, int top_k,
                        const uint8_t* __restrict__ idx, int64_t cs,
@@ -699,60 +699,65 @@ idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ q
         if (iter + 1 < tiles && key0 + 128 < s_n) fetch(1 - b, key0 + 128);
 #pragma unroll 1
         for (int jj = 0; jj < 8; jj += 4) {
-            float acc[4][2][4] = {};
+            uint64_t u8_bits = 0ull;
+#pragma unroll 1
+            for (int sub = 0; sub < 2; ++sub) {
+                float acc[2][2][4] = {};
 #pragma unroll
-            for (int z = 0; z < 4; z++) {
+                for (int z = 0; z < 4; z++) {
 #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    const uint32_t* sk = stage[b][bank + (jj + j) * 8 + g];
-                    const uint32_t x = sk[z * 8 + t], y = sk[z * 8 + 4 + t];
-                    mma_e4m3(acc[j][0], aq[0][z], x, y);
-                    mma_e4m3(acc[j][1], aq[1][z], x, y);
-                }
-            }
-            uint16_t u8_pack[4];
-#pragma unroll
-            for (int j = 0; j < 4; j++) {
-                float vals[2];
-#pragma unroll
-                for (int e = 0; e < 2; e++) {
-                    const int kk = bank + (jj + j) * 8 + 2 * t + e;
-                    const float a = __fmul_rn(w.x, fmaxf(0.f, acc[j][0][e]));
-                    const float b1 = __fmul_rn(w.y, fmaxf(0.f, acc[j][0][2 + e]));
-                    const float c = __fmul_rn(w.z, fmaxf(0.f, acc[j][1][e]));
-                    const float d = __fmul_rn(w.w, fmaxf(0.f, acc[j][1][2 + e]));
-                    vals[e] = ((a + b1) + (c + d)) * __uint_as_float(stage[b][kk][32]);
-                }
-                const int kk0 = bank + (jj + j) * 8 + 2 * t;
-                if constexpr (std::is_same_v<ScoreT, uint8_t>) {
-                    auto f_to_u8 = [](float v) -> uint8_t {
-                        if (v <= 0.f) return 0u;
-                        const uint16_t h = __half_as_ushort(__float2half_rn(fminf(v, 65504.f)));
-                        if (h < 0x2400u) return 1u;
-                        if (h >= 0x63C0u) return 255u;
-                        return (uint8_t) (1u + ((h - 0x2400u) >> 6));
-                    };
-                    u8_pack[j] = (uint16_t) ((uint32_t) f_to_u8(vals[0]) | ((uint32_t) f_to_u8(vals[1]) << 8));
-                } else if constexpr (std::is_same_v<ScoreT, uint16_t>) {
-                    const uint16_t h0 = __half_as_ushort(__float2half_rn(fminf(fmaxf(vals[0], -65504.f), 65504.f)));
-                    const uint16_t h1 = __half_as_ushort(__float2half_rn(fminf(fmaxf(vals[1], -65504.f), 65504.f)));
-                    uint16_t* dst = scores + (size_t) r * ld + key0 + kk0;
-                    if (key0 + kk0 + 1 < live && (((uintptr_t) dst) & 3u) == 0u) {
-                        __stcs(reinterpret_cast<uint32_t*>(dst), (uint32_t) h0 | ((uint32_t) h1 << 16));
-                    } else {
-                        if (key0 + kk0 < live) dst[0] = h0;
-                        if (key0 + kk0 + 1 < live) dst[1] = h1;
+                    for (int j = 0; j < 2; j++) {
+                        const uint32_t* sk = stage[b][bank + (jj + sub * 2 + j) * 8 + g];
+                        const uint32_t x = sk[z * 8 + t], y = sk[z * 8 + 4 + t];
+                        mma_e4m3(acc[j][0], aq[0][z], x, y);
+                        mma_e4m3(acc[j][1], aq[1][z], x, y);
                     }
-                } else {
-                    if (key0 + kk0 < live) __stcs(&scores[(size_t) r * ld + key0 + kk0], vals[0]);
-                    if (key0 + kk0 + 1 < live) __stcs(&scores[(size_t) r * ld + key0 + kk0 + 1], vals[1]);
+                }
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    const int j4 = sub * 2 + j;
+                    float vals[2];
+#pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        const int kk = bank + (jj + j4) * 8 + 2 * t + e;
+                        const float a = __fmul_rn(w.x, fmaxf(0.f, acc[j][0][e]));
+                        const float b1 = __fmul_rn(w.y, fmaxf(0.f, acc[j][0][2 + e]));
+                        const float c = __fmul_rn(w.z, fmaxf(0.f, acc[j][1][e]));
+                        const float d = __fmul_rn(w.w, fmaxf(0.f, acc[j][1][2 + e]));
+                        vals[e] = ((a + b1) + (c + d)) * __uint_as_float(stage[b][kk][32]);
+                    }
+                    const int kk0 = bank + (jj + j4) * 8 + 2 * t;
+                    if constexpr (std::is_same_v<ScoreT, uint8_t>) {
+                        auto f_to_u8 = [](float v) -> uint8_t {
+                            if (v <= 0.f) return 0u;
+                            const uint16_t h = __half_as_ushort(__float2half_rn(fminf(v, 65504.f)));
+                            if (h < 0x2400u) return 1u;
+                            if (h >= 0x63C0u) return 255u;
+                            return (uint8_t) (1u + ((h - 0x2400u) >> 6));
+                        };
+                        const uint64_t pair16 = (uint64_t) f_to_u8(vals[0]) | ((uint64_t) f_to_u8(vals[1]) << 8);
+                        u8_bits |= pair16 << (j4 * 16);
+                    } else if constexpr (std::is_same_v<ScoreT, uint16_t>) {
+                        const uint16_t h0 = __half_as_ushort(__float2half_rn(fminf(fmaxf(vals[0], -65504.f), 65504.f)));
+                        const uint16_t h1 = __half_as_ushort(__float2half_rn(fminf(fmaxf(vals[1], -65504.f), 65504.f)));
+                        uint16_t* dst = scores + (size_t) r * ld + key0 + kk0;
+                        if (key0 + kk0 + 1 < live && (((uintptr_t) dst) & 3u) == 0u) {
+                            __stcs(reinterpret_cast<uint32_t*>(dst), (uint32_t) h0 | ((uint32_t) h1 << 16));
+                        } else {
+                            if (key0 + kk0 < live) dst[0] = h0;
+                            if (key0 + kk0 + 1 < live) dst[1] = h1;
+                        }
+                    } else {
+                        if (key0 + kk0 < live) __stcs(&scores[(size_t) r * ld + key0 + kk0], vals[0]);
+                        if (key0 + kk0 + 1 < live) __stcs(&scores[(size_t) r * ld + key0 + kk0 + 1], vals[1]);
+                    }
                 }
             }
             if constexpr (std::is_same_v<ScoreT, uint8_t>) {
                 // 4-lane warp transpose: pack 8 contiguous uint8_t scores into one 64-bit uint2 coalesced __stcs (32B full sector/4 lanes)!
                 const int p = t & 1, q = (t >> 1) & 1;
-                const uint32_t p0 = (uint32_t) u8_pack[0], p1 = (uint32_t) u8_pack[1];
-                const uint32_t p2 = (uint32_t) u8_pack[2], p3 = (uint32_t) u8_pack[3];
+                const uint32_t p0 = (uint32_t) (u8_bits & 0xFFFFu), p1 = (uint32_t) ((u8_bits >> 16) & 0xFFFFu);
+                const uint32_t p2 = (uint32_t) ((u8_bits >> 32) & 0xFFFFu), p3 = (uint32_t) ((u8_bits >> 48) & 0xFFFFu);
                 const uint32_t b0 = __shfl_xor_sync(0xffffffffu, p ? p0 : p1, 1);
                 const uint32_t b1 = __shfl_xor_sync(0xffffffffu, p ? p2 : p3, 1);
                 const uint32_t x0 = (p ? b0 : p0) | ((p ? p1 : b0) << 16);
