@@ -361,6 +361,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     eb_.neuron_major = m_.experts()->zeroskip_mode() == 3;
+    eb_.up_neuron_major = m_.experts()->up_neuron_major();
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
@@ -965,6 +966,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.blocks = up_fast ? mx::max_blocks(max_pairs, NE) : mx::max_blocks_w4(max_pairs, NE);
     up.ids = b.tok;
     up.w_mxfp4 = true;
+    up.neuron_major = b.up_neuron_major;
     up.a_mxfp4 = up_w4a4;
     up.a_nvfp4_split = up_nv4;
     up.out_scale = up_nv4 ? (1.0f / 512.0f) : 1.0f;

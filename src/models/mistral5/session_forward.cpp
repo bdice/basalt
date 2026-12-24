@@ -601,11 +601,15 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
         const char* e = std::getenv("MISTRAL5_A37");
         return !e || e[0] != '0';
     }();
+    const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
     if (a37_on && zs_mode == 3 && rows <= 8 && LT == 768 && g_.n_ff_exp == 4096 && g_.clamp == 16.f && cap_g == pairs) {
         zeroskip_a37_moe(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, pairs, w.exq, w.ex_scr,
-                         w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
+                         w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, up_nm);
     } else if (zs_mode == 3) {
-        bk::native_expert_grouped_gu_only(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+        if (up_nm)
+            zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+        else
+            bk::native_expert_grouped_gu_only(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
         zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
                             w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
     } else {

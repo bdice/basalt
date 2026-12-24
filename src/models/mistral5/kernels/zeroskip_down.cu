@@ -504,6 +504,49 @@ void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, voi
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
+__global__ void pack_mx4_up_kernel(const unsigned long long* blobs, size_t off, uint8_t* tmp) {
+    const int b = blockIdx.x, tile = blockIdx.y, expert = blockIdx.z;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(blobs[expert]) + off;
+    uint8_t* dst = tmp + (size_t) expert * kMxBytes;
+    __shared__ uint8_t rows[128][20];
+    const int t = threadIdx.x;
+    for (int i = t; i < 128 * 17; i += blockDim.x) {
+        const int r = i / 17, c = i % 17;
+        rows[r][c] = src[((tile * 128 + r) * (kLat / 32) + b) * 17 + c];
+    }
+    __syncthreads();
+    if (t < 128) dst[kMxCodes + (size_t) b * kNff + tile * 128 + t] = rows[t][0];
+#pragma unroll
+    for (int i = t; i < 64 * 16; i += 256) {
+        const int p = i & 63, c = i >> 6;
+        const int r = p + (p >> 4) * 16;
+        const unsigned a = rows[r][1 + c], h = rows[r + 16][1 + c];
+        uint8_t* q = dst + (size_t) (32 * b + c) * (kNff / 2) + tile * 64 + p;
+        q[0] = (uint8_t) ((a & 15u) | (h << 4));
+        q[16 * (kNff / 2)] = (uint8_t) ((a >> 4) | (h & 240u));
+    }
+}
+
+void repack_mx4_up(const unsigned long long* blobs, int count, size_t off, void* stream) {
+    constexpr int batch = 16;
+    auto s = static_cast<cudaStream_t>(stream);
+    uint8_t* tmp = nullptr;
+    cudaError_t status = cudaMalloc(&tmp, batch * kMxBytes);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    for (int i = 0; i < count && status == cudaSuccess; i += batch) {
+        const int n = count - i < batch ? count - i : batch;
+        pack_mx4_up_kernel<<<dim3(kLat / 32, kNff / 128, n), 256, 0, s>>>(blobs + i, off, tmp);
+        status = cudaGetLastError();
+        if (status != cudaSuccess) break;
+        store_mx4<<<dim3((kMxBytes / 16 + 255) / 256, n), 256, 0, s>>>(blobs + i, off, tmp);
+        status = cudaGetLastError();
+    }
+    if (status == cudaSuccess) status = cudaStreamSynchronize(s);
+    const auto freed = cudaFree(tmp);
+    if (status == cudaSuccess) status = freed;
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
 void zeroskip_relu2_down(const unsigned long long* grp_wt_ptr, const int32_t* grp_start, const int32_t* n_groups,
                          const int32_t* ent_dst, int cap_groups, int cap_entries, float cap,
                          void* ex_scr, uint16_t* active_ids, int32_t* active_cnt, float* out, void* stream) {
@@ -571,19 +614,160 @@ __global__ void a37_fast_up(const unsigned long long* blobs, const int* gs, cons
         }
     }
 }
+
+__device__ __forceinline__ int e2m1_x2_pack4_u32(uint32_t w4_nibs) {
+    // w4_nibs has 4 nibbles in low 4 bits of each byte (0x0n0n0n0n).
+    // Branchless 6-insn SIMD LUT: {0,1,2,3,4,6,8,12} and negated {0,-1,-2,-3,-4,-6,-8,-12}.
+    const uint32_t sel = (w4_nibs & 7u) | (((w4_nibs >> 8) & 7u) << 4) |
+                         (((w4_nibs >> 16) & 7u) << 8) | (((w4_nibs >> 24) & 7u) << 12);
+    const uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    const uint32_t neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+    const uint32_t s = w4_nibs & 0x08080808u;
+    const uint32_t mask = ((s << 4) - (s >> 3)) | (s << 4);
+    return (int) ((neg & mask) | (mag & ~mask));
+}
+
+__global__ void __launch_bounds__(256, 3)
+a37_fast_up_nm(const unsigned long long* blobs, const int* gs, const int* ng, const int* tok,
+               const block_q8_1* xq, int np, float* s) {
+    pdl_wait();
+    if ((int) blockIdx.y >= *ng) return;
+    const int g = blockIdx.y, tile = blockIdx.x;   // tile in 0..31: 128 output rows = 64 contiguous bytes/k
+    const int tid = threadIdx.x;
+    const int first = gs[g], ne = gs[g + 1] - first;
+    if (ne <= 0) return;
+
+    // 6 stages x 4 K32 blocks (128 K) = 768 K; 2-stage double buffer -> only 6 sync pairs vs 24!
+    __shared__ alignas(16) uint8_t sw[2][128][64];  // 16,384 B
+    __shared__ alignas(16) uint8_t ss[24][128];     //  3,072 B
+    __shared__ alignas(16) uint8_t sx[4 * 864];     //  3,456 B: up to 4 Q8_1 tokens per chunk (matches spec=4, 0 spill!)
+    __shared__ float red[4][128];                   //  2,048 B (total 24,960 B -> 3 CTAs/SM!)
+
+    const uint8_t* w_src = reinterpret_cast<const uint8_t*>(blobs[g]);
+    if (tid < 192) {
+        const int bk = tid >> 3, o16 = tid & 7;
+        const unsigned sa = (unsigned) __cvta_generic_to_shared(&ss[bk][o16 * 16]);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa),
+                     "l"(w_src + 1572864ull + (size_t) bk * 4096 + tile * 128 + o16 * 16));
+    }
+    auto fetch_k128 = [&](int stage, int st_idx) {
+        // 512 x 16B = 8,192 B = 2 iterations across all 256 threads (full MLP, 64B contiguous bursts per k).
+        const int k_base = st_idx * 128;
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int i = tid + it * 256;
+            const int k_loc = i >> 2, q16 = i & 3;
+            const unsigned sa = (unsigned) __cvta_generic_to_shared(&sw[stage][k_loc][q16 * 16]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa),
+                         "l"(w_src + (size_t) (k_base + k_loc) * 2048 + tile * 64 + q16 * 16));
+        }
+    };
+
+    const int p = tid & 63, kq = tid >> 6;          // 64 pairs x 4 K-quarters (8 dims each)
+    const int r_lo = (p & 15) + ((p >> 4) << 5);
+    const int r_hi = r_lo + 16;
+    auto e8m0_half = [](uint8_t e) -> float {
+        return e >= 2 ? __uint_as_float(((uint32_t) (e - 1)) << 23) : ldexpf(0.5f, (int) e - 127);
+    };
+
+    for (int l0 = 0; l0 < ne; l0 += 4) {
+        const int nc = (ne - l0) < 4 ? (ne - l0) : 4;
+        if (l0 > 0) __syncthreads();
+        for (int i = tid; i < nc * 54; i += 256)
+            mxfp4_cp_async_ca_16(sx + 16 * i,
+                                 reinterpret_cast<const uint8_t*>(xq + tok[first + l0 + i / 54] * 24) + 16 * (i % 54));
+        fetch_k128(0, 0);
+        mxfp4_cp_async_commit();
+
+        float alo0 = 0.f, alo1 = 0.f, alo2 = 0.f, alo3 = 0.f;
+        float ahi0 = 0.f, ahi1 = 0.f, ahi2 = 0.f, ahi3 = 0.f;
+
+        for (int st_idx = 0; st_idx < 6; ++st_idx) {
+            if (st_idx + 1 < 6) fetch_k128((st_idx + 1) & 1, st_idx + 1);
+            mxfp4_cp_async_commit();
+            mxfp4_cp_async_wait<1>();
+            __syncthreads();
+
+            const int st = st_idx & 1;
+#pragma unroll
+            for (int sb = 0; sb < 4; ++sb) {
+                const int bk = st_idx * 4 + sb;
+                const int k0 = sb * 32 + kq * 8;
+                const uint32_t b03 = (uint32_t) sw[st][k0 + 0][p] | ((uint32_t) sw[st][k0 + 1][p] << 8) |
+                                     ((uint32_t) sw[st][k0 + 2][p] << 16) | ((uint32_t) sw[st][k0 + 3][p] << 24);
+                const uint32_t b47 = (uint32_t) sw[st][k0 + 4][p] | ((uint32_t) sw[st][k0 + 5][p] << 8) |
+                                     ((uint32_t) sw[st][k0 + 6][p] << 16) | ((uint32_t) sw[st][k0 + 7][p] << 24);
+                const int wlo0 = e2m1_x2_pack4_u32(b03 & 0x0F0F0F0Fu);
+                const int wlo1 = e2m1_x2_pack4_u32(b47 & 0x0F0F0F0Fu);
+                const int whi0 = e2m1_x2_pack4_u32((b03 >> 4) & 0x0F0F0F0Fu);
+                const int whi1 = e2m1_x2_pack4_u32((b47 >> 4) & 0x0F0F0F0Fu);
+                const float sl = e8m0_half(ss[bk][r_lo]);
+                const float sh = e8m0_half(ss[bk][r_hi]);
+                const block_q8_1* x_base = reinterpret_cast<const block_q8_1*>(sx) + bk;
+
+                auto accum_tok = [&](int lc, float& alo, float& ahi) {
+                    const block_q8_1* q8 = x_base + lc * 24;
+                    const float xd = __low2float(q8->ds);
+                    const int* x4 = reinterpret_cast<const int*>(q8->qs) + kq * 2;
+                    const int xv0 = x4[0], xv1 = x4[1];
+                    int ilo = __dp4a(wlo0, xv0, 0);
+                    ilo = __dp4a(wlo1, xv1, ilo);
+                    int ihi = __dp4a(whi0, xv0, 0);
+                    ihi = __dp4a(whi1, xv1, ihi);
+                    alo += (float) ilo * (xd * sl);
+                    ahi += (float) ihi * (xd * sh);
+                };
+                accum_tok(0, alo0, ahi0);
+                if (nc > 1) accum_tok(1, alo1, ahi1);
+                if (nc > 2) accum_tok(2, alo2, ahi2);
+                if (nc > 3) accum_tok(3, alo3, ahi3);
+            }
+            if (st_idx + 1 < 6) __syncthreads();
+        }
+        mxfp4_cp_async_wait<0>();
+
+        auto emit_tok = [&](int lc, float alo, float ahi) {
+            red[kq][r_lo] = alo;
+            red[kq][r_hi] = ahi;
+            __syncthreads();
+            if (tid < 128) {
+                const float sum = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
+                s[(tile >= 16 ? (size_t) np * 4096 : 0) + (size_t) (first + l0 + lc) * 2048 + (tile & 15) * 128 + tid] = sum;
+            }
+            if (lc + 1 < nc) __syncthreads();
+        };
+        emit_tok(0, alo0, ahi0);
+        if (nc > 1) emit_tok(1, alo1, ahi1);
+        if (nc > 2) emit_tok(2, alo2, ahi2);
+        if (nc > 3) emit_tok(3, alo3, ahi3);
+    }
+    pdl_trigger();
+}
 }  // namespace
 }  // namespace basalt::kernels
 
 namespace basalt::models::mistral5 {
 
+void zeroskip_up_nm(const unsigned long long* bp, const int32_t* gs, const int32_t* ng, const int32_t* et,
+                    int cap_groups, int cap_entries, const void* xq, void* scr, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+    kernels::launch_pdl(kernels::a37_fast_up_nm, dim3(32, (unsigned) cap_groups), dim3(256), 0, st,
+                        bp, gs, ng, et, static_cast<const block_q8_1*>(xq), cap_entries, static_cast<float*>(scr));
+    check("zeroskip_up_nm");
+}
+
 void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp,
                       const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et, int np,
-                      const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream) {
+                      const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream, bool up_nm) {
     static_assert(4 * kLat <= kNff);
     cudaStream_t st = (cudaStream_t) stream;
     float* s = static_cast<float*>(scr);
-    kernels::a37_fast_up<<<dim3(128, (unsigned) np), 256, 0, st>>>(
-        bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+    if (up_nm)
+        kernels::launch_pdl(kernels::a37_fast_up_nm, dim3(32, (unsigned) np), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+    else
+        kernels::a37_fast_up<<<dim3(128, (unsigned) np), 256, 0, st>>>(
+            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
     kernels::launch_pdl(relu2_compact_groups_kernel, dim3((unsigned) np), dim3(512), 0, st,
                         s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt);
     kernels::launch_pdl(a37_split_k, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
