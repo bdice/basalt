@@ -167,8 +167,10 @@ private:
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaStream_t aux_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr, fork_ev_ = nullptr, join_ev_ = nullptr;
-    int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+    static constexpr int kStageRing = 4;
+    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_[kStageRing] = {}, fork_ev_ = nullptr, join_ev_ = nullptr;
+    int stage_i_ = 0;
+    int32_t* io_h_ = nullptr;           // pinned [kStageRing][2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
     bool cached_small_ = false;         // keeps kMinChunk buffers resident across short prompts when all experts fit on card

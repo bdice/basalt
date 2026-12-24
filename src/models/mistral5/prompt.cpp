@@ -46,7 +46,9 @@ PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
     if (aux_) cudaStreamSynchronize(aux_);
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, fork_ev_, join_ev_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], fork_ev_, join_ev_})
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : staged_)
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (lt_cache_) delete static_cast<std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>*>(lt_cache_);
@@ -126,12 +128,17 @@ bool PromptPath::init(std::string& err) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &fork_ev_, &join_ev_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &fork_ev_, &join_ev_})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
-            err = "cannot create the prompt's events";
+            err = "cannot create the prompt path's events";
             return false;
         }
-    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
+    for (cudaEvent_t& e : staged_)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create the prompt path's events";
+            return false;
+        }
+    if (cudaHostAlloc((void**) &io_h_, (size_t) kStageRing * 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
@@ -438,25 +445,29 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
+    const int slot = stage_i_++ & (kStageRing - 1);
+    cudaEventSynchronize(staged_[slot]);
+    int32_t* io = io_h_ + (size_t) slot * 2 * kMaxChunk;
     for (int i = 0; i < rows; ++i) {
-        io_h_[i] = tokens ? tokens[i] : 0;
-        io_h_[kMaxChunk + i] = (int32_t) (pos0 + i);
+        io[i] = tokens ? tokens[i] : 0;
+        io[kMaxChunk + i] = (int32_t) (pos0 + i);
     }
     Work& w = *w_;
-    cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    cudaMemcpyAsync(w.io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_[slot], st);
 }
 
 void PromptPath::stage_batch(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
-    std::copy(tokens, tokens + rows, io_h_);
-    std::copy(positions, positions + rows, io_h_ + kMaxChunk);
+    const int slot = stage_i_++ & (kStageRing - 1);
+    cudaEventSynchronize(staged_[slot]);
+    int32_t* io = io_h_ + (size_t) slot * 2 * kMaxChunk;
+    std::copy(tokens, tokens + rows, io);
+    std::copy(positions, positions + rows, io + kMaxChunk);
     Work& w = *w_;
-    cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    cudaMemcpyAsync(w.io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_[slot], st);
 }
 
 void PromptPath::issue(int l) {
