@@ -356,7 +356,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                         bool keys_only, bool xq, int state, bool idx_q_preq) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kwr = s.idx_kw.rows;
-    const bool kv_only = keys_only && prompt_rows(rows) && s.qkv_kv.mx8_lt != nullptr;
+    const bool kv_only = keys_only && s.qkv_kv.w != nullptr && (!prompt_rows(rows) || s.qkv_kv.mx8_lt != nullptr);
     const int64_t ld = kv_only ? s.qkv_kv.rows : s.qkv.rows;
     const int64_t kv_off = kv_only ? 0 : qd;
     const int H = keys_only ? 0 : g_.idx_heads;

@@ -448,11 +448,17 @@ bool Session::settle(int64_t pos, std::string& err) {
             const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
             const bool first = from == win_pos_ - 1;   // the row before the window first: its state is h_last_
             if (!history_queue(from, (int) (to - from), next.data(), first, first ? tap_ : h)) {
-                if (first) {
+                const int cnt = (int) (to - from);
+                if (first && cnt <= w_.R) {
+                    cudaMemcpyAsync(w_.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (cnt > 1)
+                        cudaMemcpyAsync(w_.hn + g_.n_embd, tap_, (size_t) (cnt - 1) * g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (!mtp_history(w_, from, cnt, next.data(), w_.hn, err)) return false;
+                } else if (first) {
                     cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
                     if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
                     if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-                } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
+                } else if (!mtp_history(w_, from, cnt, next.data(), h, err)) {
                     return false;
                 }
             }

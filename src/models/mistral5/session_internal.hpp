@@ -231,6 +231,8 @@ protected:
     model::BatchShared& batch_shared() override;
     cudaStream_t batch_stream() const override { return stream_; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
+    void batch_reserve_begin() override;
+    bool batch_reserve_end(bool ok, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;

@@ -19,6 +19,27 @@ namespace basalt::models::mistral5 {
 
 model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
+void Session::batch_reserve_begin() {
+    if (!m_.mtp()) return;
+    BatchScratch& b = m_.batch();
+    b.hist.on = true;
+    b.hist.cap = std::min(kHistoryRows, b.w.R);
+    b.hist.items.clear(), b.hist.tok.clear(), b.hist.pos.clear();
+    b.hist.rows = 0;
+}
+
+bool Session::batch_reserve_end(bool ok, std::string& err) {
+    if (!m_.mtp()) return ok;
+    BatchScratch& b = m_.batch();
+    b.hist.on = false;
+    if (!ok) {
+        b.hist.items.clear(), b.hist.tok.clear(), b.hist.pos.clear();
+        b.hist.rows = 0;
+        return false;
+    }
+    return history_flush(err);
+}
+
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     if (stale_ && r.pos > 0) {
