@@ -172,22 +172,27 @@ __global__ void __launch_bounds__(kThreads) latent_combine_bf16_kernel(const flo
     for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
     float vals[4] = {};
     float ss = 0.f;
-    int t = 0;
-    for (int i = threadIdx.x; i < width; i += kThreads, ++t) {
-        float ev[kMaxSlots];
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
-        float v = 0.f;
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) {
+            float ev[kMaxSlots];
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j)
-            if (j < k) v += wj[j] * ev[j];
-        vals[t] = v;
-        ss += v * v;
+            for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
+            float v = 0.f;
+#pragma unroll
+            for (int j = 0; j < kMaxSlots; ++j)
+                if (j < k) v += wj[j] * ev[j];
+            vals[t] = v;
+            ss += v * v;
+        }
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    t = 0;
-    for (int i = threadIdx.x; i < width; i += kThreads, ++t)
-        o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(vals[t] * inv * norm[i]));
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) o[i] = __bfloat16_as_ushort(__float2bfloat16_rn(vals[t] * inv * norm[i]));
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
@@ -224,24 +229,30 @@ __global__ void __launch_bounds__(kThreads) latent_combine_q8_kernel(const float
     float wj[kMaxSlots];
 #pragma unroll
     for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
-    float vals[4];
+    float vals[4] = {};
     float ss = 0.f;
-    int t = 0;
-    for (int i = threadIdx.x; i < width; i += kThreads, ++t) {
-        float ev[kMaxSlots];
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
-        float v = 0.f;
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) {
+            float ev[kMaxSlots];
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j)
-            if (j < k) v += wj[j] * ev[j];
-        vals[t] = v;
-        ss += v * v;
+            for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
+            float v = 0.f;
+#pragma unroll
+            for (int j = 0; j < kMaxSlots; ++j)
+                if (j < k) v += wj[j] * ev[j];
+            vals[t] = v;
+            ss += v * v;
+        }
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
     Q81* oq = out_q8 + (size_t) r * (width / 32);
-    t = 0;
-    for (int i = threadIdx.x; i < width; i += kThreads, ++t) q8_1_put(vals[t] * inv * norm[i], oq, i);
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int i = t * kThreads + threadIdx.x;
+        if (i < width) q8_1_put(vals[t] * inv * norm[i], oq, i);
+    }
     bk::pdl_launch_dependents();
 }
 
