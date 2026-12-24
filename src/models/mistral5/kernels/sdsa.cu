@@ -710,6 +710,7 @@ idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ q
                     mma_e4m3(acc[j][1], aq[1][z], x, y);
                 }
             }
+            uint16_t u8_pack[4];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float vals[2];
@@ -723,7 +724,16 @@ idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ q
                     vals[e] = ((a + b1) + (c + d)) * __uint_as_float(stage[b][kk][32]);
                 }
                 const int kk0 = bank + (jj + j) * 8 + 2 * t;
-                if constexpr (std::is_same_v<ScoreT, uint16_t>) {
+                if constexpr (std::is_same_v<ScoreT, uint8_t>) {
+                    auto f_to_u8 = [](float v) -> uint8_t {
+                        if (v <= 0.f) return 0u;
+                        const uint16_t h = __half_as_ushort(__float2half_rn(fminf(v, 65504.f)));
+                        if (h < 0x2400u) return 1u;
+                        if (h >= 0x63C0u) return 255u;
+                        return (uint8_t) (1u + ((h - 0x2400u) >> 6));
+                    };
+                    u8_pack[j] = (uint16_t) ((uint32_t) f_to_u8(vals[0]) | ((uint32_t) f_to_u8(vals[1]) << 8));
+                } else if constexpr (std::is_same_v<ScoreT, uint16_t>) {
                     const uint16_t h0 = __half_as_ushort(__float2half_rn(fminf(fmaxf(vals[0], -65504.f), 65504.f)));
                     const uint16_t h1 = __half_as_ushort(__float2half_rn(fminf(fmaxf(vals[1], -65504.f), 65504.f)));
                     uint16_t* dst = scores + (size_t) r * ld + key0 + kk0;
@@ -736,6 +746,28 @@ idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ q
                 } else {
                     if (key0 + kk0 < live) __stcs(&scores[(size_t) r * ld + key0 + kk0], vals[0]);
                     if (key0 + kk0 + 1 < live) __stcs(&scores[(size_t) r * ld + key0 + kk0 + 1], vals[1]);
+                }
+            }
+            if constexpr (std::is_same_v<ScoreT, uint8_t>) {
+                // 4-lane warp transpose: pack 8 contiguous uint8_t scores into one 64-bit uint2 coalesced __stcs (32B full sector/4 lanes)!
+                const int p = t & 1, q = (t >> 1) & 1;
+                const uint32_t p0 = (uint32_t) u8_pack[0], p1 = (uint32_t) u8_pack[1];
+                const uint32_t p2 = (uint32_t) u8_pack[2], p3 = (uint32_t) u8_pack[3];
+                const uint32_t b0 = __shfl_xor_sync(0xffffffffu, p ? p0 : p1, 1);
+                const uint32_t b1 = __shfl_xor_sync(0xffffffffu, p ? p2 : p3, 1);
+                const uint32_t x0 = (p ? b0 : p0) | ((p ? p1 : b0) << 16);
+                const uint32_t y0 = (p ? b1 : p2) | ((p ? p3 : b1) << 16);
+                const uint32_t r0_t = __shfl_xor_sync(0xffffffffu, q ? x0 : y0, 2);
+                const uint2 out2 = q ? make_uint2(r0_t, y0) : make_uint2(x0, r0_t);
+                const int kk8 = bank + jj * 8 + t * 8;
+                uint8_t* dst = scores + (size_t) r * ld + key0 + kk8;
+                if (key0 + kk8 + 7 < live && (((uintptr_t) dst) & 7u) == 0u) {
+                    __stcs(reinterpret_cast<uint2*>(dst), out2);
+                } else {
+                    const uint32_t ws[2] = {out2.x, out2.y};
+#pragma unroll
+                    for (int m = 0; m < 8; ++m)
+                        if (key0 + kk8 + m < live) dst[m] = (uint8_t) ((ws[m >> 2] >> ((m & 3) * 8)) & 0xFFu);
                 }
             }
         }
@@ -948,6 +980,114 @@ idx_topk_twopass_kernel(const ScoreT* __restrict__ scores, int64_t ld, const int
     }
 }
 
+// Ultra-fast 8-bit (unsigned E5M3 = FP16 >> 7) top-k kernel: only 1 KiB SMEM (high occupancy!),
+// 128-bit uint4 loads (16 scores/load = 16,384 keys/iter), zero TwoPassLists sorting, direct ordered emit!
+__global__ void __launch_bounds__(1024)
+idx_topk_u8_kernel(const uint8_t* __restrict__ scores, int64_t ld, const int32_t* __restrict__ pos, int top_k,
+                   int32_t* __restrict__ sel) {
+    bk::pdl_wait();
+    const int r = blockIdx.x, t = threadIdx.x;
+    const int64_t n = (int64_t) pos[r] + 1;
+    if (n <= top_k) return;
+    const uint8_t* s = scores + (size_t) r * ld;
+    int32_t* out = sel + (size_t) r * top_k;
+
+    __shared__ uint32_t hist[256];
+    __shared__ int32_t wsum[32];
+    __shared__ int32_t wt[32];
+    __shared__ uint32_t s_cut, s_need;
+    if (t < 256) hist[t] = 0u;
+    __syncthreads();
+
+    const bool aligned16 = !((uintptr_t) s & 15u);
+    auto load16 = [&](int64_t idx, uint8_t (&v)[16]) {
+        if (aligned16 && idx + 15 < n) {
+            const uint4 u = *reinterpret_cast<const uint4*>(s + idx);
+            const uint32_t ws[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                v[4 * m + 0] = (uint8_t) (ws[m] & 0xFFu);
+                v[4 * m + 1] = (uint8_t) ((ws[m] >> 8) & 0xFFu);
+                v[4 * m + 2] = (uint8_t) ((ws[m] >> 16) & 0xFFu);
+                v[4 * m + 3] = (uint8_t) (ws[m] >> 24);
+            }
+        } else {
+#pragma unroll
+            for (int m = 0; m < 16; ++m) v[m] = (idx + m < n) ? s[idx + m] : 0u;
+        }
+    };
+
+    // Pass 1: 256-bin histogram with 16-byte uint4 loads (16,384 scores per iteration!)
+    for (int64_t j = 0; j < n; j += 16384) {
+        const int64_t i = j + (int64_t) t * 16;
+        uint8_t v[16];
+        load16(i, v);
+#pragma unroll
+        for (int m = 0; m < 16; ++m)
+            if (i + m < n) atomicAdd(&hist[v[m]], 1u);
+    }
+    __syncthreads();
+
+    if (t == 0) {
+        uint32_t acc = 0u, cut = 0u, need = 0u;
+        for (int b = 255; b >= 0; --b) {
+            const uint32_t c = hist[b];
+            if (acc + c >= (uint32_t) top_k) {
+                cut = (uint32_t) b;
+                need = (uint32_t) top_k - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_cut = cut;
+        s_need = need;
+    }
+    __syncthreads();
+
+    // Pass 2: direct ascending-position emit (no TwoPassLists, no binary search!)
+    const uint32_t cut = s_cut, need = s_need;
+    int ties_taken = 0, out_base = 0;
+    for (int64_t j = 0; j < n; j += 16384) {
+        const int64_t i = j + (int64_t) t * 16;
+        uint8_t v[16];
+        load16(i, v);
+        int eq_cnt = 0, hi_cnt = 0;
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (i + m < n) {
+                if (v[m] > cut) ++hi_cnt;
+                else if (v[m] == cut) ++eq_cnt;
+            }
+        }
+        int eq_tot = 0;
+        const int eq_off = ties_taken + block_excl_scan(wt, eq_cnt, eq_tot);
+        ties_taken += eq_tot;
+        int keep_eq = 0;
+        if (eq_off < (int) need) {
+            const int rem = (int) need - eq_off;
+            keep_eq = eq_cnt < rem ? eq_cnt : rem;
+        }
+        int keep_tot = 0;
+        int dst = out_base + block_excl_scan(wsum, hi_cnt + keep_eq, keep_tot);
+        out_base += keep_tot;
+        if (hi_cnt + keep_eq > 0) {
+            int eq_seen = 0;
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                if (i + m < n) {
+                    if (v[m] > cut) {
+                        out[dst++] = (int32_t) (i + m);
+                    } else if (v[m] == cut) {
+                        if (eq_seen < keep_eq) out[dst++] = (int32_t) (i + m);
+                        ++eq_seen;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 }  // namespace
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
@@ -1007,6 +1147,21 @@ void idx_scores_f16(const float* qf, const float* qw, const int32_t* pos, int ro
     bk::launch_pdl(idx_scores_tile_kernel<uint16_t>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld,
                    tiles);
     check("idx_scores_f16");
+}
+
+void idx_scores_u8(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
+                   int64_t max_keys, uint8_t* scores, int64_t ld, void* stream) {
+    if (rows <= 0 || max_keys <= top_k) return;
+    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores_u8: the indexer has 4 heads");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t cs = idx_stride(c);
+    const int tiles = max_keys <= 65536 ? 8 : 16;
+    const int64_t width = (int64_t) kScoreKeys * tiles;
+    const dim3 grid((unsigned) ((rows + kScoreRows - 1) / kScoreRows),
+                    (unsigned) ((max_keys + width - 1) / width));
+    bk::launch_pdl(idx_scores_tile_kernel<uint8_t>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld,
+                   tiles);
+    check("idx_scores_u8");
 }
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
@@ -1150,6 +1305,14 @@ void idx_topk_f16(const uint16_t* scores, int64_t ld, const int32_t* pos, int ro
                        (const uint64_t*) cand, (const int*) count, sel);
     }
     check("idx_topk_f16");
+}
+
+void idx_topk_u8(const uint8_t* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
+                 int32_t* sel, void* stream) {
+    if (rows <= 0 || max_keys <= top_k) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+    bk::launch_pdl(idx_topk_u8_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
+    check("idx_topk_u8");
 }
 
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
