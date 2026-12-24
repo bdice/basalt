@@ -212,6 +212,13 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
                      const GdpShape& s, float* out, void* stream);
 void gdp_scan_prompt_bf16(const uint16_t* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                           const GdpShape& s, float* out, void* stream);
+/// WY-factored chunkwise Tensor-Core GDP prefill (conv1d + SiLU + L2-norm + WY inverse + chunkwise state scan) for
+/// N==3, conv==4, kGdpK==128, kGdpV==64. Reuses `scratch` (at least gdp_wy_scratch_bytes(rows, s.heads)) in L2.
+size_t gdp_wy_scratch_bytes(int rows, int heads);
+void gdp_wy_prefill_bf16(const uint16_t* proj, int64_t ld, const float* conv_w, const float* conv_state,
+                         const float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                         float* state, int rows, const GdpShape& s, float* out, void* scratch, void* stream,
+                         bool state_from_proj = false);
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {

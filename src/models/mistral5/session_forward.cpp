@@ -216,14 +216,27 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                                maj == 12 && min == 1;
                     }();
+                    static const bool use_wy = [] {
+                        if (const char* e = std::getenv("MISTRAL5_GDP_WY")) return e[0] != '0';
+                        int d = 0, maj = 0, min = 0;
+                        return cudaGetDevice(&d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                               maj == 12 && min == 1;
+                    }();
                     if (use_bf16_proj) {
                         const uint16_t* proj_b = reinterpret_cast<const uint16_t*>(w.proj);
                         uint16_t* conv_b = reinterpret_cast<uint16_t*>(w.conv);
+                        const bool wy_ok = use_wy && s.n == 3 && s.conv == 4;
                         for (int off = 0; off < seg_rows; off += gdp_slice_rows) {
                             const int r0 = seg_r0 + off;
                             const int n = std::min(gdp_slice_rows, seg_rows - off);
                             const bool from_proj = (off >= s.conv - 1);
-                            if (conv_bf16) {
+                            if (wy_ok) {
+                                gdp_wy_prefill_bf16(proj_b + (size_t) r0 * P, P, b.gdp.conv, cst_s,
+                                                    ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias,
+                                                    st_s, n, s, w.go, w.conv, stream_, from_proj);
+                            } else if (conv_bf16) {
                                 gdp_conv_prep_bf16_out(proj_b + (size_t) r0 * P, P, b.gdp.conv, cst_s, n, s, conv_b,
                                                        ab + (size_t) r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_, from_proj);
                                 gdp_gram_bf16(conv_b, ab + (size_t) r0 * lab, lab, n, s, stream_);
