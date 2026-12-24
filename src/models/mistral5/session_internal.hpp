@@ -366,6 +366,7 @@ private:
     bool any_head_ = false;
     bool batch_prompt_ = false;              // batched short prompts running on PromptPath (> batch_rows())
     bool batch_capture_ok_ = false;          // true on uniform 1-row batch steps safe for CUDA graph capture
+    int batch_draw_mode_ = 0;                // 0=per-slot, 1=wide shared, 2=all-greedy, 3=narrow sorted
 };
 
 }  // namespace basalt::models::mistral5

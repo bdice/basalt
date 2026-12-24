@@ -1707,8 +1707,9 @@ __global__ void __launch_bounds__(512) gdp_decode_mega_segs_kernel(
     float eps, int heads, float* __restrict__ y_out, Q81* __restrict__ yq, const GdpSeg* __restrict__ segs, GdpOff off) {
     const GdpSeg sg = segs[blockIdx.y];
     gdp_decode_mega_stage(blockIdx.x, sg.row0, sg.rows, heads, proj, ld, conv_w, sg.conv_state + off.conv_state, ab_in,
-                          sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, sg.state + off.state, sg.state_win + off.state,
-                          sg.rec_conv + off.rec, sg.rec_in + off.rec, norm_w, eps, y_out, yq);
+                          sg.rec_ab ? sg.rec_ab + off.ab : nullptr, ld_ab, a_log, dt_bias, sg.state + off.state,
+                          sg.state_win + off.state, sg.rec_conv ? sg.rec_conv + off.rec : nullptr,
+                          sg.rec_in ? sg.rec_in + off.rec : nullptr, norm_w, eps, y_out, yq);
 }
 
 // A warp per (row, head): kGdpV values, 2 a lane.
