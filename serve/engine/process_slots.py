@@ -193,6 +193,7 @@ class EngineSlots:
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            self.slot_cv.notify_all()
         beat = time.monotonic()
         acquired = False
         try:
