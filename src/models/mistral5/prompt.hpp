@@ -47,7 +47,7 @@ struct ExpertBufs {
 /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st);
+                     int64_t max_pairs, float* out, cudaStream_t st, uint16_t* out_bf16 = nullptr);
 
 class PromptPath {
 public:
@@ -131,6 +131,7 @@ public:
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts_bf16(int l, const int32_t* ids, int rows, uint16_t* out_bf16, cudaStream_t st);
     /// Shortcut MoE dual-stream prefill overlap: runs route + latent + experts + latent_combine + lat_up on aux_stream()
     /// concurrently with GDP/SDSA mixer + shared_expert on the main stream (requires disjoint eb_.xq_h / sh_xq_h_).
     cudaStream_t aux_stream() const { return aux_; }

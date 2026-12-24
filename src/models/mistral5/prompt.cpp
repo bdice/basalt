@@ -955,7 +955,7 @@ int prefill_w4a4_mode() {
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st) {
+                     int64_t max_pairs, float* out, cudaStream_t st, uint16_t* out_bf16) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     const int w4a4 = prefill_w4a4_mode();
     const bool up_nv4 = w4a4 >= 3;
@@ -1002,7 +1002,8 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.act_rows = max_pairs;
     dn.ids = nullptr;
     dn.dst_ids = b.dst;
-    dn.dst = out;
+    dn.dst = out_bf16 ? nullptr : out;
+    dn.dst_bf16 = out_bf16;
     dn.ld_dst = LT;
     mx::run(dn, st);
 }
@@ -1021,8 +1022,21 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st);
+                    (int64_t) rows * g.n_used, out, st, nullptr);
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
+        cudaEventRecord(done_[l & 1], st);
+        if (l + 2 < g.n_moe) issue(l + 2);
+    }
+}
+
+void PromptPath::experts_bf16(int l, const int32_t* ids, int rows, uint16_t* out_bf16, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert;
+    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
+                    (int64_t) rows * g.n_used, nullptr, st, out_bf16);
+    if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }

@@ -884,9 +884,25 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     prompt_->aux_route_preq_lo(router_bf16_single ? nullptr : reinterpret_cast<const uint16_t*>(w.xr), rows,
                                                b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat);
                     prompt_->latent(w.lat, rows, aux);
-                    prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
-                    latent_combine_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
-                                        prompt_->aux_xb_buf(), aux);
+                    static const bool ex_rows_bf16 = [] {
+                        if (const char* e = std::getenv("MISTRAL5_EX_ROWS_BF16")) return e[0] != '0';
+                        int d = 0, maj = 0, min = 0;
+                        return cudaGetDevice(&d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                               maj == 12 && min == 1;
+                    }();
+                    // At rows > 512, FP32 w.ex_rows (>15 MiB) evicts GB10's 24 MiB L2; BF16 halves R+W traffic with no range risk.
+                    if (ex_rows_bf16 && rows > 512) {
+                        uint16_t* ex_b = reinterpret_cast<uint16_t*>(w.ex_rows);
+                        prompt_->experts_bf16(b.moe.layer, w.ids, rows, ex_b, aux);
+                        latent_combine_bf16_from_bf16(ex_b, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
+                                                      prompt_->aux_xb_buf(), aux);
+                    } else {
+                        prompt_->experts(b.moe.layer, w.ids, rows, w.ex_rows, aux);
+                        latent_combine_bf16(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps,
+                                            prompt_->aux_xb_buf(), aux);
+                    }
                     if (bf16_upd) prompt_->aux_bf16_preq_bf16(b.moe.lat_up.w, E, g_.n_latent, rows,
                                                               reinterpret_cast<uint16_t*>(w.routed), E);
                     else prompt_->aux_bf16_preq(b.moe.lat_up.w, E, g_.n_latent, rows, w.routed, E);

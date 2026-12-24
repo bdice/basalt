@@ -98,6 +98,9 @@ void latent_combine_q8(const float* e, const float* w, int rows, int k, int widt
 /// Same as latent_combine, emitting BF16 rows directly (eliminates FP32 round-trip + separate to_bf16 pass in prefill).
 void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
                          uint16_t* out_bf16, void* stream);
+/// Same as latent_combine_bf16, reading BF16 expert rows (halves w.ex_rows DRAM traffic when rows > 512 spills 24 MiB L2).
+void latent_combine_bf16_from_bf16(const uint16_t* e, const float* w, int rows, int k, int width, const float* norm,
+                                   float eps, uint16_t* out_bf16, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
