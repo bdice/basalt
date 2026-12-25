@@ -36,6 +36,27 @@ constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the p
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
 
+struct LtPlan {
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr;
+    cublasLtMatrixLayout_t lB = nullptr;
+    cublasLtMatrixLayout_t lC = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+};
+using LtPlanMap = std::unordered_map<uint64_t, LtPlan>;
+
+void destroy_lt_plans(void* p) {
+    auto* m = static_cast<LtPlanMap*>(p);
+    if (!m) return;
+    for (auto& kv : *m) {
+        if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
+        if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
+        if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
+        if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+    }
+    delete m;
+}
+
 }  // namespace
 
 static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
@@ -51,7 +72,8 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : staged_)
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
-    if (lt_cache_) delete static_cast<std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>*>(lt_cache_);
+    destroy_lt_plans(lt_cache_);
+    lt_cache_ = nullptr;
     if (lt_) cublasLtDestroy((cublasLtHandle_t) lt_);
     if (aux_blas_) cublasDestroy((cublasHandle_t) aux_blas_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -157,7 +179,7 @@ bool PromptPath::init(std::string& err) {
     cublasLtHandle_t lth = nullptr;
     if (cublasLtCreate(&lth) == CUBLAS_STATUS_SUCCESS) {
         lt_ = lth;
-        lt_cache_ = new std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>();
+        lt_cache_ = new LtPlanMap();
     }
     return open_bounce(err);
 }
@@ -584,64 +606,66 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
                          int M, int N, int K, float alpha, void* y, bool out_bf16, cudaStream_t st) {
     const auto lt = static_cast<cublasLtHandle_t>(lt_);
-    cublasLtMatmulDesc_t desc = nullptr;
-    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("mistral5 prompt lt_gemm: desc create failed");
-    const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    const cublasLtMatmulMatrixScale_t sm = nv4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
-                                               : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
-
-    const cudaDataType_t dt_in = nv4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
-    const cudaDataType_t dt_out = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
-    cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
-    cublasLtMatrixLayoutCreate(&lA, dt_in, (uint64_t) K, (uint64_t) M, (int64_t) K);
-    cublasLtMatrixLayoutCreate(&lB, dt_in, (uint64_t) K, (uint64_t) N, (int64_t) K);
-    cublasLtMatrixLayoutCreate(&lC, dt_out, (uint64_t) M, (uint64_t) N, (int64_t) M);
-
-    auto* cache = static_cast<std::unordered_map<uint64_t, cublasLtMatmulAlgo_t>*>(lt_cache_);
+    auto* cache = static_cast<LtPlanMap*>(lt_cache_);
     const uint64_t key = ((uint64_t) nv4 << 63) | ((uint64_t) out_bf16 << 62) |
                          ((uint64_t) (M & 0xFFFFFu) << 40) | ((uint64_t) (N & 0xFFFFFu) << 20) | (uint64_t) (K & 0xFFFFFu);
-    cublasLtMatmulAlgo_t algo{};
-    bool has_algo = false;
+    LtPlan* plan = nullptr;
     if (cache) {
-        if (auto it = cache->find(key); it != cache->end()) {
-            algo = it->second;
-            has_algo = true;
-        }
+        if (auto it = cache->find(key); it != cache->end()) plan = &it->second;
     }
-    if (!has_algo) {
+    LtPlan local{};
+    if (!plan) {
+        if (cublasLtMatmulDescCreate(&local.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("mistral5 prompt lt_gemm: desc create failed");
+        const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        const cublasLtMatmulMatrixScale_t sm = nv4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                                                   : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
+
+        const cudaDataType_t dt_in = nv4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+        const cudaDataType_t dt_out = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+        cublasLtMatrixLayoutCreate(&local.lA, dt_in, (uint64_t) K, (uint64_t) M, (int64_t) K);
+        cublasLtMatrixLayoutCreate(&local.lB, dt_in, (uint64_t) K, (uint64_t) N, (int64_t) K);
+        cublasLtMatrixLayoutCreate(&local.lC, dt_out, (uint64_t) M, (uint64_t) N, (int64_t) M);
+
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
         const size_t ws_b = kBlasWorkspace;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
         cublasLtMatmulHeuristicResult_t res{};
         int nres = 0;
-        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lC, pref, 1, &res, &nres);
+        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, local.desc, local.lA, local.lB, local.lC, local.lC,
+                                                                 pref, 1, &res, &nres);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs != CUBLAS_STATUS_SUCCESS || nres == 0) {
-            cublasLtMatrixLayoutDestroy(lA);
-            cublasLtMatrixLayoutDestroy(lB);
-            cublasLtMatrixLayoutDestroy(lC);
-            cublasLtMatmulDescDestroy(desc);
+            cublasLtMatrixLayoutDestroy(local.lA);
+            cublasLtMatrixLayoutDestroy(local.lB);
+            cublasLtMatrixLayoutDestroy(local.lC);
+            cublasLtMatmulDescDestroy(local.desc);
             throw std::runtime_error("mistral5 prompt lt_gemm: heuristic failed (" + std::to_string((int) hs) + ")");
         }
-        algo = res.algo;
-        if (cache) (*cache)[key] = algo;
+        local.algo = res.algo;
+        if (cache) plan = &cache->emplace(key, local).first->second;
+        else plan = &local;
+    } else {
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
     }
 
     const float beta = 0.0f;
-    const cublasStatus_t ms = cublasLtMatmul(lt, desc, &alpha, w_codes, lA, a_codes, lB, &beta, y, lC, y, lC, &algo,
-                                             blas_ws_, kBlasWorkspace, st);
-    cublasLtMatrixLayoutDestroy(lA);
-    cublasLtMatrixLayoutDestroy(lB);
-    cublasLtMatrixLayoutDestroy(lC);
-    cublasLtMatmulDescDestroy(desc);
+    const cublasStatus_t ms = cublasLtMatmul(lt, plan->desc, &alpha, w_codes, plan->lA, a_codes, plan->lB, &beta,
+                                             y, plan->lC, y, plan->lC, &plan->algo, blas_ws_, kBlasWorkspace, st);
+    if (!cache) {
+        cublasLtMatrixLayoutDestroy(local.lA);
+        cublasLtMatrixLayoutDestroy(local.lB);
+        cublasLtMatrixLayoutDestroy(local.lC);
+        cublasLtMatmulDescDestroy(local.desc);
+    }
     if (ms != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("mistral5 prompt lt_gemm: matmul failed (" + std::to_string((int) ms) + ")");
 }
