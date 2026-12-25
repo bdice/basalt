@@ -12,7 +12,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
-from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
+from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptSuffix, PromptText
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
@@ -558,8 +558,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
-                        prompt = prompt + seg + extra
+                        if isinstance(prompt, PromptText) and prompt.n is not None and getattr(self.engine, "batch", 0) >= 2:
+                            base_len = prompt.n
+                            prompt = PromptSuffix(prompt, seg + extra)
+                        else:
+                            base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
+                            prompt = prompt + seg + extra
                         # the engine takes no turn checkpoint inside the reply this prompt now carries
                         reply_at = base_len if reply_at is None else reply_at
                         sampling = {**(sampling or {}), REPLY_KEY: reply_at}
