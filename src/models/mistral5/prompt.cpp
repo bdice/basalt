@@ -211,7 +211,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += 2 * (uint64_t) R * g.n_embd * 2 + 2 * kBlasWorkspace;
-    sum += ExpertBufs::hidden_bytes(g, rows) + mx::act_bytes(R, g.n_ff) + 128 * (uint64_t) (g.n_ff >> 5);
+    sum += ExpertBufs::hidden_bytes(g, rows) + mx::act_bytes(R, g.n_ff_exp) + 128 * (uint64_t) (g.n_ff_exp >> 5);
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -234,7 +234,7 @@ cudaError_t PromptPath::alloc_all() {
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = a(ExpertBufs::hidden_bytes(g, rows_));
-    sh_xq_h_ = a(mx::act_bytes(R, g.n_ff) + 128 * (size_t) (g.n_ff >> 5));
+    sh_xq_h_ = a(mx::act_bytes(R, g.n_ff_exp) + 128 * (size_t) (g.n_ff_exp >> 5));
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -770,14 +770,16 @@ void PromptPath::mx8_lt_from(const Mx8& m, const uint8_t* ac, const uint8_t* as,
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
+    const bool is_shared = up.rows <= m_.geo().n_ff_exp;
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
         uint8_t* ac = xq_codes();
         uint8_t* as = xq_scales(rows, (int) up.K);
         quantize_f32_to_mxfp8_lt(x, rows, (int) up.K, ac, as, st);
         const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
-        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        // Dense MLP layers have no concurrent MoE, so reuse eb_.xq_h for h_bf16 and w_->proj for MXFP8 H.
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(is_shared ? static_cast<void*>(w_->proj) : eb_.xq_h);
         lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, ac, as, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
-        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hc = static_cast<uint8_t*>(is_shared ? (sh_xq_h_ ? sh_xq_h_ : eb_.xq_h) : static_cast<void*>(w_->proj));
         uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
         relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
         const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
@@ -788,7 +790,7 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
     if (up.nv4) mx::quantize_tokens_nvfp4(x, rows, up.K, up.K, xq_, st);
     else mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mx::Product u = one(up, xq_, rows);
-    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    void* h_act = (is_shared && sh_xq_h_) ? sh_xq_h_ : eb_.xq_h;
     u.relu2_act = h_act;
     u.relu2_nvfp4 = down.nv4 != nullptr;
     u.relu2_rows = rows;
@@ -802,12 +804,13 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
 }
 
 void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
+    const bool is_shared = up.rows <= m_.geo().n_ff_exp;
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
         const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
-        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(is_shared ? static_cast<void*>(w_->proj) : eb_.xq_h);
         lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, xq_codes(), xq_scales(rows, (int) up.K),
                 (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
-        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hc = static_cast<uint8_t*>(is_shared ? (sh_xq_h_ ? sh_xq_h_ : eb_.xq_h) : static_cast<void*>(w_->proj));
         uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
         relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
         const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
@@ -816,7 +819,7 @@ void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cu
     }
     plan_rows(rows, st);
     mx::Product u = one(up, xq_, rows);
-    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    void* h_act = (is_shared && sh_xq_h_) ? sh_xq_h_ : eb_.xq_h;
     u.relu2_act = h_act;
     u.relu2_nvfp4 = down.nv4 != nullptr;
     u.relu2_rows = rows;
@@ -830,12 +833,13 @@ void PromptPath::mlp_preq(const Mx8& up, const Mx8& down, int rows, float* y, cu
 }
 
 void PromptPath::mlp_preq_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y, cudaStream_t st) {
+    const bool is_shared = up.rows <= m_.geo().n_ff_exp;
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt) {
         const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
-        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(w_->proj);
+        uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(is_shared ? static_cast<void*>(w_->proj) : eb_.xq_h);
         lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, xq_codes(), xq_scales(rows, (int) up.K),
                 (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
-        uint8_t* hc = static_cast<uint8_t*>(sh_xq_h_ ? sh_xq_h_ : eb_.xq_h);
+        uint8_t* hc = static_cast<uint8_t*>(is_shared ? (sh_xq_h_ ? sh_xq_h_ : eb_.xq_h) : static_cast<void*>(w_->proj));
         uint8_t* hs = hc + (((size_t) rows * (size_t) up.rows + 15) & ~(size_t) 15);
         relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
         const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
@@ -844,7 +848,7 @@ void PromptPath::mlp_preq_bf16(const Mx8& up, const Mx8& down, int rows, uint16_
     }
     plan_rows(rows, st);
     mx::Product u = one(up, xq_, rows);
-    void* h_act = sh_xq_h_ ? sh_xq_h_ : eb_.xq_h;
+    void* h_act = (is_shared && sh_xq_h_) ? sh_xq_h_ : eb_.xq_h;
     u.relu2_act = h_act;
     u.relu2_nvfp4 = down.nv4 != nullptr;
     u.relu2_rows = rows;
@@ -976,7 +980,8 @@ void PromptPath::aux_route_preq_lo(const uint16_t* x_lo, int rows, const uint16_
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
-    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
+    return std::max({mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff),
+                     (size_t) rows * (size_t) g.n_ff * 2});
 }
 
 namespace {

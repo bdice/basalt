@@ -26,8 +26,9 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     const MtpWeights& mt = *m_.mtp();
     const int E = g_.n_embd;
     const bool chunk = &w != &w_;
-    for (int r0 = 0; r0 < rows; r0 += w.R) {
-        const int n = std::min(w.R, rows - r0);
+    const int step = chunk ? std::min(w.R, 4096) : w.R;
+    for (int r0 = 0; r0 < rows; r0 += step) {
+        const int n = std::min(step, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
         else stage(w, next + r0, n, pos0 + r0);
         embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);

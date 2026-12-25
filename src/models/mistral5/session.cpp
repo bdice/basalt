@@ -41,21 +41,51 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                maj == 12 && min == 1;
     }();
+    static const bool compact_sm121 = [] {
+        auto env_on = [](const char* k) {
+            const char* e = std::getenv(k);
+            return !e || e[0] != '0';
+        };
+        if (!env_on("MISTRAL5_PROMPT_BF16_STREAMS") || !env_on("MISTRAL5_PREFILL_BF16_UPD") ||
+            !env_on("MISTRAL5_PREFILL_FUSE") || !env_on("MISTRAL5_SHORTCUT_OVERLAP") ||
+            !env_on("MISTRAL5_ROUTER_BF16_SINGLE") || !env_on("MISTRAL5_PREFILL_LT"))
+            return false;
+        if (const char* e = std::getenv("MISTRAL5_SDSA_MX8_FUSE")) {
+            const int v = std::atoi(e);
+            if (v != 1 && v != 2) return false;
+        }
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
     const bool chunk = R > kRows && !batch;
+    const bool compact = chunk && compact_sm121 && E == 3072;
     w.R = R;
     w.streams = (chunk && bf16_streams_sm121) ? (float*) a((size_t) R * kStreams * E * 2) : f((int64_t) R * kStreams * E);
-    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
+    const size_t mtp_fp32 = (size_t) std::min(R, 4096) * E * 4;
+    const size_t row_bf16 = (size_t) R * E * 2;
+    w.xa = compact ? (float*) a(std::max(row_bf16, mtp_fp32)) : f(R * E);
+    w.xr = compact ? (float*) a(mtp_fp32) : f(R * E);
+    w.xf = f(R * E);
+    w.upd = f(R * E);
+    w.routed = compact ? (float*) a(std::max(row_bf16, (size_t) std::min(R, 512) * E * 4)) : f(R * E);
+    w.hn = f(R * E);
     // In a prompt the routed experts finish before the mixer starts, and the shared MLP
     // follows it on the same stream. A decode window can run the two streams concurrently.
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
-    w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
+    // PromptPath allocates eb_.xq_h separately and uses it for dense MLP h_bf16, so w.proj needs only proj_width(g).
+    w.proj = (float*) a(proj);
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
     w.conv = f(std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0));
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     w.go = f(out), w.gn = f(out);
-    w.xln = f(R * E), w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+    const size_t xln_mx8 = (size_t) R * E + 16 + (size_t) R * (E >> 5) + 128 * (size_t) (E >> 5);
+    w.xln = compact ? (float*) a(std::max(xln_mx8, (size_t) std::min(R, 512) * E * 4)) : f(R * E);
+    w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? w.conv : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
