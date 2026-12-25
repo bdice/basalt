@@ -102,8 +102,10 @@ public:
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve(reqs[i], err)) return {Status::Refused, who + ": " + err};
         for (int i = 1; i < n; ++i) {
+            cudaStream_t s_st = ss[(size_t) i]->batch_stream();
+            if (s_st == st) continue;
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream()) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+            if (cudaStreamSynchronize(s_st) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
         }
         reserve_open = false;
         if (!batch_reserve_end(true, err)) return {Status::Error, who + ": " + err};
