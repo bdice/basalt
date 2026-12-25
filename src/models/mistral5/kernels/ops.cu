@@ -340,13 +340,31 @@ __global__ void gdp_conv_commit_kernel(const ProjT* __restrict__ in, int64_t ld,
     if (c >= cols) return;
     const ProjT* src = in + (size_t) blockIdx.y * in_stride;
     float* st = state + (size_t) blockIdx.y * state_stride;
-    float keep[8];
+    float keep[4];
     const int n = taps - 1;
     for (int i = 0; i < n; ++i) {   // the inputs at rows - n + i (before the call: the state's)
         const int t = rows - n + i;
         keep[i] = t >= 0 ? load_proj_elem(src + (size_t) t * ld + c) : st[(size_t) (n + t) * cols + c];
     }
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
+}
+
+__global__ void gdp_conv_rotate_kernel(float* __restrict__ state, int64_t state_stride, int cols, int head) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    float* st = state + (size_t) blockIdx.y * state_stride;
+    const float s0 = st[(size_t) 0 * cols + c];
+    const float s1 = st[(size_t) 1 * cols + c];
+    const float s2 = st[(size_t) 2 * cols + c];
+    if (head == 1) {
+        st[(size_t) 0 * cols + c] = s1;
+        st[(size_t) 1 * cols + c] = s2;
+        st[(size_t) 2 * cols + c] = s0;
+    } else if (head == 2) {
+        st[(size_t) 0 * cols + c] = s2;
+        st[(size_t) 1 * cols + c] = s0;
+        st[(size_t) 2 * cols + c] = s1;
+    }
 }
 
 // A row's DeltaProduct inputs made ready for the scan, in place: each head's q and each step's k L2-normed (a warp a
@@ -1550,8 +1568,8 @@ __global__ void __launch_bounds__(256, 1) gdp_wy_scan_kernel(
 // Single-launch fused decode/verify GDP megakernel (N==3, conv==4, K==128, V==64): 1 CTA per (head, seg), 512 threads.
 __device__ __forceinline__ void gdp_decode_mega_stage(
     int h, int row0, int rows, int heads, const float* __restrict__ proj, int64_t ld, const float* __restrict__ conv_w,
-    const float* __restrict__ conv_state, const float* __restrict__ ab_in, float* __restrict__ rec_ab, int64_t ld_ab,
-    const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ state,
+    float* __restrict__ conv_state, int conv_head, const float* __restrict__ ab_in, float* __restrict__ rec_ab,
+    int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ state,
     float* __restrict__ state_out, float* __restrict__ rec_conv, float* __restrict__ rec_in,
     const float* __restrict__ norm_w, float eps, float* __restrict__ y_out, Q81* __restrict__ yq) {
     __shared__ float s_qk[4][kGdpK];
@@ -1587,25 +1605,38 @@ __device__ __forceinline__ void gdp_decode_mega_stage(
 
     bk::pdl_wait();
     const float qscale = 1.0f / sqrtf((float) kGdpK);
+    const bool inplace_conv = (rows == 1 && rec_in == nullptr);
+    const int h0 = conv_head;
+    const int h1 = (h0 == 2) ? 0 : (h0 + 1);
+    const int h2 = (h1 == 2) ? 0 : (h1 + 1);
     for (int r = 0; r < rows; ++r) {
         // 1. Conv1d + SiLU for q, k[0..2] (512 threads) and v[0..2] (192 threads), plus decay/betas (4 threads).
         auto conv_at = [&](int c, const float4& wt, float& x_cur) -> float {
-            float x0 = (r >= 3) ? proj[(size_t) (row0 + r - 3) * ld + c] : conv_state[(size_t) r * cols + c];
-            float x1 = (r >= 2) ? proj[(size_t) (row0 + r - 2) * ld + c] : conv_state[(size_t) (r + 1) * cols + c];
-            float x2 = (r >= 1) ? proj[(size_t) (row0 + r - 1) * ld + c] : conv_state[(size_t) (r + 2) * cols + c];
+            float x0, x1, x2;
+            if (inplace_conv) {
+                x0 = conv_state[(size_t) h0 * cols + c];
+                x1 = conv_state[(size_t) h1 * cols + c];
+                x2 = conv_state[(size_t) h2 * cols + c];
+            } else {
+                x0 = (r >= 3) ? proj[(size_t) (row0 + r - 3) * ld + c] : conv_state[(size_t) r * cols + c];
+                x1 = (r >= 2) ? proj[(size_t) (row0 + r - 2) * ld + c] : conv_state[(size_t) (r + 1) * cols + c];
+                x2 = (r >= 1) ? proj[(size_t) (row0 + r - 1) * ld + c] : conv_state[(size_t) (r + 2) * cols + c];
+            }
             x_cur = proj[(size_t) (row0 + r) * ld + c];
             const float acc = wt.x * x0 + wt.y * x1 + wt.z * x2 + wt.w * x_cur;
             return acc / (1.0f + expf(-acc));
         };
         float x_cur_qk = 0.f;
         const float y_qk = conv_at(gcol_qk, wqk, x_cur_qk);
-        if (rec_in) rec_in[(size_t) r * cols + gcol_qk] = x_cur_qk;
+        if (inplace_conv) conv_state[(size_t) h0 * cols + gcol_qk] = x_cur_qk;
+        else if (rec_in) rec_in[(size_t) r * cols + gcol_qk] = x_cur_qk;
         const float ws = warp_sum(y_qk * y_qk);
         if (lane == 0) s_wsum[warp] = ws;
         if (tid < 192) {
             float x_cur_v = 0.f;
             const float y_v = conv_at(gcol_v, wv, x_cur_v);
-            if (rec_in) rec_in[(size_t) r * cols + gcol_v] = x_cur_v;
+            if (inplace_conv) conv_state[(size_t) h0 * cols + gcol_v] = x_cur_v;
+            else if (rec_in) rec_in[(size_t) r * cols + gcol_v] = x_cur_v;
             if (rec_conv) rec_conv[(size_t) r * cols + gcol_v] = y_v;
             s_v[v_j][v_c] = y_v;
         }
@@ -1697,8 +1728,8 @@ __global__ void __launch_bounds__(512) gdp_decode_mega_kernel(
     const float* __restrict__ dt_bias, const float* __restrict__ state, float* __restrict__ state_out,
     float* __restrict__ rec_conv, float* __restrict__ rec_in, const float* __restrict__ norm_w, float eps, int rows,
     int heads, float* __restrict__ y_out, Q81* __restrict__ yq) {
-    gdp_decode_mega_stage(blockIdx.x, 0, rows, heads, proj, ld, conv_w, conv_state, ab_in, rec_ab, ld_ab, a_log, dt_bias,
-                          state, state_out, rec_conv, rec_in, norm_w, eps, y_out, yq);
+    gdp_decode_mega_stage(blockIdx.x, 0, rows, heads, proj, ld, conv_w, const_cast<float*>(conv_state), 0, ab_in, rec_ab,
+                          ld_ab, a_log, dt_bias, state, state_out, rec_conv, rec_in, norm_w, eps, y_out, yq);
 }
 
 __global__ void __launch_bounds__(512) gdp_decode_mega_segs_kernel(
@@ -1706,9 +1737,10 @@ __global__ void __launch_bounds__(512) gdp_decode_mega_segs_kernel(
     int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ norm_w,
     float eps, int heads, float* __restrict__ y_out, Q81* __restrict__ yq, const GdpSeg* __restrict__ segs, GdpOff off) {
     const GdpSeg sg = segs[blockIdx.y];
-    gdp_decode_mega_stage(blockIdx.x, sg.row0, sg.rows, heads, proj, ld, conv_w, sg.conv_state + off.conv_state, ab_in,
-                          sg.rec_ab ? sg.rec_ab + off.ab : nullptr, ld_ab, a_log, dt_bias, sg.state + off.state,
-                          sg.state_win + off.state, sg.rec_conv ? sg.rec_conv + off.rec : nullptr,
+    gdp_decode_mega_stage(blockIdx.x, sg.row0, sg.rows, heads, proj, ld, conv_w, sg.conv_state + off.conv_state,
+                          sg.conv_head, ab_in, sg.rec_ab ? sg.rec_ab + off.ab : nullptr, ld_ab, a_log, dt_bias,
+                          sg.state + off.state, sg.state_win + off.state,
+                          sg.rec_conv ? sg.rec_conv + off.rec : nullptr,
                           sg.rec_in ? sg.rec_in + off.rec : nullptr, norm_w, eps, y_out, yq);
 }
 
@@ -1983,6 +2015,14 @@ void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, int64_t in_stride, flo
     gdp_conv_commit_kernel<uint16_t><<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
         in, ld, in_stride, state, (int64_t) (s.conv - 1) * cols, rows, cols, s.conv);
     check("gdp_conv_commit_bf16");
+}
+
+void gdp_conv_rotate(float* state, int layers, int head, const GdpShape& s, void* stream) {
+    if (head == 0 || layers <= 0 || s.conv != 4) return;
+    const int cols = s.conv_cols();
+    gdp_conv_rotate_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
+        state, (int64_t) (s.conv - 1) * cols, cols, head);
+    check("gdp_conv_rotate");
 }
 
 __global__ void uma_copy_u4_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t n16, size_t tail) {

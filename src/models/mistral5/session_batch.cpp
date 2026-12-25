@@ -176,12 +176,22 @@ void Session::stage_row_kv(int slot, bool mtp) {
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     if (mtp) return;
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+    int total_rows = 0;
+    for (const Seg& sg : segs_) total_rows += sg.rows;
+    const bool mega_inplace = gdp_decode_mega_on() && g_.gdp.n == 3 && g_.gdp.conv == 4 && !prompt_rows(total_rows);
     for (size_t i = 0; i < segs_.size(); ++i) {
-        const Session& t = *segs_[i].s;
-        // Partial-window rollback is impossible when rows == 1, so rec_conv/rec_ab are never read.
-        const bool need_rec = segs_[i].rows > 1;
-        gs[i] = GdpSeg{t.gconv_, t.rec_in_, need_rec ? t.rec_conv_ : nullptr, need_rec ? t.rec_ab_ : nullptr,
-                       t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
+        Session& t = *segs_[i].s;
+        if (segs_[i].rows == 1 && mega_inplace) {
+            // Update gconv_ circular ring in-place inside gdp_decode_mega_segs; settle() advances gconv_head_ with 0 launches.
+            t.gconv_inplace_ = true;
+            gs[i] = GdpSeg{t.gconv_, nullptr, nullptr, nullptr, t.gs_, t.gs_win_, segs_[i].row0, 1, t.gconv_head_};
+        } else {
+            t.normalize_gconv();
+            t.gconv_inplace_ = false;
+            const bool need_rec = segs_[i].rows > 1;
+            gs[i] = GdpSeg{t.gconv_, t.rec_in_, need_rec ? t.rec_conv_ : nullptr, need_rec ? t.rec_ab_ : nullptr,
+                           t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows, 0};
+        }
     }
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
 }

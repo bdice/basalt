@@ -206,6 +206,8 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
                      void* stream);
 void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
                           void* stream);
+/// Rotate a circular 3-tap convolution state (head in {1,2}) back to canonical [0,1,2] order in-place.
+void gdp_conv_rotate(float* state, int layers, int head, const GdpShape& s, void* stream);
 /// Vectorized 1-hop GPU copy for unified-memory hosts (pageableMemoryAccessUsesHostPageTables).
 void uma_copy_bytes(void* dst, const void* src, size_t bytes, void* stream);
 /// The rows' scan inputs made ready in place: in `conv` (gdp_conv's output) each head's q and each step's k L2-normed (a
@@ -252,11 +254,12 @@ void gdp_wy_prefill_bf16(const uint16_t* proj, int64_t ld, const float* conv_w, 
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {
-    const float* conv_state = nullptr;   // the convolution histories
+    float* conv_state = nullptr;         // the convolution histories (updated in-place when rows==1 && rec_in==nullptr)
     float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;   // the window's records
     const float* state = nullptr;        // the kept states
     float* state_win = nullptr;          // the window's final states
     int row0 = 0, rows = 0;
+    int conv_head = 0;                   // circular ring head in {0, 1, 2} for 3-tap history
 };
 struct GdpOff {
     int64_t conv_state = 0, rec = 0, ab = 0, state = 0;

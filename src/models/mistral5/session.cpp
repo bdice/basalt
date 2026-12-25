@@ -393,12 +393,32 @@ int64_t Session::keys_of(int64_t last) const {
     return std::min<int64_t>(k, m_.context());
 }
 
+bool Session::gdp_decode_mega_on() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_GDP_DECODE_MEGA")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
+void Session::normalize_gconv() {
+    if (gconv_head_ == 0) return;
+    gdp_conv_rotate(gconv_, g_.gdp_layers(), gconv_head_, g_.gdp, stream_);
+    gconv_head_ = 0;
+}
+
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
+        gconv_head_ = 0;
+        gconv_inplace_ = false;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;
@@ -438,7 +458,14 @@ bool Session::settle(int64_t pos, std::string& err) {
                 gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
                          gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    if (gconv_inplace_ && n == 1) {
+        gconv_head_ = (uint8_t) ((gconv_head_ + 1) % 3);
+        gconv_inplace_ = false;
+    } else {
+        gconv_inplace_ = false;
+        normalize_gconv();
+        gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    }
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
