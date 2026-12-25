@@ -164,25 +164,6 @@ class PromptText:
         return message
 
 
-class PromptSuffix:
-    """A counted PromptText plus extra generated/injected token ids, avoiding Python BPE re-encoding on continuation."""
-    def __init__(self, base: PromptText, suffix):
-        self.base = base
-        self.suffix: list[int] = list(suffix)
-
-    def __len__(self) -> int:
-        return len(self.base) + len(self.suffix)
-
-    def __add__(self, other) -> "PromptSuffix":
-        return PromptSuffix(self.base, self.suffix + list(other))
-
-    def ids(self) -> list[int]:
-        return self.base.ids() + self.suffix
-
-    def __iter__(self):
-        return iter(self.ids())
-
-
 def tokens_known(prompt) -> bool:
     """False for a text prompt the engine has not counted yet."""
     return not isinstance(prompt, PromptText) or prompt.n is not None

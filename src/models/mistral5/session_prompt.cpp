@@ -154,6 +154,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
+int Session::prefill_window_rows() const { return m_.slots() > 1 ? PromptPath::max_chunk() : 0; }
+
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
