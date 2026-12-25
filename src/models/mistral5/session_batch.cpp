@@ -71,19 +71,23 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 int Session::batch_capacity() const {
     if (m_.slots() <= 1 || !m_.experts()->all_on_card()) return m_.batch_rows();
-    return std::max(m_.batch_rows(), 2048);
+    return std::max(m_.batch_rows(), kGridRows);
 }
 
 int Session::prompt_fold_window() const {
-    static const bool on = [] {
-        if (const char* e = std::getenv("MISTRAL5_BATCH_PROMPT_FOLD")) return e[0] != '0';
+    static const int fw = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_PROMPT_FOLD")) {
+            const int v = std::atoi(e);
+            return v <= 0 ? 1 : (v == 1 ? 256 : v);
+        }
         int d = 0, maj = 0, min = 0;
-        return cudaGetDevice(&d) == cudaSuccess &&
-               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-               maj == 12 && min == 1;
+        const bool is_sm121 = cudaGetDevice(&d) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                              maj == 12 && min == 1;
+        return is_sm121 ? 8192 : 1;
     }();
-    return (on && m_.slots() > 1 && m_.experts()->all_on_card()) ? 256 : 1;
+    return (fw > 1 && m_.slots() > 1 && m_.experts()->all_on_card()) ? fw : 1;
 }
 
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
@@ -215,6 +219,23 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                 const Seg& sg = segs_[(size_t) i];
                 const float* hx = w.hn + (size_t) (sg.row0 + sg.rows - h) * E;
                 mx8(m_.batch().w, m_.head(), hx, h, s->logits_, true);
+            }
+            if (m_.mtp()) {
+                for (int i = 0; i < v.n; ++i) {
+                    Session* s = static_cast<Session*>(v.ss[i]);
+                    const Seg& sg = segs_[(size_t) i];
+                    if (sg.rows <= 0) continue;
+                    const model::DecodeRequest& req = v.reqs[i];
+                    if (sg.pos > 0 && s->mtp_next_ == sg.pos - 1) {
+                        cudaMemcpyAsync(s->ds_.w.hn, s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                        if (!s->mtp_history(s->w_, sg.pos - 1, 1, req.tokens, s->ds_.w.hn, err)) return false;
+                    }
+                    if (sg.rows > 1 && !s->mtp_history(w, sg.pos, sg.rows - 1, req.tokens + 1, w.hn + (size_t) sg.row0 * E, err))
+                        return false;
+                    cudaMemcpyAsync(s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
+                                    cudaMemcpyDeviceToDevice, stream_);
+                    s->mtp_next_ = sg.pos + sg.rows - 1;
+                }
             }
         } catch (const std::exception& e) {
             err = e.what();

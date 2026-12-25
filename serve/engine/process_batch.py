@@ -325,7 +325,7 @@ class EngineBatch:
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
                             if self.waiting == 0 and unread <= 256 and size() <= 512 and self.batch >= 2:
                                 self.slot_cv.wait(timeout=0.004)
-                            more = " more=1" if (self.waiting > 0 and unread <= 256) else ""   # only hold for short batchable prompts
+                            more = " more=1" if (self.waiting > 0 and unread <= 8192) else ""   # co-batch waiting prompts into one 16K PromptPath sweep
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._reset_read()
