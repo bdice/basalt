@@ -59,7 +59,22 @@ void destroy_lt_plans(void* p) {
 
 }  // namespace
 
-static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
+static_assert(PromptPath::kMaxChunk >= kGridRows && PromptPath::kMaxChunk % kGridRows == 0,
+              "kMaxChunk must be a multiple of kGridRows");
+
+int PromptPath::max_chunk() {
+    static const int cap = [] {
+        if (const char* e = std::getenv("MISTRAL5_CHUNK_32K")) return e[0] != '0' ? PromptPath::kMaxChunk : kGridRows;
+        int d = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            maj == 12 && min == 1)
+            return PromptPath::kMaxChunk;
+        return kGridRows;
+    }();
+    return cap;
+}
 
 PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
@@ -260,11 +275,14 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
-    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
-    const int want = (rows > 4096 && m_.experts()->all_on_card())
+    // the buffers' rows: the read's, in steps of kMinChunk, at most max_chunk()
+    const int cap = max_chunk();
+    if (!began_) fit_ = cap;   // a fresh read tries the widest buffers again
+    const int want = (rows > kGridRows && m_.experts()->all_on_card())
         ? fit_
-        : std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+        : (rows > 4096 && m_.experts()->all_on_card())
+            ? std::min(fit_, kGridRows)
+            : std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (cached_small_ && !began_ && want <= rows_ && !staging_ && m_.experts()->all_on_card()) {
         began_ = true;
@@ -430,7 +448,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
-    if (!staging_ && m_.experts()->all_on_card()) {
+    if (!staging_ && m_.experts()->all_on_card() && rows_ <= kGridRows) {
         size_t free_b = 0, total_b = 0;
         if (rows_ <= kMinChunk ||
             (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= 8ull * (1ull << 30))) {

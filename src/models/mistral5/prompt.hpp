@@ -51,9 +51,10 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 class PromptPath {
 public:
-    static constexpr int kMaxChunk = 16384;
+    static constexpr int kMaxChunk = 32768;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static int max_chunk();
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();

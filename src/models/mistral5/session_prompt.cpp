@@ -201,11 +201,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // short tail that waits for a whole sweep of the staging
         const int left = r.n_tokens - t0;
         // Keep a short final read on the same window kernels as a single-chunk pass.
-        const int tail = left % PromptPath::kMaxChunk;
+        const int mc = PromptPath::max_chunk();
+        const int tail = left % mc;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
-        const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        const int chunks = (bulk + mc - 1) / mc;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
-        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
+        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * mc);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
@@ -240,11 +241,12 @@ model::Result Session::prompt_logprobs(const int32_t* tokens, int n, std::vector
     bool windows = false;
     for (int t0 = 0; t0 < score_n;) {
         const int left = score_n - t0;
-        const int tail = left % PromptPath::kMaxChunk;
+        const int mc = PromptPath::max_chunk();
+        const int tail = left % mc;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
-        const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        const int chunks = (bulk + mc - 1) / mc;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
-        int step = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
+        int step = std::min(bulk, (chunks + passes_left - 1) / passes_left * mc);
         if (t0 > 0 && !settle(t0, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(tokens + t0, nullptr, step, t0, windows, err, tokens + t0 + 1, out.data() + t0))
             return {model::Status::Error, "mistral5: " + err};
@@ -325,7 +327,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     bool windows = false;
     for (int t0 = 0; t0 < n_rows;) {
-        int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
+        int n = std::min(PromptPath::max_chunk(), n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
             return {model::Status::Error, "mistral5: " + err};

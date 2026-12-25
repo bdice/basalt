@@ -33,12 +33,20 @@ template <class A>
 void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    static const bool bf16_streams_sm121 = [] {
+        if (const char* e = std::getenv("MISTRAL5_PROMPT_BF16_STREAMS")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    const bool chunk = R > kRows && !batch;
     w.R = R;
-    w.streams = f((int64_t) R * kStreams * E);
+    w.streams = (chunk && bf16_streams_sm121) ? (float*) a((size_t) R * kStreams * E * 2) : f((int64_t) R * kStreams * E);
     w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
     // In a prompt the routed experts finish before the mixer starts, and the shared MLP
     // follows it on the same stream. A decode window can run the two streams concurrently.
-    const bool chunk = R > kRows && !batch;
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
     w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
     // A block uses either DeltaProduct or sparse attention.
@@ -57,13 +65,14 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.lat_xq = a(q8_bytes(RW, E));
     w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
-    w.exq = a(q8_bytes(R, g.n_latent));
-    w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
-    w.ex_wt_ptr = (unsigned long long*) a((size_t) P * 8);
-    w.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
+    const int64_t PE = chunk ? (int64_t) RW * g.n_used : P;   // PromptPath uses eb_* and xq_lat_, not decode w.ex_*
+    w.exq = a(q8_bytes(chunk ? RW : R, g.n_latent));
+    w.ex_ptr = (unsigned long long*) a((size_t) PE * 8);
+    w.ex_wt_ptr = (unsigned long long*) a((size_t) PE * 8);
+    w.ex_start = (int32_t*) a((size_t) (PE + 2) * 4);
     w.ex_ng = (int32_t*) a(4);
-    w.ex_dst = (int32_t*) a((size_t) P * 4);
-    w.ex_tok = (int32_t*) a((size_t) P * 4);
+    w.ex_dst = (int32_t*) a((size_t) PE * 4);
+    w.ex_tok = (int32_t*) a((size_t) PE * 4);
     const int64_t zs_cap = std::min<int64_t>(RW * g.n_used, g.n_expert);
     w.ex_act_ids = (uint16_t*) a((size_t) zs_cap * (size_t) g.n_ff_exp * sizeof(uint16_t));
     w.ex_act_cnt = (int32_t*) a((size_t) zs_cap * sizeof(int32_t));
@@ -72,7 +81,19 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         bk::native_expert_gateless(L, g.clamp);
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
-    w.ex_rows = f(P * g.n_latent);
+    static const bool ex_rows_bf16 = [] {
+        if (const char* e = std::getenv("MISTRAL5_EX_ROWS_BF16")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    // On SM121 prompt chunks (>512 rows), experts_bf16 writes BF16 (2 B/elem); retain FP32 room for <=512-row reads.
+    const size_t ex_rows_bytes = (chunk && ex_rows_bf16)
+        ? std::max<size_t>((size_t) P * g.n_latent * 2, (size_t) 512 * g.n_used * g.n_latent * 4)
+        : (size_t) P * g.n_latent * 4;
+    w.ex_rows = (float*) a(ex_rows_bytes);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
