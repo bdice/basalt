@@ -111,13 +111,19 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
         bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
-        moe_route(w, mt.moe, w.xr, rows, false);
+        const bool fused_moe = mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card();
+        if (!fused_moe) moe_route(w, mt.moe, w.xr, rows, false);
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
         {
             const bk::PdlScope pdl(true, true);
-            decode_own(w, mt.moe, rows);
+            if (fused_moe) {
+                moe_route(w, mt.moe, w.xr, rows, false);
+                decode_own_fused(w, mt.moe, rows, w.routed);
+            } else {
+                decode_own(w, mt.moe, rows);
+            }
         }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
@@ -127,7 +133,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, rows, w.upd);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, rows, false, w.routed);
+        if (!fused_moe) moe_finish(w, mt.moe, rows, false, w.routed);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
@@ -293,10 +299,17 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
         // the shared expert (as a window's blocks)
+        const bool fused_moe = mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card();
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        if (fused_moe) {
+            const bk::PdlScope pdl(true, true);
+            moe_route(w, mt.moe, w.xr, 1, false);
+            decode_own_fused(w, mt.moe, 1, w.routed);
+        } else {
+            moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -305,7 +318,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, 1, false, w.routed);
+        if (!fused_moe) moe_finish(w, mt.moe, 1, false, w.routed);
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
