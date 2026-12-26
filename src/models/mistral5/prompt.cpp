@@ -656,10 +656,19 @@ void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, co
         cublasLtMatmulPreferenceCreate(&pref);
         const size_t ws_b = kBlasWorkspace;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
-        cublasLtMatmulHeuristicResult_t res{};
+        static const bool sm121_lt_tune = [] {
+            if (const char* e = std::getenv("MISTRAL5_PREFILL_LT_TUNE")) return e[0] != '0';
+            int dev = 0, maj = 0, min = 0;
+            return cudaGetDevice(&dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        cublasLtMatmulHeuristicResult_t res[8]{};
         int nres = 0;
+        const int want = sm121_lt_tune && !nv4 && N >= 4096 ? 8 : 1;
         const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, local.desc, local.lA, local.lB, local.lC, local.lC,
-                                                                 pref, 1, &res, &nres);
+                                                                 pref, want, res, &nres);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs != CUBLAS_STATUS_SUCCESS || nres == 0) {
             cublasLtMatrixLayoutDestroy(local.lA);
@@ -668,7 +677,30 @@ void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, co
             cublasLtMatmulDescDestroy(local.desc);
             throw std::runtime_error("mistral5 prompt lt_gemm: heuristic failed (" + std::to_string((int) hs) + ")");
         }
-        local.algo = res.algo;
+        int pick = 0;
+        if (sm121_lt_tune && !nv4 && N >= 4096 && nres > 1) {
+            // On GB10 SM121 (48 SMs), cuBLASLt's heuristic #0 selects slower tile=24/23 configs for large-N MXFP8
+            // GEMMs: prefer id=70 tile=20 (sk=1) for K<=4096 when N is 128-aligned or M>=4096, and id=67 tile=20 for
+            // K>4096 (mlp.dn). Avoid id=67 tile=24 cust=30 on K<=4096 unaligned-N shapes.
+            const bool want_id70 = (K <= 4096) && ((N & 127) == 0 || M >= 4096);
+            const bool want_id67_t20 = (K > 4096);
+            for (int i = 0; i < nres; ++i) {
+                int id = 0, tile = 0, sk = 1;
+                size_t sz = 0;
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sz);
+                if (want_id70 && id == 70 && tile == 20 && sk == 1) {
+                    pick = i;
+                    break;
+                }
+                if (want_id67_t20 && id == 67 && tile == 20 && sk == 1) {
+                    pick = i;
+                    break;
+                }
+            }
+        }
+        local.algo = res[pick].algo;
         if (cache) plan = &cache->emplace(key, local).first->second;
         else plan = &local;
     } else {
