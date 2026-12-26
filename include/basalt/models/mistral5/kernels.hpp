@@ -263,6 +263,7 @@ struct GdpSeg {
     float* state_win = nullptr;          // the window's final states
     int row0 = 0, rows = 0;
     int conv_head = 0;                   // circular ring head in {0, 1, 2} for 3-tap history
+    int pend_rows = 0;                   // deferred accepted rows in rec_conv/rec_ab to replay before new rows
 };
 struct GdpOff {
     int64_t conv_state = 0, rec = 0, ab = 0, state = 0;

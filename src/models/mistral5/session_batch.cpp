@@ -65,8 +65,6 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     if (!prompt_end(err)) return false;
     stale_ = true;   // until the window is in (batch_end)
     if (!settle(r.pos, err)) return false;
-    flush_gdp();
-    last_win_deferred_ = false;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     return true;
 }
@@ -118,6 +116,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         any_head_ = false;
         for (int i = 0; i < v.n; ++i) {
             Session* s = static_cast<Session*>(v.ss[i]);
+            s->flush_gdp();
+            s->last_win_deferred_ = false;
             const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
             const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
             segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
@@ -185,18 +185,22 @@ void Session::stage_row_kv(int slot, bool mtp) {
     int total_rows = 0;
     for (const Seg& sg : segs_) total_rows += sg.rows;
     const bool mega_inplace = gdp_decode_mega_on() && g_.gdp.n == 3 && g_.gdp.conv == 4 && !prompt_rows(total_rows);
+    const bool defer_on = mega_inplace && gdp_defer_on();
     for (size_t i = 0; i < segs_.size(); ++i) {
         Session& t = *segs_[i].s;
+        if (!defer_on || t.gdp_pend_ + segs_[i].rows > kRows) t.flush_gdp();
         if (segs_[i].rows == 1 && mega_inplace) {
             // Update gconv_ circular ring in-place inside gdp_decode_mega_segs; settle() advances gconv_head_ with 0 launches.
             t.gconv_inplace_ = true;
-            gs[i] = GdpSeg{t.gconv_, nullptr, nullptr, nullptr, t.gs_, t.gs_win_, segs_[i].row0, 1, t.gconv_head_};
+            const bool need_rec = t.gdp_pend_ > 0;
+            gs[i] = GdpSeg{t.gconv_, nullptr, need_rec ? t.rec_conv_ : nullptr, need_rec ? t.rec_ab_ : nullptr,
+                           t.gs_, t.gs_win_, segs_[i].row0, 1, t.gconv_head_, t.gdp_pend_};
         } else {
             t.normalize_gconv();
             t.gconv_inplace_ = false;
-            const bool need_rec = segs_[i].rows > 1;
+            const bool need_rec = segs_[i].rows > 1 || t.gdp_pend_ > 0;
             gs[i] = GdpSeg{t.gconv_, t.rec_in_, need_rec ? t.rec_conv_ : nullptr, need_rec ? t.rec_ab_ : nullptr,
-                           t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows, 0};
+                           t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows, 0, t.gdp_pend_};
         }
     }
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
@@ -268,6 +272,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
         win_pos_ = r.pos + r.n_tokens;
         win_rows_ = 0;   // already committed directly to gs_/gconv_/caches_ by PromptPath
         win_row0_ = 0;
+        last_win_deferred_ = false;
         win_tok_.clear();
         lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
         const int h = v.head[i];
@@ -287,6 +292,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     win_pos_ = r.pos;
     win_rows_ = sg.rows;
     win_row0_ = sg.row0;
+    last_win_deferred_ = gdp_defer_on() && g_.gdp.n == 3 && g_.gdp.conv == 4;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];
