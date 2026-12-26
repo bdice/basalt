@@ -330,16 +330,25 @@ struct SdsaCache {
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
+/// One group of up to 4 consecutive rows from the same session for batched multi-segment idx_scores.
+struct IdxGroup {
+    const uint8_t* idx = nullptr;
+    int32_t row0 = 0;
+    int32_t nrows = 0;
+};
+
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// With `row_kv` (device [rows]), row r writes to `row_kv[r]` (c's format and stride) instead of `c.kv`.
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              uint8_t* const* row_kv = nullptr);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
 /// [rows][heads][kIdxDim] (the codes' values), and the head weights qw[r][h] = kw[r][kIdxDim + h] * scale(r, h) *
-/// head_scale. kw rows `ld_kw` apart.
+/// head_scale. kw rows `ld_kw` apart. With `row_idx` (device [rows]), row r writes to `row_idx[r]` instead of `c.idx`.
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream);
+                 void* stream, uint8_t* const* row_idx = nullptr);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 /// Pack strided indexer keys `c.idx[0..n_keys-1]` (stride cs) into contiguous 144B-strided [n_keys][144] buffer
@@ -347,6 +356,9 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 void idx_pack_keys(const SdsaCache& c, const int32_t* pos_last, int64_t max_keys, uint8_t* dst, void* stream);
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream);
+/// Batched multi-segment idx_scores: `n_groups` groups (each <= 4 consecutive rows from the same session) in one launch.
+void idx_scores_groups(const float* qf, const float* qw, const int32_t* pos, int heads, int top_k, const SdsaCache& c,
+                       const IdxGroup* groups, int n_groups, int64_t max_keys, float* scores, int64_t ld, void* stream);
 void idx_scores_f16(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                     int64_t max_keys, uint16_t* scores, int64_t ld, void* stream);
 void idx_scores_u8(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

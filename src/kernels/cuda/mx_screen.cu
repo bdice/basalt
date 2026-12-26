@@ -111,7 +111,150 @@ void check(const char* what) {
     }
 }
 
+template <int N_IN, bool MAPPED, int NCOLS>
+__global__ void __launch_bounds__(128) mx_screen_score_multi_kernel(const uint4* __restrict__ wq,
+                                                                    const uint32_t* __restrict__ sc,
+                                                                    const px::X81* __restrict__ x, int n_rows,
+                                                                    int n_tiles, const int32_t* __restrict__ map,
+                                                                    float2* __restrict__ cand,
+                                                                    float2* __restrict__ part) {
+    constexpr int kNw4 = px::nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
+    static_assert(N_IN % 256 == 0 && NB <= 128 && NCOLS >= 1 && NCOLS <= 4);
+    __shared__ int xi[NCOLS][N_IN / 4];
+    __shared__ float xs[NCOLS][NB], xdd[NCOLS][NB];
+    __shared__ float red[NCOLS][4][32];
+    const int tile = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+    uint4 w[NW];
+    uint32_t s[NW];
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {   // constant weights: read once across all NCOLS before pdl_wait()
+        w[j] = __ldcs(wq + base + (size_t) j * 32);
+        s[j] = __ldcs(sc + base + (size_t) j * 32);
+    }
+    const int row = tile * 32 + lane;
+    const int32_t id = (MAPPED && warp < NCOLS && row < n_rows) ? __ldg(map + row) : 0;
+    pdl_wait();
+#pragma unroll
+    for (int col = 0; col < NCOLS; ++col) {
+        const px::X81* xc = x + (size_t) col * NB;
+        for (int i = tid; i < N_IN / 4; i += 128) xi[col][i] = reinterpret_cast<const int*>(xc[i / 8].qs)[i % 8];
+        if (tid < NB) {
+            const int* q = reinterpret_cast<const int*>(xc[tid].qs);
+            int sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sum = DP4A(0x01010101, q[i], sum);
+            const float d8 = __low2float(xc[tid].ds);
+            xdd[col][tid] = d8;
+            xs[col][tid] = d8 * (float) sum;
+        }
+    }
+    __syncthreads();
+    float acc[NCOLS] = {};
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        const int w4 = warp * NW + j;
+        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int g = 2 * w4 + h;
+            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
+#pragma unroll
+            for (int col = 0; col < NCOLS; ++col) {
+                int P = 0;
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const uint32_t v = ww[2 * h + c];
+                    const int4 x0 = *reinterpret_cast<const int4*>(&xi[col][g * 8 + c * 4]);
+                    P = DP4A((int) (v & 0x03030303u), x0.x, P);
+                    P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
+                    P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
+                    P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+                }
+                acc[col] += sg * (xdd[col][g] * (float) P - 1.5f * xs[col][g]);
+            }
+        }
+    }
+#pragma unroll
+    for (int col = 0; col < NCOLS; ++col) red[col][warp][lane] = acc[col];
+    __syncthreads();
+    if (warp >= NCOLS) return;
+    const int col = warp;
+    float v = red[col][0][lane] + red[col][1][lane] + red[col][2][lane] + red[col][3][lane];
+    if (row >= n_rows || id < 0) v = __int_as_float(0xff800000);
+    float m = v;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float e = v > __int_as_float(0xff800000) ? __expf(v - m) : 0.0f;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+    if (lane == 0) part[(size_t) col * n_tiles + tile] = make_float2(m, e);
+    for (int k = 0; k < px::kPer; ++k) {
+        float bv = v;
+        int bi = lane;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) cand[((size_t) col * n_tiles + tile) * px::kPer + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+        if (lane == bi) v = __int_as_float(0xff800000);
+    }
+}
+
+template <bool MAPPED>
+__global__ void __launch_bounds__(512) mx_screen_collect_multi_kernel(int n_tiles, const float2* __restrict__ cand,
+                                                                      const int32_t* __restrict__ map,
+                                                                      int* __restrict__ list, float* __restrict__ lp,
+                                                                      int* __restrict__ count, float* __restrict__ prob,
+                                                                      int32_t* __restrict__ out_id) {
+    __shared__ px::Final f;
+    pdl_wait();
+    const int c = (int) blockIdx.x, tid = (int) threadIdx.x;
+    if (tid == 0) f.cnt = 0;
+    const int n = px::collect<MAPPED, true>(f, n_tiles, map, cand + (size_t) c * n_tiles * px::kPer, out_id + c, prob + c);
+    if (tid < kCap) {
+        list[(size_t) c * kCap + tid] = n == 0 ? 0 : f.list[tid < n ? tid : 0];
+        lp[(size_t) c * kCap + tid] = tid < n ? f.lp[tid] : 0.0f;
+    }
+    if (tid == 0) count[c] = n;
+    pdl_launch_dependents();
+}
+
+template <bool MAPPED>
+__global__ void __launch_bounds__(32) mx_screen_pick_multi_kernel(int n_tiles, const float2* __restrict__ part,
+                                                                  const int32_t* __restrict__ map,
+                                                                  const int* __restrict__ list,
+                                                                  const float* __restrict__ lp,
+                                                                  const float* __restrict__ ex,
+                                                                  const int* __restrict__ count,
+                                                                  float* __restrict__ prob,
+                                                                  int32_t* __restrict__ out_id,
+                                                                  float* __restrict__ out_prob,
+                                                                  float* __restrict__ out_logprob) {
+    __shared__ px::Final f;
+    pdl_wait();
+    const int c = (int) blockIdx.x, lane = (int) threadIdx.x;
+    const int n = count[c];
+    for (int i = lane; i < n; i += 32) {
+        f.list[i] = list[(size_t) c * kCap + i];
+        f.lp[i] = lp[(size_t) c * kCap + i];
+        f.ex[i] = ex[(size_t) c * kCap + i];
+    }
+    __syncwarp();
+    if (n > 0) px::pick<MAPPED, true>(f, n, n_tiles, map, part + (size_t) c * n_tiles, out_id + c, prob + c);
+    __syncwarp();
+    if (lane == 0 && out_prob) out_prob[c] = prob[c];
+    if (lane == 0 && out_logprob) out_logprob[c] = logf(prob[c]);
+    pdl_launch_dependents();
+}
+
 size_t picked_at(int64_t n_rows) { return (px::scratch_bytes(n_rows) + 255) / 256 * 256; }
+size_t multi_picked_at(int64_t n_rows, int ncols) {
+    return ((size_t) ncols * px::scratch_bytes(n_rows) + 255) / 256 * 256;
+}
 
 }  // namespace
 
@@ -120,6 +263,13 @@ bool mx_screen_supported(int n_in) noexcept { return n_in == 3072 || n_in == 204
 size_t mx_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_in); }
 
 size_t mx_screen_scratch_bytes(int64_t n_rows) { return picked_at(n_rows) + sizeof(Picked); }
+
+size_t mx_screen_multi_scratch_bytes(int64_t n_rows, int ncols) {
+    if (ncols <= 1) return mx_screen_scratch_bytes(n_rows);
+    const size_t c = (size_t) ncols;
+    const size_t arrays = c * kCap * (sizeof(int) + 2 * sizeof(float)) + c * (sizeof(int) + sizeof(float));
+    return multi_picked_at(n_rows, ncols) + ((arrays + 255) & ~(size_t) 255);
+}
 
 namespace {
 void pack(const void* head_mxfp8, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen, cudaStream_t s) {
@@ -184,6 +334,72 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
     }
 #undef MX_TOP1
     check("mx_screen_top1");
+}
+
+namespace {
+template <int N_IN, bool MAPPED, int NCOLS>
+void launch_top1_multi(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in,
+                       int64_t n_rows, const int32_t* map, void* scratch, int32_t* out_id, float* out_prob,
+                       float* out_logprob, cudaStream_t s) {
+    const int tiles = (int) px::tiles(n_rows);
+    float2* cand = (float2*) scratch;
+    float2* part = cand + (size_t) NCOLS * tiles * px::kPer;
+    char* p = (char*) scratch + multi_picked_at(n_rows, NCOLS);
+    int* list = (int*) p;
+    p += (size_t) NCOLS * kCap * sizeof(int);
+    float* lp = (float*) p;
+    p += (size_t) NCOLS * kCap * sizeof(float);
+    float* ex = (float*) p;
+    p += (size_t) NCOLS * kCap * sizeof(float);
+    int* count = (int*) p;
+    p += (size_t) NCOLS * sizeof(int);
+    float* prob = (float*) p;
+    launch_pdl(mx_screen_score_multi_kernel<N_IN, MAPPED, NCOLS>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc,
+               (const px::X81*) x_q8_1, (int) n_rows, tiles, map, cand, part);
+    launch_pdl(mx_screen_collect_multi_kernel<MAPPED>, dim3((unsigned) NCOLS), dim3(512), 0, s, tiles,
+               (const float2*) cand, map, list, lp, count, prob, out_id);
+    native_mxfp8_mmvq_rows(head, x_q8_1, n_in, list, count, kCap, NCOLS, ex, s);
+    launch_pdl(mx_screen_pick_multi_kernel<MAPPED>, dim3((unsigned) NCOLS), dim3(32), 0, s, tiles,
+               (const float2*) part, map, list, lp, ex, count, prob, out_id, out_prob, out_logprob);
+}
+}  // namespace
+
+void mx_screen_top1_multi(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                          int ncols, const int32_t* map, void* scratch, int32_t* out_id, float* out_prob,
+                          float* out_logprob, void* stream) {
+    if (ncols <= 0) return;
+    if (ncols == 1) {
+        mx_screen_top1(screen, head_mxfp8, x_q8_1, n_in, n_rows, map, scratch, out_id, out_prob, out_logprob, stream);
+        return;
+    }
+    check_width(n_in, "mx_screen_top1_multi");
+    if (ncols > 4) {
+        basalt::log::error("basalt", "mx_screen_top1_multi: ncols=%d exceeds 4", ncols);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+#define MX_TOP1_M(N, M, C) \
+    launch_top1_multi<N, M, C>(wq, sc, head_mxfp8, x_q8_1, n_in, n_rows, map, scratch, out_id, out_prob, out_logprob, s)
+#define MX_TOP1_MC(N, M)                 \
+    do {                                 \
+        if (ncols == 2) MX_TOP1_M(N, M, 2);      \
+        else if (ncols == 3) MX_TOP1_M(N, M, 3); \
+        else MX_TOP1_M(N, M, 4);                 \
+    } while (0)
+    if (map) {
+        if (n_in == 2048) MX_TOP1_MC(2048, true);
+        else if (n_in == 3072) MX_TOP1_MC(3072, true);
+        else MX_TOP1_MC(4096, true);
+    } else {
+        if (n_in == 2048) MX_TOP1_MC(2048, false);
+        else if (n_in == 3072) MX_TOP1_MC(3072, false);
+        else MX_TOP1_MC(4096, false);
+    }
+#undef MX_TOP1_MC
+#undef MX_TOP1_M
+    check("mx_screen_top1_multi");
 }
 
 }  // namespace basalt::kernels

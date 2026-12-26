@@ -120,6 +120,7 @@ struct BatchScratch {
     struct {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
+        void* screen = nullptr;
     } dr;
     struct History {
         struct Item {
@@ -132,8 +133,12 @@ struct BatchScratch {
         std::vector<Item> items;
     } hist;
     cudaEvent_t stage_ev[kStage] = {};
-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    uint8_t** row_kv = nullptr;           // device [sparse attention layers + the MTP block][kBatchCap]: each row's KV cache
+    uint8_t** row_kv_h = nullptr;         // pinned [kStage][...]: its staging
+    uint8_t** row_idx = nullptr;          // device [sparse attention layers + the MTP block][kBatchCap]: each row's indexer cache
+    uint8_t** row_idx_h = nullptr;        // pinned [kStage][...]
+    IdxGroup* idx_grp = nullptr;          // device [sparse attention layers + the MTP block][kBatchCap]: <=4-row same-session groups
+    IdxGroup* idx_grp_h = nullptr;        // pinned [kStage][...]
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
@@ -375,6 +380,7 @@ private:
     bool batch_prompt_ = false;              // batched short prompts running on PromptPath (> batch_rows())
     bool batch_capture_ok_ = false;          // true on uniform 1-row batch steps safe for CUDA graph capture
     int batch_draw_mode_ = 0;                // 0=per-slot, 1=wide shared, 2=all-greedy, 3=narrow sorted
+    int batch_idx_groups_ = 0;               // number of IdxGroup entries staged by stage_row_kv for current segs_
     uint8_t gconv_head_ = 0;                 // circular ring head in {0,1,2} for 3-tap gconv_ history
     bool gconv_inplace_ = false;             // last rows==1 mega step updated gconv_ in-place (skip gdp_conv_commit)
     void normalize_gconv();

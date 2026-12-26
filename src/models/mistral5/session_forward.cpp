@@ -152,6 +152,17 @@ bool prefill_fuse_enabled() {
     }();
     return on;
 }
+bool batch_idx_fuse_on() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_IDX_FUSE")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
 }  // namespace
 
 void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool out_bf16) {
@@ -410,9 +421,18 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
     };
-    if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
-    else
+    if (segs_.empty() || state == -1) {
+        keys_of_rows(c, 0, rows);
+    } else if (!batch_prompt_ && batch_idx_fuse_on() && m_.batch().row_kv && m_.batch().row_idx) {
+        const SdsaCache& c0 = seg_cache(segs_[0], state);
+        const size_t layer_off = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
+        kv_store(w.proj + kv_off, w.proj + kv_off + g_.head_dim, ld, pos, rows, c0, stream_,
+                 m_.batch().row_kv + layer_off);
+        idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c0, w.qf, w.qw,
+                    stream_, m_.batch().row_idx + layer_off);
+    } else {
         for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
+    }
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
@@ -548,20 +568,36 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     } else if (batch_prompt_) {
         for (const Seg& sg : segs_) attend(seg_cache(sg, state), sg.row0, sg.rows, sg.keys);
     } else {
-        // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
-        // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
-        int64_t most = 1;
+        // Batched multi-segment SDSA: run idx_scores_groups + idx_topk once across all segments when w.scores fits,
+        // then one attention launch over every row via row_kv.
+        int64_t most = 1, actual_max_pos = 0;
         for (const Seg& sg : segs_) {
-            const SdsaCache& sc = seg_cache(sg, state);
-            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
-                       sc, sg.keys, w.scores, sg.keys, stream_);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
-                     stream_);
             most = std::max(most, sg.keys);
+            actual_max_pos = std::max(actual_max_pos, sg.pos + sg.rows - 1);
         }
+        const int64_t kb = (state != kMtpState && !batch_captured())
+                               ? std::min<int64_t>(most, std::max<int64_t>(1, (actual_max_pos + 1 + 63) & ~63LL))
+                               : most;
         const SdsaCache& c0 = seg_cache(segs_[0], state);
-        sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
-                         m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        const size_t layer_off = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
+        if (batch_idx_fuse_on() && batch_idx_groups_ > 0 && m_.batch().idx_grp &&
+            (int64_t) rows * kb <= w.score_cap) {
+            if (kb > g_.top_k) {
+                idx_scores_groups(w.qf, w.qw, pos, H, g_.top_k, c0, m_.batch().idx_grp + layer_off, batch_idx_groups_,
+                                  kb, w.scores, kb, stream_);
+                idx_topk(w.scores, kb, pos, rows, g_.top_k, kb, w.sel, w.top_scr, stream_);
+            }
+        } else {
+            for (const Seg& sg : segs_) {
+                const SdsaCache& sc = seg_cache(sg, state);
+                idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
+                           sc, sg.keys, w.scores, sg.keys, stream_);
+                idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
+                         stream_);
+            }
+        }
+        sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, kb, w.attn_scr, w.xq, stream_,
+                         const_cast<const uint8_t* const*>(m_.batch().row_kv + layer_off));
     }
     if (att_mx8) {
         if (out_bf16) prompt_->mx8_preq_bf16(s.out, rows, reinterpret_cast<uint16_t*>(out), stream_);

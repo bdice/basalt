@@ -84,10 +84,12 @@ bool Session::history_flush(std::string& err) {
         sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true, false, kMtpState);
     } catch (const std::exception& e) {
         segs_.clear();
+        batch_idx_groups_ = 0;
         err = e.what();
         return false;
     }
     segs_.clear();
+    batch_idx_groups_ = 0;
     q.items.clear(), q.tok.clear(), q.pos.clear();
     q.rows = 0;
     return check(err);
@@ -139,6 +141,22 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
         const Mx8& head = m_.draft_head();
+        float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
+        static const bool screen_multi = [] {
+            if (const char* e = std::getenv("MISTRAL5_DRAFT_SCREEN_MULTI")) return e[0] != '0';
+            int dev = 0, maj = 0, min = 0;
+            return cudaGetDevice(&dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        if (screen_multi && rows >= 1 && rows <= 4 && m_.head_screen() && m_.draft_map() && b.dr.screen &&
+            bk::mx_screen_supported(E)) {
+            bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
+            bk::mx_screen_top1_multi(m_.head_screen(), head.w, w.xq, E, head.rows, rows, m_.draft_map(), b.dr.screen,
+                                     pick, lp, nullptr, stream_);
+            continue;
+        }
         static const bool vhead_draft = [] {
             const char* e = std::getenv("MISTRAL5_VHEAD_DRAFT");
             return !e || e[0] != '0';
@@ -150,7 +168,6 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         } else {
             mx8(w, head, w.hn, rows, b.logits);
         }
-        float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
         if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
@@ -247,7 +264,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         for (int j = 0; j < kMaxDrafts; ++j) b.dr.io_h[(size_t) j * S + r] = (int32_t) (pos[i] - 1 + j);
         b.dr.io_h[(size_t) kMaxDrafts * S + r] = anchors[i];
         cudaMemcpyAsync(b.dr.hin + r * (size_t) g_.n_embd, on[r]->h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-        const int64_t sg_keys = on[r]->keys_of(pos[i] + most - 2);
+        const int64_t sg_keys = std::min<int64_t>(m_.context(), std::max<int64_t>(1, ((pos[i] + most - 1 + 63) & ~63LL)));
         most_keys = std::max(most_keys, sg_keys);
         segs_.push_back({on[r], (int) r, 1, pos[i], sg_keys});
     }
@@ -256,6 +273,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     std::string err;
     const auto fail = [&](const std::string& e) {
         segs_.clear();
+        batch_idx_groups_ = 0;
         for (Session* s : on) s->ds_.pending = 0;
         return model::Result{model::Status::Error, "mistral5: the drafter: " + e};
     };
@@ -272,6 +290,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         return fail(e.what());
     }
     segs_.clear();
+    batch_idx_groups_ = 0;
     for (int r = 0; r < rows; ++r) {   // each slot's picks and their log probabilities, read by its draft_end
         Drafts& d = on[(size_t) r]->ds_;
         cudaMemcpy2DAsync(d.io_h + kMaxDrafts + 1, 4, b.dr.io + (size_t) (kMaxDrafts + 1) * S + r, (size_t) S * 4, 4,

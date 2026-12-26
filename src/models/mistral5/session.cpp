@@ -326,12 +326,16 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
     b.dr.hin = f(rows * E), b.dr.cat = f(rows * 2 * E), b.dr.x = f(rows * E), b.dr.res = f(rows * E);
     b.dr.lp = f((int64_t) kMaxDrafts * rows * bk::kLogprobStride);
     b.dr.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(rows, g.n_vocab));
+    b.dr.screen = a(bk::mx_screen_multi_scratch_bytes(g.n_vocab, 4));
 }
 
 // The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
-    b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    const size_t n = (size_t) (g.sdsa_layers() + 1) * kBatchCap;
+    b.row_kv = (uint8_t**) a(n * sizeof(void*));
+    b.row_idx = (uint8_t**) a(n * sizeof(void*));
+    b.idx_grp = (IdxGroup*) a(n * sizeof(IdxGroup));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
@@ -367,6 +371,8 @@ BatchScratch::~BatchScratch() {
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (row_idx_h) cudaFreeHost(row_idx_h);
+    if (idx_grp_h) cudaFreeHost(idx_grp_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
 }
@@ -409,6 +415,18 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.row_idx_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
+        cudaSuccess) {
+        b.row_idx_h = nullptr;
+        err = "cannot pin the batch's indexer row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.idx_grp_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(IdxGroup), cudaHostAllocDefault) !=
+        cudaSuccess) {
+        b.idx_grp_h = nullptr;
+        err = "cannot pin the batch's indexer group tables";
         return false;
     }
     if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
@@ -522,6 +540,19 @@ bool Session::init(std::string& err) {
 }
 
 int64_t Session::keys_of(int64_t last) const {
+    static const int64_t step = [] {
+        if (const char* e = std::getenv("MISTRAL5_KEYS_STEP")) return (int64_t) std::atoi(e);
+        int d = 0, maj = 0, min = 0;
+        const bool is_sm121 = cudaGetDevice(&d) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                              maj == 12 && min == 1;
+        return is_sm121 ? (int64_t) 4096 : (int64_t) 0;
+    }();
+    if (step >= 1024 && last + 1 > 4096) {
+        const int64_t k = ((last + step) / step) * step;
+        return std::min<int64_t>(k, m_.context());
+    }
     int64_t k = 1024;
     while (k < last + 1) k <<= 1;
     return std::min<int64_t>(k, m_.context());
