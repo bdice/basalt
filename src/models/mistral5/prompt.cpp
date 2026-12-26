@@ -448,10 +448,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
-    if (!staging_ && m_.experts()->all_on_card() && rows_ <= kGridRows) {
+    if (!staging_ && m_.experts()->all_on_card() && rows_ <= kMaxChunk) {
         size_t free_b = 0, total_b = 0;
+        const size_t min_free = rows_ <= kGridRows ? (8ull << 30) : (16ull << 30);
         if (rows_ <= kMinChunk ||
-            (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= 8ull * (1ull << 30))) {
+            (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= min_free)) {
             cached_small_ = true;
             return true;
         }

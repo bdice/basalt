@@ -1409,6 +1409,7 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_prep_kernel(
         const int r = i / 6, u = i - r * 6;
         *reinterpret_cast<uint4*>(Md + r * kWyChunkM + u * 8) = *reinterpret_cast<const uint4*>(&sm.s_M16[r][u * 8]);
     }
+    bk::pdl_launch_dependents();
 }
 
 struct alignas(16) GdpWyScanBuf {
@@ -1434,7 +1435,6 @@ __global__ void __launch_bounds__(256, 1) gdp_wy_scan_kernel(
     const __half* __restrict__ K_in, const __half* __restrict__ V_in, const __half* __restrict__ M16_in,
     const __half* __restrict__ Q_in, const __half* __restrict__ P_in, const float* __restrict__ SC_in,
     float* __restrict__ ssm_state, float* __restrict__ out, int rows, int n_chunks, int heads) {
-    bk::pdl_wait();
     extern __shared__ __align__(16) uint8_t smem_raw[];
     GdpWyScanSmem& sm = *reinterpret_cast<GdpWyScanSmem*>(smem_raw);
     const int v_blk = blockIdx.x, head = blockIdx.y, v0 = v_blk * 32;
@@ -1442,17 +1442,21 @@ __global__ void __launch_bounds__(256, 1) gdp_wy_scan_kernel(
     const int k_w0 = warp * 16;
     const size_t s_head_base = (size_t) head * kGdpV * kGdpK;
 
+    // Preload ssm_state before pdl_wait() via 8-byte streaming loads to overlap with wy_prep tail.
     float S_reg[2][2][4];
 #pragma unroll
     for (int vh = 0; vh < 2; ++vh)
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int kc = k_w0 + nt * 8 + tig * 2, vr = v0 + vh * 16 + group;
-            S_reg[vh][nt][0] = ssm_state[s_head_base + (size_t) vr * kGdpK + kc + 0];
-            S_reg[vh][nt][1] = ssm_state[s_head_base + (size_t) vr * kGdpK + kc + 1];
-            S_reg[vh][nt][2] = ssm_state[s_head_base + (size_t) (vr + 8) * kGdpK + kc + 0];
-            S_reg[vh][nt][3] = ssm_state[s_head_base + (size_t) (vr + 8) * kGdpK + kc + 1];
+            const float2 a0 = __ldcs(reinterpret_cast<const float2*>(ssm_state + s_head_base + (size_t) vr * kGdpK + kc));
+            const float2 a1 = __ldcs(reinterpret_cast<const float2*>(ssm_state + s_head_base + (size_t) (vr + 8) * kGdpK + kc));
+            S_reg[vh][nt][0] = a0.x;
+            S_reg[vh][nt][1] = a0.y;
+            S_reg[vh][nt][2] = a1.x;
+            S_reg[vh][nt][3] = a1.y;
         }
+    bk::pdl_wait();
 
     auto issue_chunk = [&](int c, int slot) {
         GdpWyScanBuf& bf = sm.buf[slot];
@@ -1621,11 +1625,12 @@ __global__ void __launch_bounds__(256, 1) gdp_wy_scan_kernel(
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int kc = k_w0 + nt * 8 + tig * 2, vr = v0 + vh * 16 + group;
-            ssm_state[s_head_base + (size_t) vr * kGdpK + kc + 0] = S_reg[vh][nt][0];
-            ssm_state[s_head_base + (size_t) vr * kGdpK + kc + 1] = S_reg[vh][nt][1];
-            ssm_state[s_head_base + (size_t) (vr + 8) * kGdpK + kc + 0] = S_reg[vh][nt][2];
-            ssm_state[s_head_base + (size_t) (vr + 8) * kGdpK + kc + 1] = S_reg[vh][nt][3];
+            __stcs(reinterpret_cast<float2*>(ssm_state + s_head_base + (size_t) vr * kGdpK + kc),
+                   make_float2(S_reg[vh][nt][0], S_reg[vh][nt][1]));
+            __stcs(reinterpret_cast<float2*>(ssm_state + s_head_base + (size_t) (vr + 8) * kGdpK + kc),
+                   make_float2(S_reg[vh][nt][2], S_reg[vh][nt][3]));
         }
+    bk::pdl_launch_dependents();
 }
 
 // Single-launch fused decode/verify GDP megakernel (N==3, conv==4, K==128, V==64): 1 CTA per (head, seg), 512 threads.
@@ -2261,8 +2266,13 @@ void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, int64_t in_stride, flo
                           void* stream) {
     if (rows <= 0 || layers <= 0) return;
     const int cols = s.conv_cols();
-    gdp_conv_commit_kernel<uint16_t><<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
-        in, ld, in_stride, state, (int64_t) (s.conv - 1) * cols, rows, cols, s.conv);
+    const dim3 grid((unsigned) ((cols + 255) / 256), (unsigned) layers);
+    if (s.conv == 4)
+        bk::launch_pdl(gdp_conv_commit_t4_kernel<uint16_t>, grid, dim3(256), 0, (cudaStream_t) stream,
+                       in, ld, in_stride, state, (int64_t) 3 * cols, rows, cols);
+    else
+        gdp_conv_commit_kernel<uint16_t><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            in, ld, in_stride, state, (int64_t) (s.conv - 1) * cols, rows, cols, s.conv);
     check("gdp_conv_commit_bf16");
 }
 
@@ -3040,8 +3050,8 @@ void quantize_f32_to_mxfp8_lt(const float* x, int rows, int K, uint8_t* codes, u
 void relu2_bf16_to_mxfp8_lt(const uint16_t* x, int rows, int K, float cap, uint8_t* codes, uint8_t* scales, void* stream) {
     if (rows <= 0 || K <= 0 || K % 128 != 0) return;
     const int64_t blocks = (int64_t) rows * (K >> 5);
-    relu2_bf16_to_mxfp8_lt_kernel<<<(unsigned) ((blocks + 15) / 16), 256, 0, (cudaStream_t) stream>>>(
-        x, rows, K, cap, 1.0f / cap, codes, scales);
+    bk::launch_pdl(relu2_bf16_to_mxfp8_lt_kernel, dim3((unsigned) ((blocks + 15) / 16)), dim3(256), 0,
+                   (cudaStream_t) stream, x, rows, K, cap, 1.0f / cap, codes, scales);
     check("relu2_bf16_to_mxfp8_lt");
 }
 

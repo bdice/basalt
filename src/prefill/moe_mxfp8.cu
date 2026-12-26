@@ -304,12 +304,18 @@ __global__ void quantize_nvfp4_kernel(const float* __restrict__ x, int64_t rows,
     if (t == 0) scales[r * nblks + blk] = sb;
 }
 
-__device__ __forceinline__ uint8_t ue8m0_to_ue4m3_boost6(uint8_t sb) {
-    const int e = (int) sb - 114;
-    const uint32_t hi = (uint32_t) min(e, 15) << 3;
-    const uint32_t d = (uint32_t) (114 - (int) sb);
-    const uint32_t lo = d < 3u ? (4u >> d) : 0u;
-    return (uint8_t) (e >= 1 ? hi : lo);
+__device__ __forceinline__ unsigned ue8m0x4_to_ue4m3_boost6_pack(unsigned v) {
+    // Branchless hardware FP8 E4M3x2 conversion matching ue8m0_to_ue4m3_boost6 bit-for-bit across all 256 inputs
+    // after 0xFF -> 0 masking (v = v & ~__vcmpeq4(v, 0xffffffffu)).
+    const uint32_t s0 = min(v & 0xFFu, 129u) + 6u;
+    const uint32_t s1 = min((v >> 8) & 0xFFu, 129u) + 6u;
+    const uint32_t s2 = min((v >> 16) & 0xFFu, 129u) + 6u;
+    const uint32_t s3 = min((v >> 24) & 0xFFu, 129u) + 6u;
+    const uint16_t lo = __nv_cvt_float2_to_fp8x2(
+        make_float2(__uint_as_float(s0 << 23), __uint_as_float(s1 << 23)), __NV_SATFINITE, __NV_E4M3);
+    const uint16_t hi = __nv_cvt_float2_to_fp8x2(
+        make_float2(__uint_as_float(s2 << 23), __uint_as_float(s3 << 23)), __NV_SATFINITE, __NV_E4M3);
+    return (unsigned) lo | ((unsigned) hi << 16);
 }
 
 __global__ void quantize_nvfp4_split_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
@@ -1019,33 +1025,43 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_w4a4_kernel(const GemmArgs a
                 unsigned sfb[4];
                 const uint8_t* bp[4];
                 int pad[4];
+                if constexpr (NeuronMajor && ActNvfp4) {
+                    // All 4 tig lanes share the same 4 scale rows (r=0..3); load+convert 1 row per tig and shuffle.
+                    const int sr_mine = warp_n * 32 + tig * 8 + group;
+                    const uint8_t* scales = bs + 8192 + sr_mine;
+                    unsigned v = scales[0] | (unsigned) scales[128] << 8 | (unsigned) scales[256] << 16 |
+                                 (unsigned) scales[384] << 24;
+                    v = v & ~__vcmpeq4(v, 0xffffffffu);
+                    const unsigned sfb_mine = ue8m0x4_to_ue4m3_boost6_pack(v);
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const int sr = warp_n * 32 + r * 8 + group;
-                    unsigned v;
-                    if constexpr (NeuronMajor) {
-                        const uint8_t* scales = bs + 8192 + sr;
-                        v = scales[0] | (unsigned) scales[128] << 8 | (unsigned) scales[256] << 16 |
-                            (unsigned) scales[384] << 24;
+                    for (int r = 0; r < 4; ++r) {
+                        const int sr = warp_n * 32 + r * 8 + group;
                         bp[r] = bs + warp_n * 16 + (sr & 15) + tig * 256;
                         pad[r] = 0;
-                    } else {
-                        pad[r] = (b_pad0[r] + (kt << 2)) & 15;   // 68 % 16 == 4
-                        const uint8_t* row_p = bs + sr * kB4RowStride;
-                        const uint8_t* p = row_p + pad[r];
-                        bp[r] = row_p;
-                        v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
-                            (unsigned) p[3 * kB4Block] << 24;
+                        sfb[r] = __shfl_sync(0xffffffffu, sfb_mine, (lane & ~3) + r);
                     }
-                    v = v & ~__vcmpeq4(v, 0xffffffffu);
-                    if constexpr (ActNvfp4) {
-                        const uint32_t u0 = (v & 0xFFu) ? ue8m0_to_ue4m3_boost6((uint8_t) (v & 0xFFu)) : 0u;
-                        const uint32_t u1 = ((v >> 8) & 0xFFu) ? ue8m0_to_ue4m3_boost6((uint8_t) ((v >> 8) & 0xFFu)) : 0u;
-                        const uint32_t u2 = ((v >> 16) & 0xFFu) ? ue8m0_to_ue4m3_boost6((uint8_t) ((v >> 16) & 0xFFu)) : 0u;
-                        const uint32_t u3 = ((v >> 24) & 0xFFu) ? ue8m0_to_ue4m3_boost6((uint8_t) ((v >> 24) & 0xFFu)) : 0u;
-                        sfb[r] = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24);
-                    } else {
-                        sfb[r] = v;
+                } else {
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int sr = warp_n * 32 + r * 8 + group;
+                        unsigned v;
+                        if constexpr (NeuronMajor) {
+                            const uint8_t* scales = bs + 8192 + sr;
+                            v = scales[0] | (unsigned) scales[128] << 8 | (unsigned) scales[256] << 16 |
+                                (unsigned) scales[384] << 24;
+                            bp[r] = bs + warp_n * 16 + (sr & 15) + tig * 256;
+                            pad[r] = 0;
+                        } else {
+                            pad[r] = (b_pad0[r] + (kt << 2)) & 15;   // 68 % 16 == 4
+                            const uint8_t* row_p = bs + sr * kB4RowStride;
+                            const uint8_t* p = row_p + pad[r];
+                            bp[r] = row_p;
+                            v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
+                                (unsigned) p[3 * kB4Block] << 24;
+                        }
+                        v = v & ~__vcmpeq4(v, 0xffffffffu);
+                        if constexpr (ActNvfp4) sfb[r] = ue8m0x4_to_ue4m3_boost6_pack(v);
+                        else sfb[r] = v;
                     }
                 }
 
