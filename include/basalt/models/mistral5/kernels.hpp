@@ -280,6 +280,13 @@ void gdp_decode_mega(const float* proj, int64_t ld, const float* conv_w, const f
                      float* rec_ab, int64_t ld_ab, const float* a_log, const float* dt_bias, const float* state,
                      float* state_out, float* rec_conv, float* rec_in, const float* norm_w, float eps, int rows,
                      const GdpShape& s, float* y, void* yq, void* stream);
+/// Deferred-rollback variant of gdp_decode_mega: selects (state, state_out) from d_meta[1] (parity) and replays
+/// d_meta[0] pending accepted rows from (rec_conv, rec_ab) in registers before advancing `rows` new rows.
+void gdp_decode_mega_deferred(const float* proj, int64_t ld, const float* conv_w, const float* conv_state,
+                              const float* ab_in, float* rec_ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                              float* gs_buf0, float* gs_buf1, const int32_t* d_meta, float* rec_conv, float* rec_in,
+                              const float* norm_w, float eps, int rows, const GdpShape& s, float* y, void* yq,
+                              void* stream);
 void gdp_decode_mega_segs(const float* proj, int64_t ld, const float* conv_w, const float* ab_in, int64_t ld_ab,
                           const float* a_log, const float* dt_bias, const float* norm_w, float eps, const GdpShape& s,
                           float* y, void* yq, const GdpSeg* segs, int nseg, GdpOff off, void* stream);

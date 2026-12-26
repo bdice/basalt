@@ -132,7 +132,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
-    w.io = (int32_t*) a((size_t) 2 * R * 4);
+    w.io = (int32_t*) a((size_t) (2 * R + 4) * 4);
 }
 
 // A session's per-position cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
@@ -407,17 +407,19 @@ bool Session::init(std::string& err) {
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
         lay_draft_own(ds_, b);
     }
-    gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
+    gs_ = o.gs, gs_win_ = o.gs_win, gs_buf0_ = o.gs, gs_buf1_ = o.gs_win;
+    gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    const size_t io_ints = (size_t) (2 * kRows + 4);
+    if (cudaHostAlloc(&h, (size_t) kStage * io_ints * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
-    pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    pick_h_ = io_h_ + (size_t) kStage * io_ints;
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
@@ -463,6 +465,32 @@ void Session::normalize_gconv() {
     gconv_head_ = 0;
 }
 
+bool Session::gdp_defer_on() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_DEFER_GDP")) return e[0] != '0';
+        const char* sw = std::getenv("MISTRAL5_STATE_SWAP");
+        if (sw && sw[0] == '0') return false;
+        int d = 0, maj = 0, min = 0;
+        return gdp_decode_mega_on() &&
+               cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
+void Session::flush_gdp() {
+    if (gdp_pend_ <= 0) return;
+    const bk::PdlScope pdl(true, true);
+    const GdpShape& gs = g_.gdp;
+    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
+    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+    gdp_scan_layers(rec_conv_, (int64_t) kRows * cc, rec_ab_, abw, (int64_t) kRows * abw, gs_, sf, g_.gdp_layers(),
+                    gdp_pend_, gs, stream_);
+    gdp_pend_ = 0;
+}
+
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
@@ -471,6 +499,8 @@ bool Session::settle(int64_t pos, std::string& err) {
         mtp_next_ = 0;
         gconv_head_ = 0;
         gconv_inplace_ = false;
+        gdp_pend_ = 0;
+        last_win_deferred_ = false;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;
@@ -505,10 +535,15 @@ bool Session::settle(int64_t pos, std::string& err) {
         } else {
             cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
         }
+        gdp_pend_ = 0;
+    } else if (last_win_deferred_ && gdp_defer_on() && gs.n == 3 && gs.conv == 4) {
+        gdp_pend_ += n;
+        if (gdp_pend_ > kRows - 6) flush_gdp();
     } else {
         gdp_scan_layers(rec_conv_, (int64_t) kRows * cc, rec_ab_, abw, (int64_t) kRows * abw, gs_, sf, g_.gdp_layers(), n, gs,
                         stream_);
     }
+    last_win_deferred_ = false;
     if (gconv_inplace_ && n == 1) {
         gconv_head_ = (uint8_t) ((gconv_head_ + 1) % 3);
         gconv_inplace_ = false;

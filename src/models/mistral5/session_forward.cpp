@@ -25,12 +25,15 @@ namespace bk = basalt::kernels;
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
-    int32_t* io = io_h_ + (size_t) slot * 2 * kRows;
+    const size_t io_ints = (size_t) (2 * kRows + 4);
+    int32_t* io = io_h_ + (size_t) slot * io_ints;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens ? tokens[i] : 0;
         io[w.R + i] = (int32_t) (pos0 + i);
     }
-    cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    io[2 * w.R + 0] = gdp_pend_;
+    io[2 * w.R + 1] = (int32_t) gs_parity_;
+    cudaMemcpyAsync(w.io, io, (size_t) (2 * w.R + 2) * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
@@ -49,6 +52,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                       bool use_vhead) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
+    const bool defer_ok = gdp_defer_on() && g_.gdp.n == 3 && g_.gdp.conv == 4 && !embeds && !prompt_rows(rows);
+    if (!defer_ok || gdp_pend_ + rows > kRows) flush_gdp();
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
@@ -59,8 +64,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, use_vhead);
         } else {
-            const uint64_t key = ((uint64_t) gs_parity_ << 57) | ((use_vhead ? 1ull : 0ull) << 56) | ((uint64_t) keys << 17) |
-                                 ((uint64_t) ex->all_on_card() << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = (defer_ok ? 0ull : ((uint64_t) gs_parity_ << 57)) | ((use_vhead ? 1ull : 0ull) << 56) |
+                                 ((uint64_t) keys << 17) | ((uint64_t) ex->all_on_card() << 16) |
+                                 ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
@@ -97,6 +103,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     win_pos_ = pos0;
     win_rows_ = rows;
     win_row0_ = 0;
+    last_win_deferred_ = defer_ok;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
     return ok && check(err) && !ex->failed(err);
@@ -181,7 +188,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     else if (preq) prompt_->mx8_preq(b.gdp.in, rows, w.proj, stream_);
     else mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
-    float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
+    const bool solo_defer = window && !batch && gdp_defer_on() && s.n == 3 && s.conv == 4 && !prompt_rows(rows);
+    float* ab = (window && !batch && !solo_defer) ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     static const bool use_wy = [] {
         if (const char* e = std::getenv("MISTRAL5_GDP_WY")) return e[0] != '0';
         int d = 0, maj = 0, min = 0;
@@ -203,6 +211,16 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                                  (int64_t) b.state * kRows * abw, (int64_t) b.state * (int64_t) sf};
                 gdp_decode_mega_segs(w.proj, P, b.gdp.conv, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, b.gdp.norm,
                                      g_.rms_eps, s, nullptr, w.xq, m_.batch().gseg, (int) segs_.size(), off, stream_);
+            } else if (solo_defer) {
+                normalize_gconv();
+                gconv_inplace_ = false;
+                float* in = rec_in_ + (size_t) b.state * kRows * cc;
+                float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
+                float* rab = rec_ab_ + (size_t) b.state * kRows * abw;
+                gdp_decode_mega_deferred(w.proj, P, b.gdp.conv, cst, ab, rab, abw, b.gdp.a_log, b.gdp.dt_bias,
+                                         gs_buf0_ + (size_t) b.state * sf, gs_buf1_ + (size_t) b.state * sf,
+                                         w.io + 2 * w.R, conv, in, b.gdp.norm, g_.rms_eps, rows, s, nullptr, w.xq,
+                                         stream_);
             } else {
                 normalize_gconv();
                 gconv_inplace_ = false;

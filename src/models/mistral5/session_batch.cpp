@@ -65,6 +65,8 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     if (!prompt_end(err)) return false;
     stale_ = true;   // until the window is in (batch_end)
     if (!settle(r.pos, err)) return false;
+    flush_gdp();
+    last_win_deferred_ = false;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     return true;
 }

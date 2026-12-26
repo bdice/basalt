@@ -334,9 +334,12 @@ private:
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
+    float *gs_buf0_ = nullptr, *gs_buf1_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
     uint8_t gs_parity_ = 0;
+    int gdp_pend_ = 0;
+    bool last_win_deferred_ = false;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
@@ -373,7 +376,9 @@ private:
     uint8_t gconv_head_ = 0;                 // circular ring head in {0,1,2} for 3-tap gconv_ history
     bool gconv_inplace_ = false;             // last rows==1 mega step updated gconv_ in-place (skip gdp_conv_commit)
     void normalize_gconv();
+    void flush_gdp();
     static bool gdp_decode_mega_on();
+    static bool gdp_defer_on();
 };
 
 }  // namespace basalt::models::mistral5

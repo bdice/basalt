@@ -1795,6 +1795,187 @@ __global__ void __launch_bounds__(512) gdp_decode_mega_kernel(
                           ld_ab, a_log, dt_bias, state, state_out, rec_conv, rec_in, norm_w, eps, y_out, yq);
 }
 
+__global__ void __launch_bounds__(512) gdp_decode_mega_deferred_kernel(
+    const float* __restrict__ proj, int64_t ld, const float* __restrict__ conv_w, const float* __restrict__ conv_state,
+    const float* __restrict__ ab_in, float* __restrict__ rec_ab, int64_t ld_ab, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, float* __restrict__ gs_buf0, float* __restrict__ gs_buf1,
+    const int32_t* __restrict__ d_meta, float* __restrict__ rec_conv, float* __restrict__ rec_in,
+    const float* __restrict__ norm_w, float eps, int rows, int heads, float* __restrict__ y_out, Q81* __restrict__ yq) {
+    const int h = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int qc = heads * kGdpK, kc = heads * 3 * kGdpK;
+    const int cols = qc + kc + heads * 3 * kGdpV;
+
+    __shared__ float s_qk[4][kGdpK];
+    __shared__ float s_v[3][kGdpV];
+    __shared__ float s_ab[4];
+    __shared__ float s_wsum[16];
+    __shared__ float s_o[kGdpV];
+    __shared__ float s_norm[kGdpV];
+
+    const int qk_grp = tid >> 7, qk_c = tid & 127;
+    const int gcol_qk = (qk_grp == 0) ? (h * kGdpK + qk_c) : (qc + (h * 3 + (qk_grp - 1)) * kGdpK + qk_c);
+    const int v_j = tid >> 6, v_c = tid & 63;
+    const int gcol_v = qc + kc + (h * 3 + v_j) * kGdpV + v_c;
+
+    const int pend = d_meta[0];
+    const int parity = d_meta[1];
+    const float* state = parity ? gs_buf1 : gs_buf0;
+    float* state_out = parity ? gs_buf0 : gs_buf1;
+
+    // Preload state, norm weights, conv taps, and a_log/dt_bias before pdl_wait().
+    float s[4][4];
+    const size_t h_base = (size_t) h * kGdpV * kGdpK;
+#pragma unroll
+    for (int vi = 0; vi < 4; ++vi) {
+        const float* srow = state + h_base + (size_t) (warp * 4 + vi) * kGdpK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[vi][i] = __ldcs(&srow[lane + 32 * i]);
+    }
+    if (tid < kGdpV) s_norm[tid] = __ldg(&norm_w[h * kGdpV + tid]);
+    const float4 wqk = __ldg(reinterpret_cast<const float4*>(conv_w + (size_t) gcol_qk * 4));
+    const float4 wv = (tid < 192) ? __ldg(reinterpret_cast<const float4*>(conv_w + (size_t) gcol_v * 4))
+                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float al_h = (tid == 0) ? __ldg(&a_log[h]) : 0.f;
+    const float dt_h = (tid == 0) ? __ldg(&dt_bias[h]) : 0.f;
+
+    bk::pdl_wait();
+    // Phase 0: replay any deferred accepted rows from previous partial-accept rounds directly in registers (0 ULP vs gdp_scan_layers).
+    for (int pr = 0; pr < pend; ++pr) {
+        const float* cr = rec_conv + (size_t) pr * cols;
+        const float* abr = rec_ab + (size_t) pr * ld_ab;
+        const float decay = __ldg(&abr[h]);
+        float kr[3][4];
+        float b[3];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            b[j] = __ldg(&abr[heads + h * 3 + j]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kr[j][i] = __ldg(&cr[qc + ((size_t) h * 3 + j) * kGdpK + lane + 32 * i]);
+        }
+#pragma unroll
+        for (int vi = 0; vi < 4; ++vi) {
+            const int v_idx = warp * 4 + vi;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[vi][i] *= decay;
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const float vj = __ldg(&cr[qc + kc + ((size_t) h * 3 + j) * kGdpV + v_idx]);
+                float sk = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sk += s[vi][i] * kr[j][i];
+                sk = warp_sum(sk);
+                const float d = b[j] * (vj - sk);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[vi][i] += d * kr[j][i];
+            }
+        }
+    }
+
+    const float qscale = 1.0f / sqrtf((float) kGdpK);
+    for (int r = 0; r < rows; ++r) {
+        const int rec_r = pend + r;
+        auto conv_at = [&](int c, const float4& wt, float& x_cur) -> float {
+            const float x0 = (r >= 3) ? proj[(size_t) (r - 3) * ld + c] : conv_state[(size_t) r * cols + c];
+            const float x1 = (r >= 2) ? proj[(size_t) (r - 2) * ld + c] : conv_state[(size_t) (r + 1) * cols + c];
+            const float x2 = (r >= 1) ? proj[(size_t) (r - 1) * ld + c] : conv_state[(size_t) (r + 2) * cols + c];
+            x_cur = proj[(size_t) r * ld + c];
+            const float acc = wt.x * x0 + wt.y * x1 + wt.z * x2 + wt.w * x_cur;
+            return acc / (1.0f + expf(-acc));
+        };
+        float x_cur_qk = 0.f;
+        const float y_qk = conv_at(gcol_qk, wqk, x_cur_qk);
+        if (rec_in) rec_in[(size_t) r * cols + gcol_qk] = x_cur_qk;
+        const float ws = warp_sum(y_qk * y_qk);
+        if (lane == 0) s_wsum[warp] = ws;
+        if (tid < 192) {
+            float x_cur_v = 0.f;
+            const float y_v = conv_at(gcol_v, wv, x_cur_v);
+            if (rec_in) rec_in[(size_t) r * cols + gcol_v] = x_cur_v;
+            if (rec_conv) rec_conv[(size_t) rec_r * cols + gcol_v] = y_v;
+            s_v[v_j][v_c] = y_v;
+        }
+        if (tid < 4) {
+            const float* abi = ab_in + (size_t) r * ld_ab;
+            const float val = (tid == 0) ? expf(-expf(al_h) * softplusf(abi[h] + dt_h))
+                                         : 1.0f / (1.0f + expf(-abi[heads + h * 3 + (tid - 1)]));
+            s_ab[tid] = val;
+            if (rec_ab) {
+                float* abr = rec_ab + (size_t) rec_r * ld_ab;
+                if (tid == 0) abr[h] = val;
+                else abr[heads + h * 3 + (tid - 1)] = val;
+            }
+        }
+        __syncthreads();
+        const float ss = s_wsum[qk_grp * 4 + 0] + s_wsum[qk_grp * 4 + 1] + s_wsum[qk_grp * 4 + 2] + s_wsum[qk_grp * 4 + 3];
+        const float y_norm = y_qk * (1.0f / sqrtf(ss + 1e-6f));
+        s_qk[qk_grp][qk_c] = y_norm;
+        if (rec_conv && qk_grp != 0) rec_conv[(size_t) rec_r * cols + gcol_qk] = y_norm;
+        __syncthreads();
+
+        float qr[4], kr[3][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            qr[i] = s_qk[0][lane + 32 * i];
+            kr[0][i] = s_qk[1][lane + 32 * i];
+            kr[1][i] = s_qk[2][lane + 32 * i];
+            kr[2][i] = s_qk[3][lane + 32 * i];
+        }
+        const float decay = s_ab[0], b0 = s_ab[1], b1 = s_ab[2], b2 = s_ab[3];
+        const float betas[3] = {b0, b1, b2};
+#pragma unroll
+        for (int vi = 0; vi < 4; ++vi) {
+            const int v_idx = warp * 4 + vi;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[vi][i] *= decay;
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                float sk = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sk += s[vi][i] * kr[j][i];
+                sk = warp_sum(sk);
+                const float d = betas[j] * (s_v[j][v_idx] - sk);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[vi][i] += d * kr[j][i];
+            }
+            float o = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) o += s[vi][i] * qr[i];
+            o = warp_sum(o);
+            if (lane == 0) s_o[v_idx] = o * qscale;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            const float* gr = proj + (size_t) r * ld + cols + (size_t) h * kGdpV;
+            float t[2], ss_o = 0.f;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float g = gr[lane + 32 * i];
+                t[i] = s_o[lane + 32 * i] * (g / (1.0f + expf(-g)));
+                ss_o += t[i] * t[i];
+            }
+            const float inv = 1.0f / sqrtf(warp_sum(ss_o) / (float) kGdpV + eps);
+            const size_t base_out = ((size_t) r * heads + h) * kGdpV;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float val = t[i] * inv * s_norm[lane + 32 * i];
+                if (y_out) y_out[base_out + lane + 32 * i] = val;
+                if (yq) q8_1_put(val, yq, (int64_t) base_out + lane + 32 * i);
+            }
+        }
+        if (r + 1 < rows) __syncthreads();
+    }
+
+#pragma unroll
+    for (int vi = 0; vi < 4; ++vi) {
+        float* orow = state_out + h_base + (size_t) (warp * 4 + vi) * kGdpK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) __stcs(&orow[lane + 32 * i], s[vi][i]);
+    }
+}
+
 __global__ void __launch_bounds__(512) gdp_decode_mega_segs_kernel(
     const float* __restrict__ proj, int64_t ld, const float* __restrict__ conv_w, const float* __restrict__ ab_in,
     int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ norm_w,
@@ -2414,6 +2595,18 @@ void gdp_decode_mega(const float* proj, int64_t ld, const float* conv_w, const f
                    conv_w, conv_state, ab_in, rec_ab, ld_ab, a_log, dt_bias, state, state_out, rec_conv, rec_in,
                    norm_w, eps, rows, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_decode_mega");
+}
+
+void gdp_decode_mega_deferred(const float* proj, int64_t ld, const float* conv_w, const float* conv_state,
+                              const float* ab_in, float* rec_ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                              float* gs_buf0, float* gs_buf1, const int32_t* d_meta, float* rec_conv, float* rec_in,
+                              const float* norm_w, float eps, int rows, const GdpShape& s, float* y, void* yq,
+                              void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(gdp_decode_mega_deferred_kernel, dim3((unsigned) s.heads), dim3(512), 0, (cudaStream_t) stream, proj,
+                   ld, conv_w, conv_state, ab_in, rec_ab, ld_ab, a_log, dt_bias, gs_buf0, gs_buf1, d_meta, rec_conv,
+                   rec_in, norm_w, eps, rows, s.heads, y, static_cast<Q81*>(yq));
+    check("gdp_decode_mega_deferred");
 }
 
 void gdp_decode_mega_segs(const float* proj, int64_t ld, const float* conv_w, const float* ab_in, int64_t ld_ab,

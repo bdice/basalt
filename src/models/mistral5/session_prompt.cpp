@@ -192,6 +192,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     } stop_scope{stop_};
     stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
+    flush_gdp();
+    last_win_deferred_ = false;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
@@ -325,6 +327,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     std::string err;
     stale_ = true;
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+    flush_gdp();
+    last_win_deferred_ = false;
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
     bool windows = false;
