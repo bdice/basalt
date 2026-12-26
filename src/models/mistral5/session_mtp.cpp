@@ -208,7 +208,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         model::Result bad;
         for (int i = 0; i < count; ++i) {
             Session* s = static_cast<Session*>(peers[i]);
-            int k = n[i];
+            int k = std::min(n[i], 3);
             if (count == 2 && batch_spec_cap2 > 0) k = std::min(k, std::max(0, batch_spec_cap2 - 1));
             else if (count >= 5 && batch_spec_cap5 > 0) k = std::min(k, std::max(0, batch_spec_cap5 - 1));
             else if (count >= 3 && batch_spec_cap > 0) k = std::min(k, std::max(0, batch_spec_cap - 1));
@@ -286,55 +286,58 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
 // `n` drafts in a chain (launches only): step j at position io[j] embeds token io[kMaxDrafts + j] beside the state (the
 // model's at the anchor's row before for the first step, the block's own after), runs the block and draws its pick
 // greedily with its log probability.
-void Session::draft_chain(int n, int64_t keys) {
+void Session::draft_step(int j, int64_t keys) {
     const MtpWeights& mt = *m_.mtp();
     Work& w = ds_.w;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
-    for (int j = 0; j < n; ++j) {
-        const int32_t* pos = ds_.io + j;
-        const int32_t* tok = ds_.io + kMaxDrafts + j;
-        embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
-        mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
-        mx8(w, mt.eh, ds_.cat, 1, ds_.x);
-        bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
-        // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
-        // the shared expert (as a window's blocks)
-        const bool fused_moe = mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card();
-        cudaEventRecord(fork_ev_, stream_);
-        cudaStreamWaitEvent(side_, fork_ev_, 0);
-        std::swap(stream_, side_);
-        if (fused_moe) {
-            const bk::PdlScope pdl(true, true);
-            moe_route(w, mt.moe, w.xr, 1, false);
-            decode_own_fused(w, mt.moe, 1, w.routed);
-        } else {
-            moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
-        }
-        std::swap(stream_, side_);
-        cudaEventRecord(join_ev_, side_);
-        bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
-        sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
-        add(ds_.x, w.upd, ds_.res, E, stream_);
-        bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
-        shared_expert(w, mt.moe, w.xf, 1, w.upd);
-        cudaStreamWaitEvent(stream_, join_ev_, 0);
-        if (!fused_moe) moe_finish(w, mt.moe, 1, false, w.routed);
-        add(w.routed, w.upd, w.upd, E, stream_);
-        add(w.upd, ds_.res, w.upd, E, stream_);
-        bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
-        // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
-        // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
-        const Mx8& head = m_.draft_head();
-        float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
-        bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
-        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
-                           m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+    const int32_t* pos = ds_.io + j;
+    const int32_t* tok = ds_.io + kMaxDrafts + j;
+    embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
+    mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
+    mx8(w, mt.eh, ds_.cat, 1, ds_.x);
+    bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
+    // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
+    // the shared expert (as a window's blocks)
+    const bool fused_moe = mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card();
+    cudaEventRecord(fork_ev_, stream_);
+    cudaStreamWaitEvent(side_, fork_ev_, 0);
+    std::swap(stream_, side_);
+    if (fused_moe) {
+        const bk::PdlScope pdl(true, true);
+        moe_route(w, mt.moe, w.xr, 1, false);
+        decode_own_fused(w, mt.moe, 1, w.routed);
+    } else {
+        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
     }
+    std::swap(stream_, side_);
+    cudaEventRecord(join_ev_, side_);
+    bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
+    sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
+    add(ds_.x, w.upd, ds_.res, E, stream_);
+    bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
+    shared_expert(w, mt.moe, w.xf, 1, w.upd);
+    cudaStreamWaitEvent(stream_, join_ev_, 0);
+    if (!fused_moe) moe_finish(w, mt.moe, 1, false, w.routed);
+    add(w.routed, w.upd, w.upd, E, stream_);
+    add(w.upd, ds_.res, w.upd, E, stream_);
+    bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
+    // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
+    // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
+    const Mx8& head = m_.draft_head();
+    float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
+    bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
+    bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
+                       m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+}
+
+void Session::draft_chain(int n, int64_t keys) {
+    for (int j = 0; j < n; ++j) draft_step(j, keys);
 }
 
 model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
+    ds_.tail_n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
     if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {   // unbacked: no drafts
@@ -350,34 +353,37 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
+    const int base_n = std::min(n, 3);
+    ds_.pos = pos;
+    ds_.tail_n = (base_n == 3 && m_.drafts() > 3) ? std::min(m_.drafts(), kMaxDrafts) : 0;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-    const int64_t keys = keys_of(pos + n - 2);
-    const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
+    const int64_t keys = keys_of(pos + base_n - 2);
+    const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) base_n;
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
         } else if (ds_.direct.insert(key).second) {
-            draft_chain(n, keys);
+            draft_chain(base_n, keys);
         } else {
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
+            draft_chain(base_n, keys);
             if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             ds_.graphs.emplace(key, std::move(gr));
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
     }
-    cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
-    ds_.pending = n;
+    cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) base_n * 4, cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) base_n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+    ds_.pending = base_n;
     return {};
 }
 
@@ -394,7 +400,54 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         const float v = ds_.lp_h[(size_t) i * bk::kLogprobStride];
         conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
     }
+    const int tail_cap = std::min(ds_.tail_n, max_n);
     ds_.pending = 0;
+    ds_.tail_n = 0;
+    if (n == 3 && tail_cap >= 4) {
+        static const float t5_thresh = [] {
+            const char* e = std::getenv("MISTRAL5_T5_THRESH");
+            return e ? (float) std::atof(e) : 0.95f;
+        }();
+        static const float step_thresh = [] {
+            const char* e = std::getenv("MISTRAL5_T5_STEP_THRESH");
+            return e ? (float) std::atof(e) : 0.95f;
+        }();
+        float joint = conf[0] * conf[1] * conf[2];
+        for (int j = 3; j < tail_cap && joint >= t5_thresh && conf[j - 1] >= step_thresh; ++j) {
+            if (ds_.pos + j + 1 > m_.context() || !ensured(ds_.pos + j + 1).ok()) break;
+            const int64_t keys = keys_of(ds_.pos + j - 1);
+            const uint64_t key = ((uint64_t) keys << 8) | 0x80u | (uint64_t) j;
+            try {
+                const bk::PdlScope pdl(true, true);
+                auto it = ds_.graphs.find(key);
+                if (it != ds_.graphs.end()) {
+                    if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                } else if (ds_.direct.insert(key).second) {
+                    draft_step(j, keys);
+                } else {
+                    core::CapturedGraph gr;
+                    if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                    draft_step(j, keys);
+                    if (!gr.end(stream_, err) || !gr.launch(stream_, err))
+                        return {model::Status::Error, "mistral5: the drafter: " + err};
+                    ds_.graphs.emplace(key, std::move(gr));
+                }
+            } catch (const std::exception& e) {
+                return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
+            }
+            cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1 + j, ds_.io + kMaxDrafts + 1 + j, 4, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(ds_.lp_h + (size_t) j * bk::kLogprobStride, ds_.lp + (size_t) j * bk::kLogprobStride,
+                            bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+            if (cudaStreamSynchronize(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: the drafter failed"};
+            if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            ids[j] = ds_.io_h[kMaxDrafts + 1 + j];
+            const float v = ds_.lp_h[(size_t) j * bk::kLogprobStride];
+            conf[j] = m_.draft_map() ? v : std::exp(v);
+            n = j + 1;
+            joint *= conf[j];
+        }
+    }
     return {};
 }
 

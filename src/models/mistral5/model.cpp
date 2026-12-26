@@ -373,7 +373,19 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        static const int extend_drafts = [] {
+            if (const char* e = std::getenv("MISTRAL5_MTP_EXTEND")) return std::atoi(e);
+            int d = 0, maj = 0, min = 0;
+            const bool sm121 = cudaGetDevice(&d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                               maj == 12 && min == 1;
+            return sm121 ? 5 : 3;
+        }();
+        const int cap = (req.spec >= 4 && g.mtp_depth >= 3 && extend_drafts > 3)
+                            ? std::min(extend_drafts, kMaxDrafts)
+                            : std::min({req.spec - 1, g.mtp_depth, 3});
+        drafts_ = std::min(cap, kMaxDrafts);
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;

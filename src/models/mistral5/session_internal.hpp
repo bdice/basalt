@@ -96,6 +96,8 @@ struct Drafts {
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    int tail_n = 0;
+    int64_t pos = 0;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
@@ -307,6 +309,7 @@ private:
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     bool history_queue(int64_t pos0, int rows, const int32_t* next, bool first_from_last, const float* tap_rows);
     bool history_flush(std::string& err);
+    void draft_step(int j, int64_t keys);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
