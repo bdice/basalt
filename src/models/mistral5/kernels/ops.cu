@@ -353,7 +353,6 @@ template <typename ProjT>
 __global__ void gdp_conv_commit_t4_kernel(const ProjT* __restrict__ in, int64_t ld, int64_t in_stride, float* __restrict__ state,
                                           int64_t state_stride, int rows, int cols) {
     bk::pdl_wait();
-    bk::pdl_launch_dependents();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= cols) return;
     const ProjT* src = in + (size_t) blockIdx.y * in_stride;
@@ -365,6 +364,7 @@ __global__ void gdp_conv_commit_t4_kernel(const ProjT* __restrict__ in, int64_t 
     st[(size_t) 0 * cols + c] = k0;
     st[(size_t) 1 * cols + c] = k1;
     st[(size_t) 2 * cols + c] = k2;
+    bk::pdl_launch_dependents();
 }
 
 __global__ void gdp_conv_rotate_kernel(float* __restrict__ state, int64_t state_stride, int cols, int head) {
@@ -1442,7 +1442,8 @@ __global__ void __launch_bounds__(256, 1) gdp_wy_scan_kernel(
     const int k_w0 = warp * 16;
     const size_t s_head_base = (size_t) head * kGdpV * kGdpK;
 
-    // Preload ssm_state before pdl_wait() via 8-byte streaming loads to overlap with wy_prep tail.
+    // Wait for preceding kernel before reading ssm_state via 8-byte streaming loads.
+    bk::pdl_wait();
     float S_reg[2][2][4];
 #pragma unroll
     for (int vh = 0; vh < 2; ++vh)
@@ -1456,7 +1457,6 @@ __global__ void __launch_bounds__(256, 1) gdp_wy_scan_kernel(
             S_reg[vh][nt][2] = a1.x;
             S_reg[vh][nt][3] = a1.y;
         }
-    bk::pdl_wait();
 
     auto issue_chunk = [&](int c, int slot) {
         GdpWyScanBuf& bf = sm.buf[slot];
@@ -2975,6 +2975,7 @@ __global__ void quantize_f32_to_mxfp8_lt_kernel(const float* __restrict__ x, int
 __global__ void relu2_bf16_to_mxfp8_lt_kernel(const uint16_t* __restrict__ x, int rows, int K, float cap, float inv_cap,
                                               uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
     // 16 lanes per 32-element MXFP8 block (each lane processes 2 adjacent BF16 elements via uint32_t load / uint16_t store).
+    bk::pdl_wait();
     const int kb = K >> 5;
     const int64_t b = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 4);
     if (b >= (int64_t) rows * kb) return;
