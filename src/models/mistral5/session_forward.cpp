@@ -441,7 +441,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                    : 0;
     }();
     const bool att_mx8 = (sdsa_mx8_fuse == 1 || sdsa_mx8_fuse == 3) && !use_q8 && prompt_ != nullptr && m_.prefill_lt() &&
-                         s.out.mx8_lt != nullptr && !s.out.nv4 && c.fmt == KvFmt::Fp8 && segs_.empty() &&
+                         s.out.mx8_lt != nullptr && !s.out.nv4 && c.fmt == KvFmt::Fp8 && (segs_.empty() || batch_prompt_) &&
                          g_.n_head == 16 && g_.head_dim == 256;
     uint8_t* att_mc = att_mx8 ? prompt_->xq_codes() : nullptr;
     uint8_t* att_ms = att_mx8 ? prompt_->xq_scales(rows, (int) qd) : nullptr;
@@ -466,7 +466,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const bool use_u8 = scores_u8 && !use_q8 && g_.top_k == 2048 && kb > 32768 && (idx_stride(sc) & 3) == 0;
         const bool use_f16 = !use_u8 && scores_f16 && !use_q8 && g_.top_k == 2048 && kb > 8192 && (idx_stride(sc) & 3) == 0;
         const int64_t cap = use_u8 ? w.score_cap * 4 : (use_f16 ? w.score_cap * 2 : w.score_cap);
-        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, cap / std::max<int64_t>(kb, 1)));
+        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(std::min(w.pass, 1024), cap / std::max<int64_t>(kb, 1)));
         auto run_idx = [&](int row_off, int n, int32_t* sel_out) {
             if (use_u8) {
                 uint8_t* s8 = reinterpret_cast<uint8_t*>(w.scores);
@@ -493,10 +493,11 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                    maj == 12 && min == 1;
         }();
-        if (e6_on && !use_q8 && nrows > pass && row0 == 0 && w.pass > pass) {
+        if (e6_on && !use_q8 && nrows > pass && w.pass > pass) {
             const int limit = std::min(nrows, w.pass);
-            for (int start = 0; start < nrows; start += limit) {
-                const int count = std::min(nrows - start, limit);
+            for (int off = 0; off < nrows; off += limit) {
+                const int start = row0 + off;
+                const int count = std::min(nrows - off, limit);
                 for (int r = 0; r < count; r += pass) {
                     const int n = std::min(pass, count - r), i = start + r;
                     run_idx(i, n, w.sel + (size_t) r * g_.top_k);

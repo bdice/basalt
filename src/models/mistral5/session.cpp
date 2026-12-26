@@ -125,13 +125,26 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         ? std::max<size_t>((size_t) P * g.n_latent * 2, (size_t) 512 * g.n_used * g.n_latent * 4)
         : (size_t) P * g.n_latent * 4;
     w.ex_rows = (float*) a(ex_rows_bytes);
-    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
+    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 4,032 = 28x144 waves on SM121)
+    static const int max_pass_cfg = [] {
+        if (const char* e = std::getenv("MISTRAL5_SDSA_PASS")) {
+            const int v = std::atoi(e);
+            if (v >= 64) return v;
+        }
+        int d = 0, maj = 0, min = 0;
+        return (cudaGetDevice(&d) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                maj == 12 && min == 1)
+                   ? 4032
+                   : 1024;
+    }();
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
-    w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
+    w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(max_pass_cfg, w.score_cap / g.top_k)));
     w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
-    w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
+    w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : std::min(w.pass, 1024), g.top_k, context), 256));
     w.io = (int32_t*) a((size_t) (2 * R + 4) * 4);
 }
 

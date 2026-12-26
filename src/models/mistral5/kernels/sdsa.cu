@@ -518,8 +518,8 @@ __global__ void __launch_bounds__(kAttnThreads, 3) attend_rows_fp8_e4m3_mxfp8_ke
     int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, uint8_t* __restrict__ mx_codes,
     uint8_t* __restrict__ mx_scales, int row_off) {
     bk::pdl_wait();
-    attend_tiles_fp8_e4m3_mxfp8_stage<false>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, mx_codes,
-                                             mx_scales, row_off);
+    attend_tiles_fp8_e4m3_mxfp8_stage<true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, mx_codes,
+                                            mx_scales, row_off);
 }
 
 template <bool Q8>
@@ -878,6 +878,7 @@ __device__ void two_pass_sweep(const ScoreT* s, int64_t n, TopRadixShared& sm, T
     const int t = threadIdx.x, first = t * 4;
     uint4 pre = two_pass_get4_keys(s, first, n);
     int base = 0;
+    uint32_t zero_cnt = 0u;
     for (int64_t j = 0; j < n; j += 4096) {
         const int64_t i = j + first;
         const uint4 kv = pre;
@@ -888,7 +889,10 @@ __device__ void two_pass_sweep(const ScoreT* s, int64_t n, TopRadixShared& sm, T
         for (int k = 0; k < 4; k++) {
             const uint32_t b = keys[k] >> 21;
             if constexpr (Gather) count += (i + k < n) ? (b > cut ? 1 : b == cut ? 65536 : 0) : 0;
-            else if (i + k < n) atomicAdd(sm.hist + b, 1u);
+            else if (i + k < n) {
+                if (b == 1024u) ++zero_cnt;
+                else atomicAdd(sm.hist + b, 1u);
+            }
         }
         if constexpr (Gather) {
             int total = 0;
@@ -904,6 +908,10 @@ __device__ void two_pass_sweep(const ScoreT* s, int64_t n, TopRadixShared& sm, T
             base += total;
             __syncthreads();
         }
+    }
+    if constexpr (!Gather) {
+        const uint32_t wz = __reduce_add_sync(0xffffffffu, zero_cnt);
+        if ((threadIdx.x & 31) == 0 && wz > 0u) atomicAdd(sm.hist + 1024u, wz);
     }
     __syncthreads();
 }
@@ -985,9 +993,9 @@ idx_topk_twopass_kernel(const ScoreT* __restrict__ scores, int64_t ld, const int
     }
 }
 
-// Ultra-fast 8-bit (unsigned E5M3 = FP16 >> 7) top-k kernel: only 1 KiB SMEM (high occupancy!),
-// 128-bit uint4 loads (16 scores/load = 16,384 keys/iter), zero TwoPassLists sorting, direct ordered emit!
-__global__ void __launch_bounds__(1024)
+// Ultra-fast 8-bit (unsigned E5M3 = FP16 >> 7) top-k kernel: 512 threads (3 CTAs/SM = 100% occupancy on SM121),
+// 128-bit uint4 loads (8,192 keys/iter), zero-bin hoisted out of SMEM atomics, direct ordered emit.
+__global__ void __launch_bounds__(512, 3)
 idx_topk_u8_kernel(const uint8_t* __restrict__ scores, int64_t ld, const int32_t* __restrict__ pos, int top_k,
                    int32_t* __restrict__ sel) {
     bk::pdl_wait();
@@ -1002,6 +1010,7 @@ idx_topk_u8_kernel(const uint8_t* __restrict__ scores, int64_t ld, const int32_t
     __shared__ int32_t wt[32];
     __shared__ uint32_t s_cut, s_need;
     if (t < 256) hist[t] = 0u;
+    if (t < 32) { wsum[t] = 0; wt[t] = 0; }
     __syncthreads();
 
     const bool aligned16 = !((uintptr_t) s & 15u);
@@ -1022,15 +1031,21 @@ idx_topk_u8_kernel(const uint8_t* __restrict__ scores, int64_t ld, const int32_t
         }
     };
 
-    // Pass 1: 256-bin histogram with 16-byte uint4 loads (16,384 scores per iteration!)
-    for (int64_t j = 0; j < n; j += 16384) {
+    // Pass 1: 256-bin histogram with 16-byte uint4 loads; hoist bin-0 (post-ReLU zeros) into registers.
+    uint32_t zero_cnt = 0u;
+    for (int64_t j = 0; j < n; j += 8192) {
         const int64_t i = j + (int64_t) t * 16;
         uint8_t v[16];
         load16(i, v);
 #pragma unroll
         for (int m = 0; m < 16; ++m)
-            if (i + m < n) atomicAdd(&hist[v[m]], 1u);
+            if (i + m < n) {
+                if (v[m] == 0u) ++zero_cnt;
+                else atomicAdd(&hist[v[m]], 1u);
+            }
     }
+    const uint32_t wz = __reduce_add_sync(0xffffffffu, zero_cnt);
+    if ((t & 31) == 0 && wz > 0u) atomicAdd(&hist[0], wz);
     __syncthreads();
 
     if (t == 0) {
@@ -1052,7 +1067,7 @@ idx_topk_u8_kernel(const uint8_t* __restrict__ scores, int64_t ld, const int32_t
     // Pass 2: direct ascending-position emit (no TwoPassLists, no binary search!)
     const uint32_t cut = s_cut, need = s_need;
     int ties_taken = 0, out_base = 0;
-    for (int64_t j = 0; j < n; j += 16384) {
+    for (int64_t j = 0; j < n; j += 8192) {
         const int64_t i = j + (int64_t) t * 16;
         uint8_t v[16];
         load16(i, v);
@@ -1316,7 +1331,7 @@ void idx_topk_u8(const uint8_t* scores, int64_t ld, const int32_t* pos, int rows
                  int32_t* sel, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     const cudaStream_t st = (cudaStream_t) stream;
-    bk::launch_pdl(idx_topk_u8_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
+    bk::launch_pdl(idx_topk_u8_kernel, dim3((unsigned) rows), dim3(512), 0, st, scores, ld, pos, top_k, sel);
     check("idx_topk_u8");
 }
 
