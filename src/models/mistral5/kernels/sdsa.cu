@@ -1192,7 +1192,7 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
             tp_attr = true;
         }
         int chunks = 1;
-        if (scratch && max_keys > 32768) {
+        if (scratch && max_keys >= 32768) {
             if (rows <= 8) {
                 if (max_keys <= 65536) chunks = 4;
                 else if (rows <= 4 && max_keys <= 131072) chunks = 4;

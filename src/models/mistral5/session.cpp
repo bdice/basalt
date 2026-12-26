@@ -9,6 +9,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -487,6 +488,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
     }
+    const bk::PdlScope pdl(true, true);
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;

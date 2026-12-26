@@ -101,6 +101,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
         if (t < 32) acc = mmvf_warp_sum(partials[t]);
     }
     if (t == 0) y[blockIdx.x] = acc;
+    pdl_launch_dependents();
 }
 
 // the same kernel for up to 8 activation rows a token tile (blockIdx.y: tile, tokens 8 y ..) and R weight rows a block
@@ -495,9 +496,13 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
         return;
     }
-    if (tiles == 1 && n_in == 3072 && n_tok <= 4 && n_out <= 256) {
-        launch_pdl(bf16_f32_mmvf_3072_r1_kernel<4>, dim3((unsigned) n_out, 1), dim3(256), 0, st, x, ldx, w, y, ldy, n_tok,
-                   (int) n_out);
+    if (tiles == 1 && n_in == 3072 && n_tok <= 8 && n_out <= 256) {
+        if (n_tok <= 4)
+            launch_pdl(bf16_f32_mmvf_3072_r1_kernel<4>, dim3((unsigned) n_out, 1), dim3(256), 0, st, x, ldx, w, y, ldy, n_tok,
+                       (int) n_out);
+        else
+            launch_pdl(bf16_f32_mmvf_3072_r1_kernel<8>, dim3((unsigned) n_out, 1), dim3(256), 0, st, x, ldx, w, y, ldy, n_tok,
+                       (int) n_out);
         const cudaError_t r1 = cudaGetLastError();
         if (r1 != cudaSuccess)
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r1));

@@ -28,6 +28,7 @@ __device__ __forceinline__ void plan_entries(const int32_t* sid, int n, int k, i
             dst[p] = i;
             tok[p] = i / k;
         }
+        if (base + NT >= n) break;
         __syncthreads();
         for (int e = tid; e < n_expert; e += NT) {
             int t = 0;

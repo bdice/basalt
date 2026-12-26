@@ -495,8 +495,12 @@ __global__ void a37_join_k(const float* partial, float* out) {
 __global__ void __launch_bounds__(256)
 a37_join_combine_q8_kernel(const float* __restrict__ partial, const float* __restrict__ rw, int k,
                            const float* __restrict__ norm, float eps, Q81* __restrict__ out_q8) {
-    kernels::pdl_wait();
     const int r = blockIdx.x, tid = threadIdx.x;
+    float nrm[3];
+#pragma unroll
+    for (int m = 0; m < 3; ++m) nrm[m] = __ldg(&norm[m * 256 + tid]);
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     constexpr int kMaxK = 16;
     float wj[kMaxK];
 #pragma unroll
@@ -534,9 +538,8 @@ a37_join_combine_q8_kernel(const float* __restrict__ partial, const float* __res
 #pragma unroll
     for (int m = 0; m < 3; ++m) {
         const int c = m * 256 + tid;
-        q8_1_put(vals[m] * inv * norm[c], oq, c);
+        q8_1_put(vals[m] * inv * nrm[m], oq, c);
     }
-    kernels::pdl_launch_dependents();
 }
 
 }  // namespace
