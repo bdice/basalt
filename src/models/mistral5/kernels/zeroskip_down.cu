@@ -99,15 +99,15 @@ relu2_compact_groups_kernel(const float* __restrict__ gate, const float* __restr
         const float* src = hi ? up : gate;
 
         bool any_pos = false;
-        float hv_small[4];
+        float hv_small[6];
         auto load_u = [&](int el) -> float {
             const size_t idx = (size_t) (e0 + el) * (kNff / 2) + c;
             if constexpr (SPLIT_K2) return src[idx] + src[idx + (size_t) np_stride * (kNff / 2)];
             else return src[idx];
         };
-        if (ne <= 4) {
+        if (ne <= 6) {
 #pragma unroll
-            for (int el = 0; el < 4; ++el) {
+            for (int el = 0; el < 6; ++el) {
                 if (el < ne) {
                     const float u = load_u(el);
                     if (u > 0.0f) {
@@ -149,9 +149,9 @@ relu2_compact_groups_kernel(const float* __restrict__ gate, const float* __restr
             const int slot = woff[warp] + __popc(mask & lane_mask);
             ids_g[slot] = (uint16_t) j;
             float* dst = h_base + (size_t) slot * ne;
-            if (ne <= 4) {
+            if (ne <= 6) {
 #pragma unroll
-                for (int el = 0; el < 4; ++el)
+                for (int el = 0; el < 6; ++el)
                     if (el < ne) dst[el] = hv_small[el];
             } else {
                 for (int el = 0; el < ne; ++el) {
@@ -271,6 +271,7 @@ zeroskip_wdown_mx4_kernel(const unsigned long long* __restrict__ grp_wt_ptr,
     }
 }
 
+template <int MAX_NE>
 __global__ void __launch_bounds__(256)
 a37_split_k(const unsigned long long* __restrict__ grp_wt_ptr,
             const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
@@ -442,6 +443,41 @@ a37_split_k(const unsigned long long* __restrict__ grp_wt_ptr,
         reduce_and_store(ent_dst[e0 + 1], b0, b1, b2, b3, b4, b5, b6, b7);
         if (has2) reduce_and_store(ent_dst[e0 + 2], c0, c1, c2, c3, c4, c5, c6, c7);
         if (has3) reduce_and_store(ent_dst[e0 + 3], d0, d1, d2, d3, d4, d5, d6, d7);
+    } else if (MAX_NE >= 6 && ne <= 6) {
+        // 5..6 tokens sharing one expert: single-pass W_down read unpacking 2 weights at a time (eliminates 2-pass DRAM re-read).
+        float a[6][8] = {};
+        const bool has5 = ne > 5;
+        for (int idx = warp + blockIdx.z * 8; idx < cnt; idx += 32) {
+            const float* hs = h_base + (size_t) idx * ne;
+            const float h0 = __ldg(&hs[0]), h1 = __ldg(&hs[1]), h2 = __ldg(&hs[2]);
+            const float h3 = __ldg(&hs[3]), h4 = __ldg(&hs[4]), h5 = has5 ? __ldg(&hs[5]) : 0.f;
+            const int j = (int) __ldg(&ids_g[idx]);
+            const uint32_t qw = __ldcs(reinterpret_cast<const uint32_t*>(wp8 + j * (kLat / 2) + ob * 128) + lane);
+            const auto* sc = wp8 + kMxCodes + (j >> 5) * kLat + blk * 32 + widx * 4;
+            const uint32_t sl = __ldg(reinterpret_cast<const uint32_t*>(sc));
+            const uint32_t sh = __ldg(reinterpret_cast<const uint32_t*>(sc + 16));
+            const uint32_t lo = sl & ~__vcmpeq4(sl, 0xffffffffu);
+            const uint32_t hi = sh & ~__vcmpeq4(sh, 0xffffffffu);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const __half2 hp = __nv_cvt_fp4x2_to_halfraw2((uint8_t) (qw >> (8 * i)), __NV_E2M1);
+                const float2 v = __half22float2(hp);
+                const float wl = v.x * e8m0_scale_dev((uint8_t) (lo >> (8 * i)));
+                const float wh = v.y * e8m0_scale_dev((uint8_t) (hi >> (8 * i)));
+                a[0][i] = fmaf(h0, wl, a[0][i]); a[0][i + 4] = fmaf(h0, wh, a[0][i + 4]);
+                a[1][i] = fmaf(h1, wl, a[1][i]); a[1][i + 4] = fmaf(h1, wh, a[1][i + 4]);
+                a[2][i] = fmaf(h2, wl, a[2][i]); a[2][i + 4] = fmaf(h2, wh, a[2][i + 4]);
+                a[3][i] = fmaf(h3, wl, a[3][i]); a[3][i + 4] = fmaf(h3, wh, a[3][i + 4]);
+                a[4][i] = fmaf(h4, wl, a[4][i]); a[4][i + 4] = fmaf(h4, wh, a[4][i + 4]);
+                if (has5) { a[5][i] = fmaf(h5, wl, a[5][i]); a[5][i + 4] = fmaf(h5, wh, a[5][i + 4]); }
+            }
+        }
+        reduce_and_store(ent_dst[e0 + 0], a[0][0], a[0][1], a[0][2], a[0][3], a[0][4], a[0][5], a[0][6], a[0][7]);
+        reduce_and_store(ent_dst[e0 + 1], a[1][0], a[1][1], a[1][2], a[1][3], a[1][4], a[1][5], a[1][6], a[1][7]);
+        reduce_and_store(ent_dst[e0 + 2], a[2][0], a[2][1], a[2][2], a[2][3], a[2][4], a[2][5], a[2][6], a[2][7]);
+        reduce_and_store(ent_dst[e0 + 3], a[3][0], a[3][1], a[3][2], a[3][3], a[3][4], a[3][5], a[3][6], a[3][7]);
+        reduce_and_store(ent_dst[e0 + 4], a[4][0], a[4][1], a[4][2], a[4][3], a[4][4], a[4][5], a[4][6], a[4][7]);
+        if (has5) reduce_and_store(ent_dst[e0 + 5], a[5][0], a[5][1], a[5][2], a[5][3], a[5][4], a[5][5], a[5][6], a[5][7]);
     } else {
         for (int eb = 0; eb < ne; eb += 4) {
             const bool has1 = (eb + 1) < ne, has2 = (eb + 2) < ne, has3 = (eb + 3) < ne;
@@ -830,7 +866,7 @@ void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp
         kernels::launch_pdl(relu2_compact_groups_kernel<false>, dim3((unsigned) np), dim3(512), 0, st,
                             s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt, 0);
     }
-    kernels::launch_pdl(a37_split_k, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
+    kernels::launch_pdl(a37_split_k<6>, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
                         wp, gs, ng, ds, s + (size_t) 2 * np * kNff, ids, cnt, s);
     kernels::launch_pdl(a37_join_k, dim3((unsigned) np, 3), dim3(256), 0, st, s, out);
     check("zeroskip_a37_moe");
@@ -856,8 +892,12 @@ void zeroskip_a37_moe_combine_q8(const unsigned long long* bp, const unsigned lo
         kernels::launch_pdl(relu2_compact_groups_kernel<false>, dim3((unsigned) np), dim3(512), 0, st,
                             s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt, 0);
     }
-    kernels::launch_pdl(a37_split_k, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
-                        wp, gs, ng, ds, s + (size_t) 2 * np * kNff, ids, cnt, s);
+    if (rows <= 4)
+        kernels::launch_pdl(a37_split_k<4>, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
+                            wp, gs, ng, ds, s + (size_t) 2 * np * kNff, ids, cnt, s);
+    else
+        kernels::launch_pdl(a37_split_k<6>, dim3((unsigned) np, 3, 4), dim3(256), 0, st,
+                            wp, gs, ng, ds, s + (size_t) 2 * np * kNff, ids, cnt, s);
     kernels::launch_pdl(a37_join_combine_q8_kernel, dim3((unsigned) rows), dim3(256), 0, st,
                         s, rw, k, lat_norm, eps, static_cast<Q81*>(out_q8));
     check("zeroskip_a37_moe_combine_q8");
