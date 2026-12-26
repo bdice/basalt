@@ -66,7 +66,10 @@ class EngineBatch:
                 meet, epoch, turns = [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet, turns = self._meet(handle, self.gen)
+                if not any(self.slot_held):
+                    meet, turns = [0] * len(snap), set()
+                else:
+                    meet, turns = self._meet(handle, self.gen)
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
@@ -323,8 +326,9 @@ class EngineBatch:
                         slot_meets = meets()
                         unread = size() - (slot_meets[slot] if slot < len(slot_meets) else 0)
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
-                            if self.waiting == 0 and unread <= 256 and size() <= 512 and self.batch >= 2:
-                                self.slot_cv.wait(timeout=0.004)
+                            if (self.waiting == 0 and unread <= 256 and size() <= 512 and self.batch >= 2
+                                    and not (unread <= 16 and sum(self.slot_busy) <= 1)):
+                                self.slot_cv.wait(timeout=0.0015)
                             more = " more=1" if (self.waiting > 0 and unread <= 8192) else ""   # co-batch waiting prompts into one 16K PromptPath sweep
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
