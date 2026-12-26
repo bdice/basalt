@@ -44,6 +44,7 @@ struct Work {
     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
     float *conv = nullptr, *ab = nullptr;                       // a prompt slice's convolution and decay rows
+    size_t conv_bytes = 0;
     float *go = nullptr, *gn = nullptr;                         // [R][gdp out]
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
     float *att = nullptr, *ffh = nullptr;
@@ -78,7 +79,8 @@ inline bool prefill_bf16_streams_enabled() {
 }
 
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes,
+                 KvFmt kv = KvFmt::Fp8);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {

@@ -31,7 +31,7 @@ int64_t proj_width(const Geometry& g) {
 // `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
 // otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, KvFmt kv = KvFmt::Fp8) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     static const bool bf16_streams_sm121 = [] {
@@ -47,9 +47,10 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
             const char* e = std::getenv(k);
             return !e || e[0] != '0';
         };
-        if (!env_on("MISTRAL5_PROMPT_BF16_STREAMS") || !env_on("MISTRAL5_PREFILL_BF16_UPD") ||
-            !env_on("MISTRAL5_PREFILL_FUSE") || !env_on("MISTRAL5_SHORTCUT_OVERLAP") ||
-            !env_on("MISTRAL5_ROUTER_BF16_SINGLE") || !env_on("MISTRAL5_PREFILL_LT"))
+        if (!env_on("MISTRAL5_PROMPT_BF16_STREAMS") || !env_on("MISTRAL5_PREFILL_BF16_STREAMS") ||
+            !env_on("MISTRAL5_PREFILL_BF16_UPD") || !env_on("MISTRAL5_PREFILL_FUSE") ||
+            !env_on("MISTRAL5_SHORTCUT_OVERLAP") || !env_on("MISTRAL5_ROUTER_BF16_SINGLE") ||
+            !env_on("MISTRAL5_PREFILL_LT"))
             return false;
         if (const char* e = std::getenv("MISTRAL5_SDSA_MX8_FUSE")) {
             const int v = std::atoi(e);
@@ -61,6 +62,47 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                maj == 12 && min == 1;
     }();
+    static const bool bf16_proj_on = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_BF16_PROJ")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const bool use_wy = [] {
+        if (const char* e = std::getenv("MISTRAL5_GDP_WY")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const bool att_mx8_on = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_NV4")) {
+            if (std::atoi(e) >= 3) return false;
+        }
+        if (const char* e = std::getenv("MISTRAL5_SDSA_MX8_FUSE")) {
+            const int v = std::atoi(e);
+            return v == 1 || v == 3;
+        }
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const int gdp_slice_rows = [] {
+        if (const char* e = std::getenv("MISTRAL5_GDP_SLICE")) {
+            const int v = std::atoi(e);
+            return v <= 0 ? 0 : (v == 1 ? 128 : v);
+        }
+        return 128;
+    }();
+    static const bool stream_k2_fp32 = [] {
+        const char* e = std::getenv("MISTRAL5_STREAM_K2");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
     const bool chunk = R > kRows && !batch;
     const bool compact = chunk && compact_sm121 && E == 3072;
     w.R = R;
@@ -69,20 +111,45 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const size_t row_bf16 = (size_t) R * E * 2;
     w.xa = compact ? (float*) a(std::max(row_bf16, mtp_fp32)) : f(R * E);
     w.xr = compact ? (float*) a(mtp_fp32) : f(R * E);
-    w.xf = f(R * E);
-    w.upd = f(R * E);
+    w.xf = (compact && !stream_k2_fp32) ? (float*) a(std::max(row_bf16, mtp_fp32)) : f(R * E);
+    w.upd = compact ? (float*) a(std::max(row_bf16, mtp_fp32)) : f(R * E);
     w.routed = compact ? (float*) a(std::max(row_bf16, (size_t) std::min(R, 512) * E * 4)) : f(R * E);
     w.hn = f(R * E);
     // In a prompt the routed experts finish before the mixer starts, and the shared MLP
     // follows it on the same stream. A decode window can run the two streams concurrently.
-    const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
+    const int64_t pw = proj_width(g);
+    const int64_t sdsa_qkv_w = (int64_t) g.n_head * g.head_dim + 2 * g.head_dim;
+    const size_t dense_h_mx8 = (((size_t) R * (size_t) g.n_ff + 15) & ~(size_t) 15) +
+                               (size_t) ((R + 127) / 128) * (size_t) (((g.n_ff >> 5) + 3) >> 2) * 512u;
+    const size_t proj = (compact && bf16_proj_on && gdp_slice_rows > 0)
+        ? std::max({(size_t) R * (size_t) pw * 2,
+                    (size_t) std::min(R, gdp_slice_rows) * (size_t) pw * 4,
+                    (size_t) R * (size_t) sdsa_qkv_w * 4,
+                    (size_t) std::min(R, 4096) * (size_t) (2 * E) * 4,
+                    dense_h_mx8})
+        : (size_t) R * (size_t) pw * sizeof(float);
     // PromptPath allocates eb_.xq_h separately and uses it for dense MLP h_bf16, so w.proj needs only proj_width(g).
     w.proj = (float*) a(proj);
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
-    w.conv = f(std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0));
+    const size_t full_conv_b = (size_t) std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0) * sizeof(float);
+    const bool compact_conv = compact && kv == KvFmt::Fp8 && g.n_head == 16 && g.head_dim == 256 &&
+                              g.gdp.n == 3 && g.gdp.conv == 4 && bf16_proj_on && use_wy && att_mx8_on &&
+                              gdp_slice_rows > 0 && gdp_slice_rows <= 512;
+    size_t conv_b = full_conv_b;
+    if (compact_conv) {
+        const size_t slice_conv_b = (size_t) std::min(R, std::max(gdp_slice_rows, 128)) * (size_t) g.gdp.conv_cols() * 4;
+        const size_t wy_b = gdp_wy_scratch_bytes(std::min(R, 512), g.gdp.heads);
+        const size_t pack_b = std::min((size_t) context * 144u, full_conv_b);
+        conv_b = std::max({slice_conv_b, wy_b, pack_b});
+    }
+    w.conv = (float*) a(conv_b);
+    w.conv_bytes = conv_b;
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
-    const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
+    const bool compact_go = compact && gdp_slice_rows > 0 && gdp_slice_rows <= 512;
+    const int64_t out = compact_go
+        ? std::max((int64_t) std::min(R, 512) * g.gdp.out_cols(), idx)
+        : std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     w.go = f(out), w.gn = f(out);
     const size_t xln_mx8 = (size_t) R * E + 16 + (size_t) R * (E >> 5) + 128 * (size_t) (E >> 5);
     w.xln = compact ? (float*) a(std::max(xln_mx8, (size_t) std::min(R, 512) * E * 4)) : f(R * E);
@@ -224,7 +291,7 @@ size_t lp_floats(const Geometry& g) {
 
 }  // namespace
 
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes) {
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes, KvFmt kv) {
     bool ok = true;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -234,7 +301,7 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
             return mark;
         }
         return core::device_take(*bufs, b, ok);
-    });
+    }, false, kv);
     if (bytes) *bytes = sum;
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;

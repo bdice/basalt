@@ -200,12 +200,12 @@ bool PromptPath::init(std::string& err) {
 }
 
 // The bytes of the buffers alloc_all takes (the staging apart).
-uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
+uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, KvFmt kv) {
     const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
     uint64_t sum = 0;
-    work_layout(w, g, rows, context, nullptr, &sum);
+    work_layout(w, g, rows, context, nullptr, &sum, kv);
     sum += mx::act_bytes(R, wide) + 128 * (uint64_t) (wide >> 4);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
@@ -215,17 +215,17 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
-uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, KvFmt kv) {
+    return buffer_bytes(g, context, kHomeChunk, kv) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows, m_.kv_fmt()); }
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
-    bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
+    bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr, m_.kv_fmt());
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
     xq_ = a(mx::act_bytes(R, wide) + 128 * (size_t) (wide >> 4));
     bounds1_ = (int32_t*) a(8);
@@ -1012,9 +1012,20 @@ void PromptPath::aux_route_preq_lo(const uint16_t* x_lo, int rows, const uint16_
     bk::router_select(rlog, bias, rows, ra, ids, rw, aux_);
 }
 
+namespace {
+int prefill_w4a4_mode();
+size_t mx4_act_bytes(int64_t rows, int64_t cols) {
+    return (((size_t) rows * (size_t) (cols >> 1) + 15) & ~(size_t) 15) + (size_t) rows * (size_t) (cols >> 5);
+}
+}  // namespace
+
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
-    return std::max({mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff),
-                     (size_t) rows * (size_t) g.n_ff * 2});
+    const int64_t pairs = (int64_t) rows * g.n_used;
+    const int64_t short_pairs = (int64_t) std::min(rows, 1024) * g.n_used;
+    const size_t exp_b = prefill_w4a4_mode() >= 1
+        ? std::max(mx4_act_bytes(pairs, g.n_ff_exp), mx::act_bytes(short_pairs, g.n_ff_exp))
+        : mx::act_bytes(pairs, g.n_ff_exp);
+    return std::max({exp_b, mx::act_bytes(rows, g.n_ff), (size_t) rows * (size_t) g.n_ff * 2});
 }
 
 namespace {

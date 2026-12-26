@@ -479,7 +479,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         // When att_mx8 is active, w.conv (shared with w.att) is dead throughout sdsa(); at >65K keys (where strided
         // c.idx overflows GB10's 24 MiB L2), pack c.idx into contiguous 144B rows once per layer for 4x 16B cp.async.cg.
         if (pack_idx_on && att_mx8 && !use_q8 && nrows > 0 && kb > 65536 && idx_stride(sc) > 144 &&
-            (size_t) kb * 144u <= (size_t) w.R * (size_t) g_.gdp.conv_cols() * sizeof(float)) {
+            (size_t) kb * 144u <= w.conv_bytes) {
             uint8_t* packed = reinterpret_cast<uint8_t*>(w.conv);
             idx_pack_keys(sc, pos + row0 + nrows - 1, kb, packed, stream_);
             sc_idx.idx = packed;
