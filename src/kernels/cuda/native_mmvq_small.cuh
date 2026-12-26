@@ -191,10 +191,101 @@ __global__ void native_q40_warp1r_exact_kernel(const Q40Block* __restrict__ w, c
     }
 }
 
-// Bit-exact 1-warp-per-row Q4_0 kernel with double-buffered 32-block (1,024-elem) 16B coalesced cp.async weight +
-// shared Q8_1 activation staging on SM121. Preserves the exact 4-chain (stride-64 block) FP32 accumulation order of
-// native_mmvq_multi_kernel (bitdiff=0 across T=1..8) for K % 1024 == 0 and 16B-aligned buffers.
+// Bit-exact 1-warp-per-row Q4_0 full-K TMA kernel on SM121 for K <= 4096 (K % 512 == 0, n_out % 4 == 0, 16B-aligned W):
+// stages all 4 * row_bytes (<= 9,216 B) via ONE tid==0 TMA 1D bulk load (L2::evict_first) before pdl_wait(), reads
+// L1/L2-resident Q8_1 activations via __ldg (no sx SMEM), and replays the exact 4-chain (stride-64 block) FP32
+// accumulation order sequentially per chain to keep register usage low and STACK:0 across NCOLS=1..8.
 template <int NCOLS>
+__launch_bounds__(128, 4)
+__global__ void native_q40_tma_fullk_exact_kernel(const Q40Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                  float* __restrict__ y, int n_in, int n_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ uint4 smem_u4[];
+    uint8_t* sw = reinterpret_cast<uint8_t*>(smem_u4);
+    __shared__ alignas(8) uint64_t mbar;
+
+    const int warp = int(threadIdx.y), lane = int(threadIdx.x);
+    const int tid = warp * 32 + lane;
+    const int row0 = int(blockIdx.x) * 4;
+    const int row = row0 + warp;
+    const int blocks_per_row = n_in / 32;
+    const int row_bytes = blocks_per_row * 18;
+    const int tx_bytes = 4 * row_bytes;
+
+    pdl_launch_dependents();
+    if (tid == 0) {
+        const unsigned mb = (unsigned) __cvta_generic_to_shared(&mbar);
+        const unsigned sw_a = (unsigned) __cvta_generic_to_shared(sw);
+        const uint8_t* w_src = reinterpret_cast<const uint8_t*>(w + std::size_t(row0) * blocks_per_row);
+        uint64_t pol;
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(mb) : "memory");
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+        asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;"
+                     ::"r"(mb), "r"(tx_bytes) : "memory");
+        asm volatile(
+            "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+            ::"r"(sw_a), "l"(w_src), "r"(tx_bytes), "r"(mb), "l"(pol) : "memory");
+        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(mb) : "memory");
+    }
+    pdl_wait();
+    if (tid == 0) {
+        const unsigned mb = (unsigned) __cvta_generic_to_shared(&mbar);
+        asm volatile("{\n.reg .pred done;\nwait_%=:\n"
+                     "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], 0, %1;\n"
+                     "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n"
+                     ::"r"(mb), "r"(0x989680u) : "memory");
+    }
+    __syncthreads();
+
+    const int iqs = 2 * (lane & 1);
+    const int k0 = lane >> 1;
+    const Q40Block* wr = reinterpret_cast<const Q40Block*>(sw + warp * row_bytes);
+
+    float total[NCOLS] = {};
+#pragma unroll 1
+    for (int chain = 0; chain < 4; ++chain) {
+        float c[NCOLS] = {};
+        for (int kbx = chain * 16 + k0; kbx < blocks_per_row; kbx += 64) {
+            const float d = wr[kbx].d;
+            const int va = load_int_b2(wr[kbx].qs, iqs), vb = load_int_b2(wr[kbx].qs, iqs + 1);
+            const int lo0 = va & 0x0f0f0f0f, hi0 = (va >> 4) & 0x0f0f0f0f;
+            const int lo1 = vb & 0x0f0f0f0f, hi1 = (vb >> 4) & 0x0f0f0f0f;
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * blocks_per_row + kbx;
+                const int* q8 = reinterpret_cast<const int*>(xb->qs);
+                const int x0 = __ldg(q8 + iqs), x1 = __ldg(q8 + iqs + 1);
+                const int x4 = __ldg(q8 + iqs + 4), x5 = __ldg(q8 + iqs + 5);
+                const float2 ds = __half22float2(__ldg(&xb->ds));
+                int s = 0;
+                s = DP4A(lo0, x0, s); s = DP4A(hi0, x4, s);
+                s = DP4A(lo1, x1, s); s = DP4A(hi1, x5, s);
+                c[j] += d * (s * ds.x - 4.0f * ds.y);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            total[j] = (chain == 0) ? c[j] : (total[j] + c[j]);
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float s = warp_sum(total[j]);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = s;
+    }
+#else
+    (void) w; (void) x; (void) y; (void) n_in; (void) n_out;
+    __trap();
+#endif
+}
+
+// Bit-exact 1-warp-per-row Q4_0 kernel with double-buffered 32-block (1,024-elem) 16B coalesced cp.async (or TMA 1D
+// bulk L2::evict_first when USE_TMA=true) weight + shared Q8_1 activation staging on SM121. Preserves the exact 4-chain
+// (stride-64 block) FP32 accumulation order of native_mmvq_multi_kernel (bitdiff=0 across T=1..8) for K % 1024 == 0
+// and 16B-aligned buffers.
+template <int NCOLS, bool USE_TMA = false>
 __launch_bounds__(128, 3)
 __global__ void native_q40_staged32_exact_kernel(const Q40Block* __restrict__ w, const Q81Block* __restrict__ x,
                                                  float* __restrict__ y, int n_in, int n_out) {
