@@ -361,20 +361,21 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 // weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
 // to its session's cache; the products run over every row.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only, bool xq, int state, bool idx_q_preq) {
+                        bool keys_only, bool xq, int state, bool idx_q_preq, bool skip_idx_q) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kwr = s.idx_kw.rows;
     const bool kv_only = keys_only && s.qkv_kv.w != nullptr && (!prompt_rows(rows) || s.qkv_kv.mx8_lt != nullptr);
     const int64_t ld = kv_only ? s.qkv_kv.rows : s.qkv.rows;
     const int64_t kv_off = kv_only ? 0 : qd;
-    const int H = keys_only ? 0 : g_.idx_heads;
+    const bool need_q = !keys_only && !skip_idx_q;
+    const int H = need_q ? g_.idx_heads : 0;
     const bool preq = prompt_rows(rows) && xq && prompt_ != nullptr;
     if (kv_only) mx8(w, s.qkv_kv, x, rows, w.proj, !xq);
     else if (preq) prompt_->mx8_preq(s.qkv, rows, w.proj, stream_);
     else mx8(w, s.qkv, x, rows, w.proj, !xq);
     if (preq) prompt_->bf16_preq(s.idx_kw.w, kwr, E, rows, w.kw, kwr, stream_);
     else bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
-    if (!keys_only) {
+    if (need_q) {
         if (idx_q_preq && preq && m_.prefill_lt() && s.idx_q.mx8_lt != nullptr) {
             const uint8_t* lc = reinterpret_cast<const uint8_t*>(w.xln);
             const uint8_t* ls = lc + (((size_t) rows * (size_t) E + 15) & ~(size_t) 15);
@@ -400,7 +401,13 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
                    float* out, bool xq, int state, bool out_bf16, bool idx_q_preq) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, idx_q_preq);
+    int64_t max_keys = keys;
+    if (!segs_.empty() && state != -1) {
+        max_keys = 0;
+        for (const Seg& sg : segs_)
+            if (sg.keys > max_keys) max_keys = sg.keys;
+    }
+    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, idx_q_preq, max_keys <= g_.top_k);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);

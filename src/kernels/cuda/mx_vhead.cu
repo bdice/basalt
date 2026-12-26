@@ -1033,7 +1033,10 @@ int vscore_grid(int n_out) {
     if (gm == 0) {
         int sms = 0, per_sm = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, mx_vscore_kernel<N_IN, 8>, v_warps(N_IN) * WARP, 0);
+        if (vhead_1bit_enabled())
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, mx_vscore1_kernel<N_IN, 4>, v_warps(N_IN) * WARP, 0);
+        else
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, mx_vscore_kernel<N_IN, 8>, v_warps(N_IN) * WARP, 0);
         gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
         grid_max[dev].store(gm, std::memory_order_release);
     }

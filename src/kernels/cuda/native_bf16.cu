@@ -166,6 +166,57 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
         const int r = t / NT, k = t % NT;
         if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = sum;
     }
+    pdl_launch_dependents();
+}
+
+// Fast bit-exact path for small-n_out, n_in==3072, n_tok<=4 (gdp.ab n_out=96, sdsa.idx_kw n_out=144):
+// 1 weight row per block fills all SMs (96 / 144 CTAs on 48 SMs), preloads all 6 uint32_t weight pairs
+// before pdl_wait() so weights arrive during the preceding kernel's PDL tail, and preserves exact FMA order.
+template <int NT>
+__global__ void __launch_bounds__(256, 4) bf16_f32_mmvf_3072_r1_kernel(
+    const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int64_t ldy, int n_tok, int n_out) {
+    const int t = threadIdx.x;
+    const int r0 = blockIdx.x;
+    uint32_t wreg[6];
+    const uint32_t* wrow = reinterpret_cast<const uint32_t*>(w + (size_t) r0 * 3072);
+#pragma unroll
+    for (int i = 0; i < 6; ++i) wreg[i] = wrow[t + i * 256];
+    pdl_wait();
+    __shared__ float partials[NT][32];
+    if (t < 32) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
+    }
+    __syncthreads();
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        const int pair = t + i * 256;
+        const uint32_t weight = wreg[i];
+        const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (k < n_tok) {
+                const float2 in = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair];
+                acc[k] = __fmaf_rn(w0, in.x, acc[k]);
+                acc[k] = __fmaf_rn(w1, in.y, acc[k]);
+            }
+        }
+    }
+    float sum = mmvf_warp_scatter<NT>(acc);
+    if ((t & 31) < NT) partials[t & 31][t / 32] = sum;
+    __syncthreads();
+    if (t < 32) {
+        float p[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k) p[k] = partials[k][t];
+        sum = mmvf_warp_scatter<NT>(p);
+    }
+    if (t < n_tok) y[(size_t) t * ldy + r0] = sum;
+    pdl_launch_dependents();
 }
 
 // A warp's P values summed over its 32 lanes as a reduce-scatter: lane l ends with the total of value index (l >> (5 -
@@ -442,6 +493,14 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         const cudaError_t r2 = cudaGetLastError();
         if (r2 != cudaSuccess)
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
+        return;
+    }
+    if (tiles == 1 && n_in == 3072 && n_tok <= 4 && n_out <= 256) {
+        launch_pdl(bf16_f32_mmvf_3072_r1_kernel<4>, dim3((unsigned) n_out, 1), dim3(256), 0, st, x, ldx, w, y, ldy, n_tok,
+                   (int) n_out);
+        const cudaError_t r1 = cudaGetLastError();
+        if (r1 != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r1));
         return;
     }
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
