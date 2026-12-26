@@ -341,6 +341,9 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
                  void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
+/// Pack strided indexer keys `c.idx[0..n_keys-1]` (stride cs) into contiguous 144B-strided [n_keys][144] buffer
+/// (128B E4M3 codes + 4B FP32 scale + 12B pad) for coalesced 16B cp.async loads in idx_scores.
+void idx_pack_keys(const SdsaCache& c, const int32_t* pos_last, int64_t max_keys, uint8_t* dst, void* stream);
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream);
 void idx_scores_f16(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

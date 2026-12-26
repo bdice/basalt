@@ -467,20 +467,38 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const bool use_f16 = !use_u8 && scores_f16 && !use_q8 && g_.top_k == 2048 && kb > 8192 && (idx_stride(sc) & 3) == 0;
         const int64_t cap = use_u8 ? w.score_cap * 4 : (use_f16 ? w.score_cap * 2 : w.score_cap);
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(std::min(w.pass, 1024), cap / std::max<int64_t>(kb, 1)));
+        static const bool pack_idx_on = [] {
+            if (const char* e = std::getenv("MISTRAL5_SDSA_PACK_IDX")) return e[0] != '0';
+            int dev = 0, maj = 0, min = 0;
+            return cudaGetDevice(&dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        SdsaCache sc_idx = sc;
+        // When att_mx8 is active, w.conv (shared with w.att) is dead throughout sdsa(); at >65K keys (where strided
+        // c.idx overflows GB10's 24 MiB L2), pack c.idx into contiguous 144B rows once per layer for 4x 16B cp.async.cg.
+        if (pack_idx_on && att_mx8 && !use_q8 && nrows > 0 && kb > 65536 && idx_stride(sc) > 144 &&
+            (size_t) kb * 144u <= (size_t) w.R * (size_t) g_.gdp.conv_cols() * sizeof(float)) {
+            uint8_t* packed = reinterpret_cast<uint8_t*>(w.conv);
+            idx_pack_keys(sc, pos + row0 + nrows - 1, kb, packed, stream_);
+            sc_idx.idx = packed;
+            sc_idx.cs = 144;
+        }
         auto run_idx = [&](int row_off, int n, int32_t* sel_out) {
             if (use_u8) {
                 uint8_t* s8 = reinterpret_cast<uint8_t*>(w.scores);
                 idx_scores_u8(w.qf + (size_t) row_off * H * g_.idx_dim, w.qw + (size_t) row_off * H, pos + row_off, n, H,
-                              g_.top_k, sc, kb, s8, kb, stream_);
+                              g_.top_k, sc_idx, kb, s8, kb, stream_);
                 idx_topk_u8(s8, kb, pos + row_off, n, g_.top_k, kb, sel_out, stream_);
             } else if (use_f16) {
                 uint16_t* s16 = reinterpret_cast<uint16_t*>(w.scores);
                 idx_scores_f16(w.qf + (size_t) row_off * H * g_.idx_dim, w.qw + (size_t) row_off * H, pos + row_off, n, H,
-                               g_.top_k, sc, kb, s16, kb, stream_);
+                               g_.top_k, sc_idx, kb, s16, kb, stream_);
                 idx_topk_f16(s16, kb, pos + row_off, n, g_.top_k, kb, sel_out, w.top_scr, stream_);
             } else {
                 idx_scores(w.qf + (size_t) row_off * H * g_.idx_dim, w.qw + (size_t) row_off * H, pos + row_off, n, H,
-                           g_.top_k, sc, kb, w.scores, kb, stream_);
+                           g_.top_k, sc_idx, kb, w.scores, kb, stream_);
                 idx_topk(w.scores, kb, pos + row_off, n, g_.top_k, kb, sel_out, w.top_scr, stream_);
             }
         };

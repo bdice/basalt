@@ -632,7 +632,23 @@ bool sdsa_opt_enabled() {
     return on;
 }
 
-template <typename ScoreT = float>
+__global__ void __launch_bounds__(256)
+idx_pack_keys_kernel(const uint8_t* __restrict__ src, int64_t cs, const int32_t* __restrict__ pos_last,
+                     int64_t max_keys, uint8_t* __restrict__ dst) {
+    // 1 warp (32 threads) packs 1 key: 32x uint32_t codes (128B) + 1x uint32_t scale (4B) -> 144B stride (16B-aligned).
+    // Bound by pos_last[0] + 1 so we never read past PooledKv's allocated pages when max_keys is rounded up.
+    bk::pdl_wait();
+    const int64_t n_keys = min(max_keys, (int64_t) pos_last[0] + 1);
+    const int64_t k = (int64_t) ((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int lane = threadIdx.x & 31;
+    if (k >= n_keys) return;
+    const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + (size_t) k * (size_t) cs);
+    uint32_t* dp = reinterpret_cast<uint32_t*>(dst + (size_t) k * 144u);
+    dp[lane] = sp[lane];
+    if (lane == 0) dp[32] = sp[32];
+}
+
+template <typename ScoreT = float, bool Packed144 = false>
 __global__ void __launch_bounds__(256, 2)
 idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
                        const int32_t* __restrict__ pos, int rows, int top_k,
@@ -655,16 +671,36 @@ idx_scores_tile_kernel(const float* __restrict__ qf, const float* __restrict__ q
     __syncthreads();
     if (key0 >= s_n) return;
     auto fetch = [&](int buf, int64_t base) {
+        if constexpr (Packed144) {
 #pragma unroll
-        for (int j = 0; j < 17; j++) {
-            const int flat = threadIdx.x + 256 * j, kk = flat / 33, col = flat % 33;
-            const int64_t i = base + kk;
-            if (flat < 4224) {
-                const uint8_t* p = idx + (size_t) min(i, s_n - 1) * cs + col * 4;
-                const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&stage[buf][kk][col]));
+            for (int j = 0; j < 4; ++j) {
+                const int idx16 = threadIdx.x + 256 * j;
+                const int kk = idx16 >> 3, c4 = idx16 & 7;
+                const int64_t i = base + kk;
+                const uint8_t* p = idx + (size_t) min(i, s_n - 1) * 144u + c4 * 16;
+                const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&stage[buf][kk][c4 * 4]));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(addr), "l"(p), "r"(i < s_n ? 16 : 0) : "memory");
+            }
+            if (threadIdx.x < 128) {
+                const int kk = threadIdx.x;
+                const int64_t i = base + kk;
+                const uint8_t* p = idx + (size_t) min(i, s_n - 1) * 144u + 128;
+                const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&stage[buf][kk][32]));
                 asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(addr), "l"(p), "r"(i < s_n ? 4 : 0) : "memory");
             }
-            if (j == 15 || j == 16) asm volatile("cp.async.commit_group;" ::: "memory");
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        } else {
+#pragma unroll
+            for (int j = 0; j < 17; j++) {
+                const int flat = threadIdx.x + 256 * j, kk = flat / 33, col = flat % 33;
+                const int64_t i = base + kk;
+                if (flat < 4224) {
+                    const uint8_t* p = idx + (size_t) min(i, s_n - 1) * cs + col * 4;
+                    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&stage[buf][kk][col]));
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(addr), "l"(p), "r"(i < s_n ? 4 : 0) : "memory");
+                }
+                if (j == 15 || j == 16) asm volatile("cp.async.commit_group;" ::: "memory");
+            }
         }
     };
     fetch(0, key0);
@@ -1127,6 +1163,15 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     check("idx_prepare");
 }
 
+void idx_pack_keys(const SdsaCache& c, const int32_t* pos_last, int64_t max_keys, uint8_t* dst, void* stream) {
+    if (max_keys <= 0) return;
+    // 1 warp packs 1 key -> 256 threads (8 warps) pack 8 keys per CTA.
+    const unsigned blocks = (unsigned) ((max_keys + 7) / 8);
+    bk::launch_pdl(idx_pack_keys_kernel, dim3(blocks), dim3(256), 0, (cudaStream_t) stream, c.idx, idx_stride(c),
+                   pos_last, max_keys, dst);
+    check("idx_pack_keys");
+}
+
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
@@ -1143,8 +1188,12 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
         const int64_t width = (int64_t) kScoreKeys * tiles;
         const dim3 grid((unsigned) ((rows + kScoreRows - 1) / kScoreRows),
                         (unsigned) ((max_keys + width - 1) / width));
-        bk::launch_pdl(idx_scores_tile_kernel<float>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld,
-                       tiles);
+        if (cs == 144)
+            bk::launch_pdl(idx_scores_tile_kernel<float, true>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                           cs, scores, ld, tiles);
+        else
+            bk::launch_pdl(idx_scores_tile_kernel<float, false>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                           cs, scores, ld, tiles);
     } else {
         const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
                         (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
@@ -1164,8 +1213,12 @@ void idx_scores_f16(const float* qf, const float* qw, const int32_t* pos, int ro
     const int64_t width = (int64_t) kScoreKeys * tiles;
     const dim3 grid((unsigned) ((rows + kScoreRows - 1) / kScoreRows),
                     (unsigned) ((max_keys + width - 1) / width));
-    bk::launch_pdl(idx_scores_tile_kernel<uint16_t>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld,
-                   tiles);
+    if (cs == 144)
+        bk::launch_pdl(idx_scores_tile_kernel<uint16_t, true>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                       cs, scores, ld, tiles);
+    else
+        bk::launch_pdl(idx_scores_tile_kernel<uint16_t, false>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                       cs, scores, ld, tiles);
     check("idx_scores_f16");
 }
 
@@ -1179,8 +1232,12 @@ void idx_scores_u8(const float* qf, const float* qw, const int32_t* pos, int row
     const int64_t width = (int64_t) kScoreKeys * tiles;
     const dim3 grid((unsigned) ((rows + kScoreRows - 1) / kScoreRows),
                     (unsigned) ((max_keys + width - 1) / width));
-    bk::launch_pdl(idx_scores_tile_kernel<uint8_t>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld,
-                   tiles);
+    if (cs == 144)
+        bk::launch_pdl(idx_scores_tile_kernel<uint8_t, true>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                       cs, scores, ld, tiles);
+    else
+        bk::launch_pdl(idx_scores_tile_kernel<uint8_t, false>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx,
+                       cs, scores, ld, tiles);
     check("idx_scores_u8");
 }
 
