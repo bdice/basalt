@@ -504,10 +504,8 @@ bool Session::settle(int64_t pos, std::string& err) {
             cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
         }
     } else {
-        for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+        gdp_scan_layers(rec_conv_, (int64_t) kRows * cc, rec_ab_, abw, (int64_t) kRows * abw, gs_, sf, g_.gdp_layers(), n, gs,
+                        stream_);
     }
     if (gconv_inplace_ && n == 1) {
         gconv_head_ = (uint8_t) ((gconv_head_ + 1) % 3);

@@ -232,6 +232,9 @@ void gdp_conv_prep_bf16_out(const uint16_t* proj, int64_t ld, const float* w, co
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
+/// Batched state-only gdp_scan across all `layers` GDP layers in one launch (skips q load and output dot product).
+void gdp_scan_layers(const float* conv, int64_t conv_stride, const float* ab, int64_t ld_ab, int64_t ab_stride,
+                     float* state, size_t state_stride, int layers, int rows, const GdpShape& s, void* stream);
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
 /// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
 /// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
