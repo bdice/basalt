@@ -426,21 +426,40 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         cp_async4(as + ACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
     if constexpr (NeuronMajor) {
-        const int pitch = half * 2;
+        if constexpr (GATHER) {
+            const uint8_t* w_tile = w_src + (size_t) rb * (size_t) w_cols * 64 + (size_t) kt * kBK * 64;
 #pragma unroll
-        for (int i = threadIdx.x; i < kBK * kBR / 32; i += kThreads) {
-            const int k = kt * kBK + i / 4;
+            for (int i = threadIdx.x; i < kBK * kBR / 32; i += kThreads) {
+                const int k = kt * kBK + (i >> 2);
 #if __CUDA_ARCH__ == 1210
-            const int dst = i ^ ((k >> 1) & 3);
+                const int dst = i ^ ((k >> 1) & 3);
 #else
-            const int dst = i;
+                const int dst = i;
 #endif
-            cp_async16(bs + 16 * dst, w_src + (size_t) k * half + rb * 64 + (i % 4) * 16);
-        }
-        if (threadIdx.x < 32) {
-            const int b = kt * 4 + threadIdx.x / 8;
-            cp_async16(bs + 8192 + threadIdx.x * 16,
-                       w_src + (size_t) w_cols * half + b * pitch + rb * kBR + (threadIdx.x % 8) * 16);
+                cp_async16(bs + 16 * dst, w_tile + (size_t) i * 16);
+            }
+            if (threadIdx.x < 32) {
+                cp_async16(bs + 8192 + threadIdx.x * 16,
+                           w_src + (size_t) w_cols * half + (size_t) rb * (size_t) (w_cols >> 5) * kBR +
+                               (size_t) kt * 512 + threadIdx.x * 16);
+            }
+        } else {
+            const int pitch = half * 2;
+#pragma unroll
+            for (int i = threadIdx.x; i < kBK * kBR / 32; i += kThreads) {
+                const int k = kt * kBK + i / 4;
+#if __CUDA_ARCH__ == 1210
+                const int dst = i ^ ((k >> 1) & 3);
+#else
+                const int dst = i;
+#endif
+                cp_async16(bs + 16 * dst, w_src + (size_t) k * half + rb * 64 + (i % 4) * 16);
+            }
+            if (threadIdx.x < 32) {
+                const int b = kt * 4 + threadIdx.x / 8;
+                cp_async16(bs + 8192 + threadIdx.x * 16,
+                           w_src + (size_t) w_cols * half + b * pitch + rb * kBR + (threadIdx.x % 8) * 16);
+            }
         }
     } else if constexpr (W4) {
         for (int i = threadIdx.x; i < kBR * (kB4Row / 4); i += kThreads) {
@@ -1696,6 +1715,10 @@ void run(const Product& p, void* stream) {
         if (cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
+                cudaSuccess ||
+            cudaFuncSetAttribute(gemm_kernel<true, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
+                cudaSuccess ||
+            cudaFuncSetAttribute(gemm_kernel<false, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess) {
             basalt::log::error("basalt", "prefill mxfp8: shared-memory opt-in failed");
             std::exit(1);
@@ -1776,8 +1799,10 @@ void run(const Product& p, void* stream) {
             if (p.neuron_major && !p.ids) gemm_w4a4_kernel<false, true><<<wgrid, kThreads, kSmemBytesW4A4, s>>>(a);
             else if (p.ids) gemm_w4a4_kernel<true, false><<<wgrid, kThreads, kSmemBytesW4A4Al, s>>>(a);
             else            gemm_w4a4_kernel<false, false><<<wgrid, kThreads, kSmemBytesW4A4Al, s>>>(a);
-        } else if (p.neuron_major && !p.ids) gemm_kernel<false, false, true, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
-        else if (p.ids) gemm_kernel<true, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+        } else if (p.neuron_major) {
+            if (p.ids) gemm_kernel<true, false, true, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+            else       gemm_kernel<false, false, true, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+        } else if (p.ids) gemm_kernel<true, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
         else       gemm_kernel<false, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
     }
     else if (p.ids && p.swiglu)  gemm_kernel<true, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);

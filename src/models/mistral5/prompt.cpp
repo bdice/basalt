@@ -1042,13 +1042,36 @@ int prefill_w4a4_mode() {
     }();
     return mode;
 }
+int prefill_short_w4a8_max_rows() {
+    static const int cap = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_SHORT_W4A8")) {
+            const int v = std::atoi(e);
+            if (v <= 0) return 0;
+            return std::min(v == 1 ? 1024 : v, 1024);
+        }
+        int d = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            maj == 12 && min == 1)
+            return 1024;
+        return 0;
+    }();
+    return cap;
+}
+
+int prefill_w4a4_for_rows(int rows) {
+    const int mode = prefill_w4a4_mode();
+    if (mode > 0 && rows <= prefill_short_w4a8_max_rows()) return 0;
+    return mode;
+}
 }  // namespace
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, uint16_t* out_bf16) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
-    const int w4a4 = prefill_w4a4_mode();
+    const int w4a4 = prefill_w4a4_for_rows(rows);
     const bool up_nv4 = w4a4 >= 3;
     const bool up_w4a4 = w4a4 == 2;
     const bool up_fast = up_nv4 || up_w4a4;
@@ -1101,7 +1124,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
-    const int w4a4 = prefill_w4a4_mode();
+    const int w4a4 = prefill_w4a4_for_rows(rows);
     if (w4a4 >= 3) mx::quantize_tokens_nvfp4_split(lat, rows, LT, LT, xq_lat_, st);
     else if (w4a4 == 2) mx::quantize_tokens_mxfp4(lat, rows, LT, LT, xq_lat_, st);
     else mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
