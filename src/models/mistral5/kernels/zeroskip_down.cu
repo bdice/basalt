@@ -728,27 +728,38 @@ __device__ __forceinline__ int e2m1_x2_pack4_u32(uint32_t w4_nibs) {
 // Single-CTA (SPLIT_K2=false) processes both K halves sequentially for rows > 8 (zeroskip_up_nm);
 // Split-K2 (SPLIT_K2=true) launches dim3(32, 2, np) = 64 CTAs/expert, each doing ONE linear 24,576 B
 // cp.async.cg.16 burst, ONE __syncthreads(), warp-shuffle reduction (0 red[] SMEM), and 3 CTAs/SM!
-template <bool SPLIT_K2>
+template <bool SPLIT_K2, bool USE_TMA = false>
 __global__ void __launch_bounds__(256, 3)
 a37_fast_up_nm_tiled(const unsigned long long* blobs, const int* gs, const int* ng, const int* tok,
                      const block_q8_1* xq, int np, float* s) {
+    __shared__ alignas(16) uint8_t sw[384][64];         // 24,576 B (100% linear contiguous!)
+    __shared__ alignas(16) uint8_t ss[12][128];         //  1,536 B (100% linear contiguous!)
+    __shared__ alignas(16) uint8_t sx[8 * 432];         //  3,456 B (up to 8 tokens x 12 K32 blocks; total 29,576 B -> 3 CTAs/SM!)
+    const int tid = threadIdx.x;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __shared__ alignas(8) uint64_t mbar;
+    uint32_t mb_phase = 0u;
+    if constexpr (USE_TMA) {
+        if (tid == 0) {
+            const unsigned mb = (unsigned) __cvta_generic_to_shared(&mbar);
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(mb) : "memory");
+        }
+        __syncthreads();
+    }
+#endif
     pdl_wait();
     const int g = SPLIT_K2 ? (int) blockIdx.z : (int) blockIdx.y;
     if (g >= *ng) return;
     const int tile = (int) blockIdx.x;                  // 0..31 (128 output rows)
     const int ks0 = SPLIT_K2 ? (int) blockIdx.y : 0;    // 0 or 1 (384 K each = 12 K32 blocks)
     const int ks1 = SPLIT_K2 ? (ks0 + 1) : 2;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int warp = tid >> 5, lane = tid & 31;
     const int p = warp * 8 + (lane & 7);                // 64 pairs across 8 warps
     const int kq = lane >> 3;                           // 4 K-quarters (3 K32 blocks each) inside each warp
     const int r_lo = (p & 15) + ((p >> 4) << 5);
     const int r_hi = r_lo + 16;
     const int first = gs[g], ne = gs[g + 1] - first;
     if (ne <= 0) return;
-
-    __shared__ alignas(16) uint8_t sw[384][64];         // 24,576 B (100% linear contiguous!)
-    __shared__ alignas(16) uint8_t ss[12][128];         //  1,536 B (100% linear contiguous!)
-    __shared__ alignas(16) uint8_t sx[8 * 432];         //  3,456 B (up to 8 tokens x 12 K32 blocks; total 29,568 B -> 3 CTAs/SM!)
 
     const uint8_t* w_src = reinterpret_cast<const uint8_t*>(blobs[g]);
     const size_t half_off = (tile >= 16 ? (size_t) np * 4096 : 0) + (SPLIT_K2 && ks0 ? (size_t) np * 2048 : 0);
@@ -760,18 +771,46 @@ a37_fast_up_nm_tiled(const unsigned long long* blobs, const int* gs, const int* 
     for (int l0 = 0; l0 < ne; l0 += 8) {
         const int nc = (ne - l0) < 8 ? (ne - l0) : 8;
         for (int ks = ks0; ks < ks1; ++ks) {
-            if (l0 > 0 || ks > ks0) __syncthreads();
+            if (l0 > 0 || ks > ks0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+                if constexpr (USE_TMA) asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
+                __syncthreads();
+            }
             const uint8_t* w_tile = w_src + (size_t) tile * 49152 + (size_t) ks * 24576;
             const uint8_t* s_tile = w_src + 1572864ull + (size_t) tile * 3072 + (size_t) ks * 1536;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            if constexpr (USE_TMA) {
+                // 2 TMA 1D bulk transfers with L2::evict_first keep 42-57 MiB/layer of one-shot W_up from evicting
+                // split-K2 s[], gs_, and KV out of L2, while replacing 1,632 per-thread cp.async instructions.
+                if (tid == 0) {
+                    uint64_t pol;
+                    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+                    const unsigned mb = (unsigned) __cvta_generic_to_shared(&mbar);
+                    const unsigned sw_a = (unsigned) __cvta_generic_to_shared(&sw[0][0]);
+                    const unsigned ss_a = (unsigned) __cvta_generic_to_shared(&ss[0][0]);
+                    asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], 26112;" ::"r"(mb) : "memory");
+                    asm volatile(
+                        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], 24576, [%2], %3;"
+                        ::"r"(sw_a), "l"(w_tile), "r"(mb), "l"(pol) : "memory");
+                    asm volatile(
+                        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], 1536, [%2], %3;"
+                        ::"r"(ss_a), "l"(s_tile), "r"(mb), "l"(pol) : "memory");
+                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(mb) : "memory");
+                }
+            } else
+#endif
+            {
 #pragma unroll
-            for (int it = 0; it < 6; ++it) {
-                const int i = tid + it * 256;
-                const unsigned sa = (unsigned) __cvta_generic_to_shared(&sw[0][0] + 16 * i);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(w_tile + 16 * i));
-            }
-            if (tid < 96) {
-                const unsigned sa = (unsigned) __cvta_generic_to_shared(&ss[0][0] + 16 * tid);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(s_tile + 16 * tid));
+                for (int it = 0; it < 6; ++it) {
+                    const int i = tid + it * 256;
+                    const unsigned sa = (unsigned) __cvta_generic_to_shared(&sw[0][0] + 16 * i);
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(w_tile + 16 * i));
+                }
+                if (tid < 96) {
+                    const unsigned sa = (unsigned) __cvta_generic_to_shared(&ss[0][0] + 16 * tid);
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(s_tile + 16 * tid));
+                }
             }
             for (int i = tid; i < nc * 27; i += 256)
                 mxfp4_cp_async_ca_16(
@@ -779,6 +818,16 @@ a37_fast_up_nm_tiled(const unsigned long long* blobs, const int* gs, const int* 
                     reinterpret_cast<const uint8_t*>(xq + tok[first + l0 + i / 27] * 24 + ks * 12) + 16 * (i % 27));
             mxfp4_cp_async_commit();
             mxfp4_cp_async_wait<0>();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            if constexpr (USE_TMA) {
+                const unsigned mb = (unsigned) __cvta_generic_to_shared(&mbar);
+                asm volatile("{\n.reg .pred done;\nwait_%=:\n"
+                             "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
+                             "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n"
+                             ::"r"(mb), "r"(mb_phase), "r"(0x989680u) : "memory");
+                mb_phase ^= 1u;
+            }
+#endif
             __syncthreads();
 
             for (int lc = 0; lc < nc; ++lc) {
@@ -841,11 +890,27 @@ a37_fast_up_nm_tiled(const unsigned long long* blobs, const int* gs, const int* 
 
 namespace basalt::models::mistral5 {
 
+static bool up_tma_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_UP_TMA")) return e[0] != '0';
+        int dev = 0, maj = 0, min = 0;
+        return cudaGetDevice(&dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
 void zeroskip_up_nm(const unsigned long long* bp, const int32_t* gs, const int32_t* ng, const int32_t* et,
                     int cap_groups, int cap_entries, const void* xq, void* scr, void* stream) {
     cudaStream_t st = (cudaStream_t) stream;
-    kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<false>, dim3(32, (unsigned) cap_groups), dim3(256), 0, st,
-                        bp, gs, ng, et, static_cast<const block_q8_1*>(xq), cap_entries, static_cast<float*>(scr));
+    if (up_tma_enabled() && cap_entries >= 24)
+        kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<false, true>, dim3(32, (unsigned) cap_groups), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), cap_entries, static_cast<float*>(scr));
+    else
+        kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<false, false>, dim3(32, (unsigned) cap_groups), dim3(256), 0, st,
+                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), cap_entries, static_cast<float*>(scr));
     check("zeroskip_up_nm");
 }
 
@@ -856,8 +921,12 @@ void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp
     cudaStream_t st = (cudaStream_t) stream;
     float* s = static_cast<float*>(scr);
     if (up_nm) {
-        kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<true>, dim3(32, 2, (unsigned) np), dim3(256), 0, st,
-                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        if (up_tma_enabled() && np >= 24)
+            kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<true, true>, dim3(32, 2, (unsigned) np), dim3(256), 0, st,
+                                bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        else
+            kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<true, false>, dim3(32, 2, (unsigned) np), dim3(256), 0, st,
+                                bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
         kernels::launch_pdl(relu2_compact_groups_kernel<true>, dim3((unsigned) np), dim3(512), 0, st,
                             s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt, np);
     } else {
@@ -882,8 +951,12 @@ void zeroskip_a37_moe_combine_q8(const unsigned long long* bp, const unsigned lo
     const int np = rows * k;
     float* s = static_cast<float*>(scr);
     if (up_nm) {
-        kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<true>, dim3(32, 2, (unsigned) np), dim3(256), 0, st,
-                            bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        if (up_tma_enabled() && np >= 24)
+            kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<true, true>, dim3(32, 2, (unsigned) np), dim3(256), 0, st,
+                                bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
+        else
+            kernels::launch_pdl(kernels::a37_fast_up_nm_tiled<true, false>, dim3(32, 2, (unsigned) np), dim3(256), 0, st,
+                                bp, gs, ng, et, static_cast<const block_q8_1*>(xq), np, s);
         kernels::launch_pdl(relu2_compact_groups_kernel<true>, dim3((unsigned) np), dim3(512), 0, st,
                             s, s + (size_t) np * kNff, gs, ng, 16.f, s + (size_t) 2 * np * kNff, ids, cnt, np);
     } else {
