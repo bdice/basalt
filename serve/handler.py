@@ -186,8 +186,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 v = (self.headers.get(h) or "").strip()
                 if v:
                     return v
-            v = req.get("session_id") if isinstance(req, dict) else None
-            return v if isinstance(v, str) and v else None
+            if isinstance(req, dict):
+                for key in ("session_id", "prompt_cache_key", "user"):
+                    v = req.get(key)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+            return None
 
         def _pin_session(self) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""

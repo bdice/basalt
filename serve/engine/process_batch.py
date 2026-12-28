@@ -118,7 +118,10 @@ class EngineBatch:
                 handle, meet, epoch, turns = held["handle"], [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet, turns = self._meet(handle, self.gen, adapter) if adapter else self._meet(handle, self.gen)
+                if not any(self.slot_held) and not any(self.slot_busy):
+                    meet, turns = [0] * len(snap), set()
+                else:
+                    meet, turns = self._meet(handle, self.gen, adapter) if adapter else self._meet(handle, self.gen)
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
@@ -223,7 +226,7 @@ class EngineBatch:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         stop_sent = False
-        place = self.admission.arrive()   # this request's place in the line for KV room
+        place = self.admission.arrive(small=to_read() <= 4096)   # this request's place in the line for KV room
         solo_again = 0
         whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
         # _start clears batch while loading. Keep the request's counters through a restart or a

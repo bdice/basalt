@@ -97,6 +97,7 @@ public:
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
+    void plp_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.
@@ -374,7 +375,7 @@ public:
         n_draft_neural_ = n_draft_;
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
+        if (rt_.sfx && ppl == nullptr && n_draft_ >= 3 && n_draft_ < max_window() - 1) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
             const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);

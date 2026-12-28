@@ -133,10 +133,17 @@ class Monitor:
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
         try:
-            raw = json.dumps(req, ensure_ascii=False, indent=2)
+            parts, n, cut = [], 0, False
+            for chunk in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(req):
+                if n + len(chunk) > CHARS:
+                    parts.append(chunk[:CHARS - n])
+                    cut = True
+                    break
+                parts.append(chunk)
+                n += len(chunk)
+            text = "".join(parts)
         except (TypeError, ValueError):
-            raw = repr(req)
-        text, cut = _truncate(raw)
+            text, cut = _truncate(repr(req))
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,
                   "started_at": time.time(), "finished_at": None, "state": "queued",

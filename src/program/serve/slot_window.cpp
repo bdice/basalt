@@ -335,10 +335,10 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.produced;
         ++sl.p;
         sl.x = y;
-        if (sl.sfx) sl.sfx->append(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
+        if (sl.sfx && fin == nullptr) sl.sfx->append(y);
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
@@ -485,7 +485,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         sl.n_dr_neural = sl.n_dr;
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+        if (lone_round && sl.sfx && sl.n_dr >= 3 && sl.n_dr < max_n) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
             const basalt::kernels::SamplerParams& ssp = slot_sampling[(size_t) b];

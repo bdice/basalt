@@ -405,6 +405,10 @@ public:
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
+    /// Teacher-forced prompt log probabilities for tokens[1..n-1] conditioned on tokens[0..n-2].
+    virtual Result prompt_logprobs(const int32_t*, int, std::vector<float>&) {
+        return {Status::NotImplemented, "prompt logprobs not implemented for this model"};
+    }
     /// True when the last decode_window ran uncaptured: its time is not what a window of its shape costs.
     virtual bool window_cold() const { return false; }
     /// The running totals behind a window's time (core/window_parts.hpp); false when the model keeps none.  The

@@ -284,6 +284,10 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    if (line.rfind("PLP ", 0) == 0) {
+        plp_command(line);
+        return Flow::next;
+    }
     if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
         clear_conversation_cache();
         return Flow::next;

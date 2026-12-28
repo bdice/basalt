@@ -37,6 +37,7 @@ class EngineRun:
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
         self.cache_pending = False                     # a timed-out clear still owes one reply on this run
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
+        self.plp_q: queue.Queue = queue.Queue()         # the PLP answers, never a reply line
         self.on_left = None                             # called with the engine's answers to LEFT
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
@@ -125,6 +126,9 @@ class EngineRun:
                 if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
                     cache_q.put(line)
                     continue
+                if line.startswith("PLP "):                 # the answer to PLP; never a reply line
+                    self.plp_q.put(line)
+                    continue
                 if line.startswith("ERR engine_exit: "):
                     # The child is exiting, but its teardown can outlast an immediate retry.
                     # Publish EOF to every queue only after this run is marked ended.
@@ -173,6 +177,7 @@ class EngineRun:
             prompt_q.put(None)
             trace_q.put(None)
             cache_q.put(None)
+            self.plp_q.put(None)
             for q in slot_q:
                 q.put(None)
             with slot_cv:

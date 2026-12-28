@@ -732,7 +732,7 @@ bool Runtime::batch_round() {
         if (have_parts) gap_offload_ms += std::min(win_ms, std::max(0.0, gp.cpu_offload_ms));
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
-        if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
+        if (dcost_on && n_act > 1 && cap > n_act && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
             const double obs_ms = win_ms - ss[0]->window_capture_ms();
             if (obs_ms > 0.0) dcost.observe(group_rows, obs_ms);
         }
@@ -756,15 +756,17 @@ bool Runtime::batch_round() {
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
         const int n_next = std::max(1, n_act - round_fin);
-        const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
+        const int next_cap = slot_session(act[0]).round_rows(n_next);
+        const int next_spec_cap = dcost_on ? std::min(next_cap, n_next * per_slot_cap) : next_cap;
+        const int next_most = std::min(full_window_rows(next_cap, n_next),
                                        slot_session(act[0]).max_window()) - 1;
         for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
             if (confident && wins[i].want > 0)
-                wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
-            else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+                wins[i].want = n_next * (kSpecMin + 1) > next_cap ? std::max(0, (next_cap + n_next - 1) / n_next - 1) : kSpecMax;
+            else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (next_spec_cap + n_next - 1) / n_next - 1)));
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
             if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
@@ -785,8 +787,7 @@ bool Runtime::batch_round() {
         struct Resume {
             ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
         } resume;
-        // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
-        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
+        // Launch draft_batch before emitting tokens so host stdio formatting overlaps with GPU draft launches.
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
@@ -796,6 +797,7 @@ bool Runtime::batch_round() {
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
+        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
         stats_lookups_end();
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;

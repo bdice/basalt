@@ -21,7 +21,7 @@ class MediaCache {
     uint64_t serial_ = 0;
     std::string epoch_;
 public:
-    explicit MediaCache(size_t budget = 256ull << 20) : budget_(budget) {}
+    explicit MediaCache(size_t budget = 1024ull << 20) : budget_(budget) {}
 
     std::string put(Block block) {
         const size_t bytes = block.rows->size() * sizeof(float);

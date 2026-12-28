@@ -1,6 +1,8 @@
 // src/model/batch_driver.cpp - decode_batch for any model (batch_driver.hpp).
 #include "basalt/model/batch_driver.hpp"
 
+#include <chrono>
+
 namespace basalt::model {
 
 Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeRequest* reqs, int n) {
@@ -56,6 +58,8 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
             for (int i = 0; i < n; ++i) key.push_back((uint64_t) (uintptr_t) ss[(size_t) i]);
         key.push_back((uint64_t) w.rows);
     }
+    last_capture_ms_ = 0.0;
+    last_window_cold_ = false;
     BatchShared& sh = batch_shared();
     if (!batch_captured()) {
         if (!batch_forward(v, err)) {
@@ -68,6 +72,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
     } else if (core::CapturedGraph* g = sh.graphs.find(key)) {
         if (!g->launch(st, err)) return {Status::Error, who + ": " + err};
     } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
+        last_window_cold_ = true;
         sh.seen.insert(std::move(key), uint8_t(BatchShared::kSeenOnce));
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
     } else if (*seen == BatchShared::kGraphless || batch_capture_held().load(std::memory_order_relaxed)) {
@@ -76,6 +81,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
         // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
         // the card runs the window
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
+        const auto cap_t0 = std::chrono::steady_clock::now();
         core::CapturedGraph fresh;
         if (!fresh.begin(st, err)) return {Status::Error, who + ": " + err};
         const auto drop = [&] {   // the stream leaves the capture before the window's end syncs it
@@ -96,6 +102,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
             return {Status::Error, who + ": " + err};
         }
         if (!fresh.end(st, err)) {
+            last_capture_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
             // the graph's own device memory is what the card is short of: this window ran direct above and the
             // composition keeps running without a graph; any other failure fails the window
             if (fresh.status() != cudaErrorMemoryAllocation) return {Status::Error, who + ": " + err};
@@ -108,6 +115,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
             }
             *seen = BatchShared::kGraphless;
         } else {
+            last_capture_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
             sh.graphs.insert(std::move(key), std::move(fresh));
         }
     }

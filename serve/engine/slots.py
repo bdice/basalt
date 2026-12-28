@@ -15,10 +15,13 @@ class Waiter:
 
 class RoomWaiter:
     """A request's place in the line for KV room: `arrival` orders it, `ends` is the slot-end count when it last asked."""
-    __slots__ = ("arrival", "ends")
+    __slots__ = ("arrival", "ends", "small", "bypasses")
 
-    def __init__(self, arrival: int):
-        self.arrival, self.ends = arrival, None
+    def __init__(self, arrival: int, small: bool = False):
+        self.arrival, self.ends, self.small, self.bypasses = arrival, None, small, 0
+
+
+ROOM_BYPASS_MAX = 4   # max small requests that may bypass a stalled large head waiter before it retries
 
 
 class AdmissionQueue:
@@ -46,9 +49,9 @@ class AdmissionQueue:
                       not (waiter.blocked and waiter.blocked())), None)
         return first is w
 
-    def arrive(self) -> RoomWaiter:
+    def arrive(self, small: bool = False) -> RoomWaiter:
         """A request's place for KV room, fixed for its life: older requests are served first."""
-        return RoomWaiter(next(self._arrivals))
+        return RoomWaiter(next(self._arrivals), small=small)
 
     def _room_enter(self, w: RoomWaiter) -> None:
         if w not in self.room:
@@ -57,11 +60,17 @@ class AdmissionQueue:
 
     def room_may_ask(self, w: RoomWaiter, ends: int, idle: bool) -> bool:
         """Whether `w` may ask the engine for room now. With nobody waiting for room any request may; once one waits,
-        only the oldest asks, and only after a slot ended since its last ask (or when no slot runs)."""
+        only the oldest asks, and only after a slot ended since its last ask (or when no slot runs). A small request
+        may bypass a large stalled head waiter (up to ROOM_BYPASS_MAX times) while the head waits for a slot to end."""
         if not self.room:
             return True
         self._room_enter(w)
-        return self.room[0] is w and (w.ends is None or w.ends != ends or idle)
+        head = self.room[0]
+        if head is w:
+            return w.ends is None or w.ends != ends or idle
+        if w.small and not head.small and head.ends == ends and not idle and head.bypasses < ROOM_BYPASS_MAX:
+            return w.ends is None or w.ends != ends
+        return False
 
     def room_refused(self, w: RoomWaiter, ends: int) -> None:
         """The engine had no room for `w`: it keeps its place and asks again after the next slot end."""
@@ -73,9 +82,12 @@ class AdmissionQueue:
         if w not in self.room:
             return
         head = self.room[0] is w
+        if not head and w.small and not self.room[0].small:
+            self.room[0].bypasses += 1
         self.room.remove(w)
         if head and self.room:
             self.room[0].ends = None
+            self.room[0].bypasses = 0
 
     def __len__(self) -> int:
         return len(self.waiters)

@@ -189,8 +189,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     self._start_request(st, rate, par, wait_key, path, ids, max_new)
                     # restart a dead or unloaded engine; parallel requests serialize this start on the fifo
                     try:
-                        with (self.fifo if par else contextlib.nullcontext()):
-                            self.ensure_loaded()
+                        if not (par and not self.external_sleep and self.boot_error is None and self.loaded()
+                                and not self._vision_down() and getattr(self.engine, "asleep", False) is not True):
+                            with (self.fifo if par else contextlib.nullcontext()):
+                                self.ensure_loaded()
                         gprompt0 = None
                         if forced_now and has_grammar:
                             if isinstance(ids, PromptText) and ids.tail:

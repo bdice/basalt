@@ -133,7 +133,12 @@ protected:
     virtual bool batch_forward_stage0(const BatchView&, std::string&) { return false; }
     virtual bool batch_forward_stage1(const BatchView&, std::string&) { return false; }
 
+    double window_capture_ms() const override { return last_capture_ms_; }
+    bool window_cold() const override { return last_window_cold_; }
+
 private:
+    double last_capture_ms_ = 0.0;
+    bool last_window_cold_ = false;
     struct SplitStageState {
         bool active = false;
         BatchWindow w;

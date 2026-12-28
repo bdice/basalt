@@ -324,18 +324,31 @@ class EngineSlots:
         Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
         entry = [plen, int(after_epoch is not None), asked, plen]
 
-        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
+        def blocked(e) -> bool:     # another waiter must precede e (slot_cv held)
+            if any(x is not e and x[0] * 2 <= e[0] and x[0] < e[0] for x in self.wait_lens):
+                return True         # a much shorter request waits
+            if not e[1] and self._behind_read(e[0]):
+                return True         # a read that gave way this request may not pass waits
+            return False
 
-        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and self._behind_read(entry[0])
+        def my_turn() -> bool:      # FIFO among unblocked waiters (acyclic; prevents A->C->B->A cycle)
+            if blocked(entry):
+                return False
+            for e in self.wait_lens:
+                if e is entry:
+                    return True
+                if blocked(e):
+                    continue
+                if entry[1] and not e[1]:
+                    continue        # a resuming read that gave way finishes before fresh comparable reads
+                return False
+            return True
         with self.slot_cv:
             self.waiting += 1
             if asked is not None:
                 entry[0] = max(1, plen - (getattr(self, "held_tokens", {}).get(asked) or 0))
             self.wait_lens.append(entry)
-            if entry[1]:            # a shorter request may now pass the longer ones in the slot line
-                self.slot_cv.notify_all()
+            self.slot_cv.notify_all()
         beat = time.monotonic()
         acquired = False
         try:
@@ -344,12 +357,12 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
+                    turn = my_turn()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = shorter() or gave_way()
-                    if self.alive() and not getattr(self, "starting", False) and not behind:
+                        ready = my_turn()
+                    if self.alive() and not getattr(self, "starting", False) and ready:
                         acquired = True
                         break
                     self.ctl.release()                  # died or restarting while acquiring, or another goes first
@@ -574,7 +587,12 @@ class EngineSlots:
                 return head
             if prefer in pool and 0 < meet[prefer] and self.slot_owner.get(prefer) in (None, session):
                 return prefer
-            return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
+            min_park = int(getattr(self, "conversation_cache_min_tokens", 4096) or 0)
+            def victim_key(b: int):
+                h = self.slot_held[b]
+                tier = 0 if h == 0 else (1 if min_park > 0 and h < min_park else 2)
+                return (tier, self.slot_used[b])
+            return min(pool, key=victim_key)
 
         def place(pool: list[int], own=(), new_session: bool = False) -> int:
             # a shared start is not worth a conversation more than twice as long, which would be read again when it goes on

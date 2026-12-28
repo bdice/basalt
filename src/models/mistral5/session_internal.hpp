@@ -216,8 +216,8 @@ public:
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
     }
-    bool window_cold() const override { return window_cold_; }
-    double window_capture_ms() const override { return capture_ms_; }
+    bool window_cold() const override { return window_cold_ || BatchSession::window_cold(); }
+    double window_capture_ms() const override { return std::max(capture_ms_, BatchSession::window_capture_ms()); }
     double off_card_expert_share() const override;
     // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
     int prompt_fold_window() const override { return kRows; }
@@ -286,6 +286,7 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result prompt_logprobs(const int32_t* tokens, int n, std::vector<float>& out) override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
@@ -393,10 +394,12 @@ private:
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
+    bool score_prompt_logprobs(Work& w, const float* hn, const int32_t* targets, int count, float* out, std::string& err);
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
-                      const model::PrefillTextSpan* text = nullptr);
+                      const model::PrefillTextSpan* text = nullptr,
+                      const int32_t* lp_targets = nullptr, float* lp_out = nullptr);
     bool prompt_end(std::string& err, bool defer_peer = false);
     bool can_resize() const;
     bool sync_experts(std::string& err);
