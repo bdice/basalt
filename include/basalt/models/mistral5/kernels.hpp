@@ -390,6 +390,8 @@ void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float the
                 void* stream);
 /// Softmax of each of `rows` rows of n fp32 scores to BF16 probabilities.
 void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream);
+void v_flash_attn_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, int n, int heads, int hd, float scale,
+                       uint16_t* out, void* stream);
 /// silu(gu[r][0..f)) * gu[r][f..2f) to BF16 [rows][f].
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 /// The 2x2 merge's input: rows [gy * gx][w] (BF16) to [(gy / 2) * (gx / 2)][w * 4], a merged row holding each channel's
