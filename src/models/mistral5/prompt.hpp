@@ -224,9 +224,11 @@ private:
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
+    static constexpr int kStageRing = 4;
     cudaStream_t copy_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
-    int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+    cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_[kStageRing] = {};
+    int stage_slot_ = 0;
+    int32_t* io_h_ = nullptr;           // pinned [kStageRing][2][kMaxChunk]
     PromptBuffers bufs_;
     int banks_ = 2;
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan

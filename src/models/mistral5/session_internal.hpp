@@ -284,6 +284,7 @@ public:
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
 
+    bool prefill_yieldable() const override { return !m_.tp2(); }
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prompt_logprobs(const int32_t* tokens, int n, std::vector<float>& out) override;
@@ -550,6 +551,12 @@ private:
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
+    cudaEvent_t prefill_ev_ = nullptr;
+    cudaError_t prefill_sync() const {
+        if (!prefill_ev_) return cudaStreamSynchronize(stream_);
+        cudaError_t e = cudaEventRecord(prefill_ev_, stream_);
+        return e == cudaSuccess ? cudaEventSynchronize(prefill_ev_) : e;
+    }
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;

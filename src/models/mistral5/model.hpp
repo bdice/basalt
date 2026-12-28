@@ -322,6 +322,8 @@ private:
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
+    int64_t kv_floor_ = 0;
+    uint64_t kv_min_budget_ = 0;
     int reserve_mib_ = 0;
     bool prompt_peer_windows_ = false;
     uint64_t prompt_reserve_bytes_ = 0, tier_ram_room_ = 0, kv_host_bytes_ = 0;

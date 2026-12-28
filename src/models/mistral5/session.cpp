@@ -411,6 +411,7 @@ Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     m_.unregister_session(this);
     if (backed_ > 0 || pk_.backed() > 0) pk_.trim(0, m_.kv_pool());
+    if (prefill_ev_) cudaEventDestroy(prefill_ev_);
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -430,6 +431,10 @@ bool Session::init(std::string& err) {
             err = "cannot create an event";
             return false;
         }
+    if (cudaEventCreateWithFlags(&prefill_ev_, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
+        err = "cannot create prefill sync event";
+        return false;
+    }
     w_ = m_.batch().solo;
     // the cells: when kv_host_vmm is on, split the small indexer keys (full-context linear scan) into fast VRAM and keep
     // each layer's K/V rows in its own contiguous host NUMA VMM array so prompt prefill can DMA a layer's whole K/V

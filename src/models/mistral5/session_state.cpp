@@ -511,11 +511,32 @@ std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
     return sizes;
 }
 
+namespace {
+
+bool uma_direct_copy_ok(int device) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* e = std::getenv("MISTRAL5_UMA_KV_COPY");
+        if (e && e[0] == '0') {
+            cached = 0;
+        } else {
+            int integrated = 0, pageable = 0;
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device);
+            cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, device);
+            cached = (integrated && pageable) ? 1 : 0;
+        }
+    }
+    return cached != 0;
+}
+
+}  // namespace
+
 model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                        core::ConversationSegmentPool* pool) {
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
+    const bool use_uma = !m_.tp2() && kv_layers_.empty() && uma_direct_copy_ok(m_.device());
     auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
         core::ConversationKv k;
         k.format = kCellFormat;
@@ -523,7 +544,14 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
         k.cells = positions;
         k.head_dim = stride;
         k.k.resize_for_overwrite((size_t) positions * (size_t) stride, pool);
-        if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+        if (use_uma) {
+            if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    uma_copy_bytes(p, ptr + at, n, stream_);
+                    return true;
+                }) ||
+                cudaStreamSynchronize(stream_) != cudaSuccess)
+                return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};
+        } else if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
                 return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             }))
             return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};
@@ -545,7 +573,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1;
     if (kv.size() != want_n) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     auto check_one = [&](size_t idx, int64_t stride) {
-        return kv[idx].format == kCellFormat && kv[idx].cells == positions && kv[idx].head_dim == stride &&
+        return kv[idx].format == kCellFormat && kv[idx].cells >= positions && kv[idx].head_dim == stride &&
                kv[idx].k.size() >= (size_t) positions * (size_t) stride;
     };
     if (!kv_layers_.empty()) {
@@ -564,7 +592,17 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
     }
     cells_valid_ = 0;
+    const bool use_uma = !m_.tp2() && kv_layers_.empty() && uma_direct_copy_ok(m_.device());
     auto load_one = [&](size_t idx, uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
+        if (use_uma) {
+            if (!kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
+                    uma_copy_bytes(ptr + at, p, n, stream_);
+                    return true;
+                }) ||
+                cudaStreamSynchronize(stream_) != cudaSuccess)
+                return {model::Status::Error, std::string("mistral5: writing the ") + what + " back failed"};
+            return {};
+        }
         if (!kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
                 if (core::device_copy(ptr + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
                 if (!m_.tp2() || ptr != cells_) return true;

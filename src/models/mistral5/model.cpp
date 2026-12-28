@@ -592,15 +592,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
-    // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
-    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
-    // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
-    // then every slot's state is left free at the start.
+    kv_floor_ = req.kv_floor;
+    // the KV pool: starts with at least one conversation of the whole context's cells and every slot's own state;
+    // attach() expands the pool ceiling up to slots_ * context when ample free VRAM remains after placing weights & tier.
     const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
+    kv_min_budget_ = sz.pool;
     kv_pool_[0].pool.set_budget(sz.pool);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
@@ -827,6 +826,43 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
+    if (!tp2() && !kv_host_vmm_) {
+        const Geometry& g = pack_.geo;
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+            const uint64_t keep = (uint64_t) reserve_mib_ * kMiB + prompt_reserve_bytes_ + kModuleRoom;
+            const uint64_t room = free_b > keep ? free_b - keep : 0;
+            const uint64_t per_pos = cell_bytes(g, kv_, mtp_);
+            const uint64_t per_slot_state = slot_bytes(g, mtp_, verify_rows_);
+            const uint64_t full_cap = (uint64_t) slots_ * (per_pos * (uint64_t) ctx_ + (24ull << 20) + per_slot_state);
+            const uint64_t budget = std::min(full_cap, std::max(kv_min_budget_, room));
+            kv_pool_[0].pool.set_budget(budget);
+            const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+            if (kv_floor_ != 0) {
+                core::KvFloorShape shape;
+                shape.plan.slots = slots_;
+                shape.plan.context = ctx_;
+                const uint64_t n_idx = (uint64_t) (g.sdsa_layers() + (mtp_ ? 1 : 0));
+                const uint64_t kv_per_pos = per_pos - n_idx * (uint64_t) kIdxRowBytes;
+                shape.plan.conv = [kv_per_pos, n_idx, per_slot_state, gran](int64_t p) {
+                    return core::kv_pages(kv_per_pos * (uint64_t) p, gran) +
+                           n_idx * core::kv_pages((uint64_t) kIdxRowBytes * (uint64_t) p, gran) +
+                           core::kv_pages(per_slot_state, gran);
+                };
+                shape.after = 0;
+                std::string ferr;
+                if (!core::hold_kv_floor(kv_pool_[0], kv_floor_, shape, budget, ferr, true) ||
+                    !core::check_kv_floors({{&kv_pool_[0], 0}}, ferr))
+                    return {model::Status::Error, ferr};
+            }
+            const uint64_t cell_room = budget > (uint64_t) slots_ * per_slot_state ? budget - (uint64_t) slots_ * per_slot_state : 0;
+            basalt::log::info("basalt mistral5",
+                              "KV pool: %.2f GiB (cap %.2f GiB for %d x %lld ctx, ~%lld total positions at %.1f KiB/pos; %.2f GiB free)",
+                              (double) budget / (double) kGiB, (double) full_cap / (double) kGiB, slots_, (long long) ctx_,
+                              (long long) (per_pos ? cell_room / per_pos : 0), (double) per_pos / 1024.0,
+                              (double) free_b / (double) kGiB);
+        }
+    }
     if (!prompt_->start_routed(err)) return {model::Status::Error, "mistral5: " + err};
     return {};
 }

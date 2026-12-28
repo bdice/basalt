@@ -317,6 +317,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int chunks = (bulk - ride + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
+        if (t0 > 0 && r.yield && r.yield->requested && r.yield->requested(done, n)) {
+            r.yield->tokens = done;
+            r.yield->chunk_rows = 0;
+            break;
+        }
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
@@ -332,7 +337,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
         }
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
-            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) {
+            if (const cudaError_t e = prefill_sync(); e != cudaSuccess) {
                 head_rows_ = 0;
                 return {model::Status::Error, "mistral5: the prompt failed before reporting progress: " + core::cuda_error_text(e)};
             }
@@ -340,10 +345,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     head_rows_ = 0;
-    if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+    if (r.yield && r.yield->tokens > 0 && !prompt_end(err))
+        return {model::Status::Error, "mistral5: " + err};
+    if (const cudaError_t e = prefill_sync(); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
     if (m_.experts()->failed(err)) return {model::Status::Error, err};
-    if (done == r.n_tokens) {
+    if (done == r.n_tokens || (r.yield && r.yield->tokens > 0)) {
         stale_ = false;
         cells_valid_ = r.pos + done;
     }
