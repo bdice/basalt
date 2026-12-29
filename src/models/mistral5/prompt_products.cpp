@@ -53,7 +53,17 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
                            cudaStream_t st) {
     // The decay records can reuse the MXFP8 planes once the input projection has read them.
-    mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
+    if (m_.prefill_lt() && lt_ && g.in.nv4 && act_ && rows >= 128 && g.in.K % 128 == 0 && g.in.rows % 128 == 0) {
+        auto* nv_codes = reinterpret_cast<uint8_t*>(act_);
+        const size_t asc_off = ((size_t) rows * (size_t) (g.in.K >> 1) + 15) & ~(size_t) 15;
+        uint8_t* nv_scales = nv_codes + asc_off;
+        quantize_bf16_to_nvfp4_lt(xa, rows, (int) g.in.K, nv_codes, nv_scales, st);
+        const size_t wsc_off = ((size_t) g.in.rows * (size_t) (g.in.K >> 1) + 15) & ~(size_t) 15;
+        lt_gemm(true, g.in.nv4, g.in.nv4 + wsc_off, nv_codes, nv_scales, (int) g.in.rows, rows, (int) g.in.K,
+                1.0f / 512.0f, proj, false, st);
+    } else {
+        mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
+    }
     gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
 }
 
@@ -80,12 +90,13 @@ void PromptPath::destroy_lt_plans(void* p) {
     delete m;
 }
 
-void PromptPath::lt_gemm(const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
-                         int M, int N, int K, float* y, cudaStream_t st) {
+void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
+                         int M, int N, int K, float alpha, void* y, bool out_bf16, cudaStream_t st) {
     const auto lt = static_cast<cublasLtHandle_t>(lt_);
     if (!lt_cache_) lt_cache_ = new LtPlanMap();
     auto* cache = static_cast<LtPlanMap*>(lt_cache_);
-    const uint64_t key = ((uint64_t) (M & 0xFFFFFu) << 40) | ((uint64_t) (N & 0xFFFFFu) << 20) | (uint64_t) (K & 0xFFFFFu);
+    const uint64_t key = ((uint64_t) nv4 << 63) | ((uint64_t) out_bf16 << 62) |
+                         ((uint64_t) (M & 0xFFFFFu) << 40) | ((uint64_t) (N & 0xFFFFFu) << 20) | (uint64_t) (K & 0xFFFFFu);
     LtPlan* plan = nullptr;
     if (auto it = cache->find(key); it != cache->end()) plan = &it->second;
     if (!plan) {
@@ -93,7 +104,8 @@ void PromptPath::lt_gemm(const void* w_codes, const void* w_scales, const void* 
         if (cublasLtMatmulDescCreate(&local.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("mistral5 prompt lt_gemm: desc create failed");
         const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        const cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        const cublasLtMatmulMatrixScale_t sm = nv4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                                                   : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
         cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
         cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
         cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
@@ -101,9 +113,11 @@ void PromptPath::lt_gemm(const void* w_codes, const void* w_scales, const void* 
         cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
         cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
 
-        cublasLtMatrixLayoutCreate(&local.lA, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) M, (int64_t) K);
-        cublasLtMatrixLayoutCreate(&local.lB, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) N, (int64_t) K);
-        cublasLtMatrixLayoutCreate(&local.lC, CUDA_R_32F, (uint64_t) M, (uint64_t) N, (int64_t) M);
+        const cudaDataType_t dt_in = nv4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+        const cudaDataType_t dt_out = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+        cublasLtMatrixLayoutCreate(&local.lA, dt_in, (uint64_t) K, (uint64_t) M, (int64_t) K);
+        cublasLtMatrixLayoutCreate(&local.lB, dt_in, (uint64_t) K, (uint64_t) N, (int64_t) K);
+        cublasLtMatrixLayoutCreate(&local.lC, dt_out, (uint64_t) M, (uint64_t) N, (int64_t) M);
 
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
@@ -119,7 +133,7 @@ void PromptPath::lt_gemm(const void* w_codes, const void* w_scales, const void* 
         }();
         cublasLtMatmulHeuristicResult_t res[8]{};
         int nres = 0;
-        const int want = sm121_lt_tune && N >= 4096 ? 8 : 1;
+        const int want = sm121_lt_tune && !nv4 && N >= 4096 ? 8 : 1;
         const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, local.desc, local.lA, local.lB, local.lC, local.lC,
                                                                  pref, want, res, &nres);
         cublasLtMatmulPreferenceDestroy(pref);
@@ -131,7 +145,7 @@ void PromptPath::lt_gemm(const void* w_codes, const void* w_scales, const void* 
             throw std::runtime_error("mistral5 prompt lt_gemm: heuristic failed (" + std::to_string((int) hs) + ")");
         }
         int pick = 0;
-        if (sm121_lt_tune && N >= 4096 && nres > 1) {
+        if (sm121_lt_tune && !nv4 && N >= 4096 && nres > 1) {
             const bool want_id70 = (K <= 4096) && ((N & 127) == 0 || M >= 4096);
             const bool want_id67_t20 = (K > 4096);
             for (int i = 0; i < nres; ++i) {
@@ -150,7 +164,7 @@ void PromptPath::lt_gemm(const void* w_codes, const void* w_scales, const void* 
         cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
         cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
     }
-    const float alpha = 1.0f, beta = 0.0f;
+    const float beta = 0.0f;
     const cublasStatus_t ms = cublasLtMatmul(lt, plan->desc, &alpha, w_codes, plan->lA, a_codes, plan->lB, &beta,
                                              y, plan->lC, y, plan->lC, &plan->algo, blas_ws_, kBlasWorkspace, st);
     if (ms != CUBLAS_STATUS_SUCCESS)
@@ -163,7 +177,7 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
         const size_t asc_off = ((size_t) rows * (size_t) m.K + 15) & ~(size_t) 15;
         swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (m.K >> 5), st);
         const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
-        lt_gemm(m.mx8_lt, m.mx8_lt + wsc_off, planes, lt_sc_, (int) m.rows, rows, (int) m.K, y, st);
+        lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, planes, lt_sc_, (int) m.rows, rows, (int) m.K, 1.0f, y, false, st);
         return;
     }
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
@@ -185,6 +199,25 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt && lt_sc_ && !up.paired && !down.paired &&
+        rows >= 128 && up.K % 128 == 0 && up.rows % 128 == 0 && down.K == up.rows && down.rows % 128 == 0) {
+        // Place h_bf16 and MXFP8 H (codes + 128x4 scales) side by side inside w_->proj (45 KiB/row > 37.3 KiB/row).
+        const void* planes = input_planes();
+        const size_t asc_off = ((size_t) rows * (size_t) up.K + 15) & ~(size_t) 15;
+        swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (up.K >> 5), st);
+        const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
+        auto* base = reinterpret_cast<uint8_t*>(w_->proj);
+        auto* h_bf16 = reinterpret_cast<uint16_t*>(base);
+        const size_t h_bf16_b = (((size_t) rows * (size_t) up.rows * 2u) + 255u) & ~(size_t) 255u;
+        uint8_t* hc = base + h_bf16_b;
+        const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 15u) & ~(size_t) 15u;
+        uint8_t* hs = hc + hc_b;
+        lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, planes, lt_sc_, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
+        relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+        const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
+        lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y, false, st);
+        return;
+    }
     if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {
         mx::dense_relu2_mxfp8(up.w, up.rows, up.K, input_planes(), rows, m_.geo().clamp, eb_.xq_h, st);
     } else {

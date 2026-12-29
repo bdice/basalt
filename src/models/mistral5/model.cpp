@@ -911,6 +911,32 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 basalt::log::info("basalt mistral5", "MISTRAL5_PREFILL_LT=1: unpacked %d MXFP8 matrices for cuBLASLt prefill (%.2f GiB)",
                                   lt_n, (double) lt_bytes / (double) kGiB);
             }
+            // Optional SM121 MSE-clipped NVFP4 unpack for gdp.in (11264x3072 x 32 layers) — 2x Tensor Core throughput.
+            const char* nv4e = std::getenv("MISTRAL5_PREFILL_NV4");
+            const bool nv4_on = !nv4e || nv4e[0] != '0';
+            if (nv4_on) {
+                uint64_t nv4_bytes = 0;
+                int nv4_n = 0;
+                for (BlockWeights& bw : blocks_[0]) {
+                    if (bw.b.kind != Kind::Gdp) continue;
+                    Mx8& m = bw.gdp.in;
+                    if (!m.w || m.K % 128 != 0 || m.rows % 128 != 0) continue;
+                    const uint64_t sc_off = ((uint64_t) m.rows * (uint64_t) (m.K >> 1) + 15) & ~(uint64_t) 15;
+                    const uint64_t mb = sc_off + (uint64_t) m.rows * (uint64_t) (m.K >> 4);
+                    void* dst = nullptr;
+                    if (cudaMalloc(&dst, mb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                    dev_[0].push_back(dst);
+                    mx8_to_nvfp4(m.w, dst, m.rows, m.K, true, nullptr, true);
+                    m.nv4 = static_cast<const uint8_t*>(dst);
+                    nv4_bytes += mb;
+                    ++nv4_n;
+                }
+                if (nv4_n > 0) {
+                    (void) cudaDeviceSynchronize();
+                    basalt::log::info("basalt mistral5", "MISTRAL5_PREFILL_NV4=1: converted %d gdp.in matrices to MSE-clipped NVFP4 (%.2f GiB)",
+                                      nv4_n, (double) nv4_bytes / (double) kGiB);
+                }
+            }
         }
     }
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};

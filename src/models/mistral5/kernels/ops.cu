@@ -1317,7 +1317,68 @@ __global__ void __launch_bounds__(512) gdp_decode_mega_segs_kernel(
                           norm_w, eps, y_out, yq);
 }
 
+__global__ void quantize_bf16_to_nvfp4_lt_kernel(const uint16_t* __restrict__ x, int rows, int K,
+                                                   uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    // 16 lanes per 16-element NVFP4 block, 16 blocks per 256-thread CTA; kABoost = 8.0f matches kWBoost = 64.0f (alpha = 1/512).
+    const int64_t blk = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 4);
+    const int kb16 = K >> 4;
+    const int64_t total_blks = (int64_t) rows * kb16;
+    const int lane = threadIdx.x & 15;
+    if (blk >= total_blks) return;
+    const int r = (int) (blk / kb16);
+    const int kb = (int) (blk - (int64_t) r * kb16);
+    const uint32_t bits = (uint32_t) x[(size_t) r * K + (kb << 4) + lane] << 16;
+    const float v = __uint_as_float(bits);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    constexpr float kABoost = 8.0f;
+    uint8_t s_code = 0u;
+    float inv_s = 0.0f;
+    if (amax > 0.0f) {
+        const float s_want = fminf(amax * (kABoost / 6.0f), 448.0f);
+        uint32_t u = __float_as_uint(s_want);
+        const int exp_f = (int) ((u >> 23) & 0xffu) - 127;
+        const int mant_f = (int) (u & 0x7fffffu);
+        int e = exp_f + 7;
+        int m = (mant_f + (1 << 19)) >> 20;
+        if (m == 8) { m = 0; ++e; }
+        if (e <= 0) {
+            s_code = (uint8_t) max(1, (int) lroundf(s_want * 512.0f));
+        } else if (e >= 15) {
+            s_code = 0x7eu;
+        } else {
+            s_code = (uint8_t) ((e << 3) | m);
+        }
+        const int se = (s_code >> 3) & 15, sm = s_code & 7;
+        const float s_dec = (se == 0) ? ldexpf((float) sm, -9) : ldexpf((float) (8 + sm), se - 10);
+        inv_s = kABoost / s_dec;
+    }
+    const float q = v * inv_s;
+    const float aq = fabsf(q);
+    uint8_t mag = (aq < 0.25f) ? 0u : (aq < 0.75f) ? 1u : (aq < 1.25f) ? 2u : (aq < 1.75f) ? 3u
+                : (aq < 2.5f) ? 4u : (aq < 3.5f) ? 5u : (aq < 5.0f) ? 6u : 7u;
+    const uint8_t nib = mag | ((q < 0.0f && mag != 0u) ? 8u : 0u);
+    const uint8_t hi = (uint8_t) __shfl_down_sync(0xffffffffu, (unsigned) nib, 1);
+    if ((lane & 1) == 0) codes[(size_t) blk * 8 + (lane >> 1)] = (uint8_t) (nib | (hi << 4));
+    if (lane == 0) scales[sf_idx_128x4_ops(r, kb, kb16)] = s_code;
+}
+
 }  // namespace
+
+void quantize_bf16_to_nvfp4_lt(const uint16_t* x, int rows, int K, uint8_t* codes, uint8_t* scales, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) return;
+    const int kb16 = K >> 4;
+    const int rows_pad = (rows + 127) & ~127;
+    if (rows_pad > rows) {
+        // Zero padding scale rows so cuBLASLt 128x4 scale blocks never read uninitialized scales.
+        cudaMemsetAsync(scales, 0, (size_t) rows_pad * kb16, (cudaStream_t) stream);
+    }
+    const int64_t total_blks = (int64_t) rows * kb16;
+    quantize_bf16_to_nvfp4_lt_kernel<<<(unsigned) ((total_blks + 15) / 16), 256, 0, (cudaStream_t) stream>>>(
+        x, rows, K, codes, scales);
+    check("quantize_bf16_to_nvfp4_lt");
+}
 
 void gdp_decode_mega(const float* proj, int64_t ld, const float* conv_w, float* conv_state, const float* ab_in,
                      float* rec_ab, int64_t ld_ab, const float* a_log, const float* dt_bias, const float* state,

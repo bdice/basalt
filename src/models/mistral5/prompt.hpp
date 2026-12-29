@@ -324,8 +324,8 @@ private:
     void* lt_ = nullptr;
     void* lt_cache_ = nullptr;
     uint8_t* lt_sc_ = nullptr;
-    void lt_gemm(const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
-                 int M, int N, int K, float* y, cudaStream_t st);
+    void lt_gemm(bool nv4, const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
+                 int M, int N, int K, float alpha, void* y, bool out_bf16, cudaStream_t st);
     static void destroy_lt_plans(void* p);
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
     // ---- a routed read (routed_pays())
