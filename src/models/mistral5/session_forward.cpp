@@ -182,7 +182,8 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
-bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool allow_bf16_upd) {
+bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool allow_bf16_upd,
+                  bool pre_swizzled) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
@@ -215,7 +216,7 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int64_t lab = (window || wy_fused_slice) ? abw : abw + (int64_t) s.heads * s.rec_n();
     if (bf16_proj) {
         prompt_->gdp_input_bf16(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows,
-                                reinterpret_cast<uint16_t*>(w.proj), ab, lab, stream_);
+                                reinterpret_cast<uint16_t*>(w.proj), ab, lab, stream_, pre_swizzled);
     } else if (w.prompt_rows(rows)) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
@@ -1136,15 +1137,27 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                                   prompt_->out_planes() != nullptr && prompt_->ln_planes() != nullptr &&
                                   ((size_t) rows * (size_t) E * 2u >= ((((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u) +
                                                                           (size_t) ((rows + 127) >> 7) * (size_t) ((((E >> 5) + 3) >> 2) << 9));
+        const bool gdp_pre_lt = !fork && bf16_streams && b.b.kind == Kind::Gdp && rows >= 512 && prompt_ != nullptr &&
+                                prompt_->bf16_proj_ready(b.gdp, rows) && g_.gdp.conv == 4 && g_.gdp.n == 3 &&
+                                !touched(w, At::Q) && !touched(w, At::K) && !touched(w, At::V) && !touched(w, At::Gate) &&
+                                ((size_t) rows * (size_t) E * 2u >= ((((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u) +
+                                                                        (size_t) ((rows + 127) >> 7) * (size_t) ((((E >> 5) + 3) >> 2) << 9));
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
         StreamStepExt entry_ext{};
         bool use_entry_ext = false;
         if (!fork && b.b.kind == Kind::Gdp) {
             // Both projections read after the routed branch has used the prompt's own input planes.
-            // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
+            // The BF16 rows and the MXFP8 planes (with direct 128x4 scales when gdp_pre_lt) fit in the FP32 rows.
             attn.out = nullptr;
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
-            attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+            if (gdp_pre_lt) {
+                const size_t sc_off = (((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u;
+                attn.out_mx_codes = reinterpret_cast<uint8_t*>(attn.out_bf16 + (size_t) rows * E);
+                attn.out_mx_scales = attn.out_mx_codes + sc_off;
+                attn.out_lt = true;
+            } else {
+                attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+            }
         } else if (sdsa_pre_mx8) {
             // Fuse SDSA prefill input: BF16 x -> w.xa first half, 128x4 qkv MXFP8 -> out_planes() (second half),
             // LN+128x4 idx_q MXFP8 -> dedicated ln_planes().
@@ -1217,7 +1230,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step(attn, {}, 1, use_entry_ext ? &entry_ext : nullptr);
         }
         bool mixer_bf16 = false;
-        if (b.b.kind == Kind::Gdp) mixer_bf16 = gdp(w, b, rows, window, xq != nullptr, bf16_streams);
+        if (b.b.kind == Kind::Gdp) mixer_bf16 = gdp(w, b, rows, window, xq != nullptr, bf16_streams, gdp_pre_lt);
         else mixer_bf16 = sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end, bf16_streams, sdsa_pre_mx8);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain, mixer_bf16};
         if (b.moe.layer < 0) {

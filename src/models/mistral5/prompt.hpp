@@ -150,7 +150,8 @@ public:
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
     bool bf16_proj_ready(const GdpWeights& g, int rows) const;
-    void gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int rows, uint16_t* proj, float* ab, int64_t ld, cudaStream_t st);
+    void gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int rows, uint16_t* proj, float* ab, int64_t ld,
+                        cudaStream_t st, bool pre_swizzled = false);
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st, uint16_t* bf16_tmp = nullptr);
     bool mx8_planes_bf16(const Mx8& m, const void* planes, int rows, uint16_t* y_bf16, cudaStream_t st);
     bool mx8_lt(const Mx8& m, const void* codes, const uint8_t* scales, int rows, float* y, cudaStream_t st);

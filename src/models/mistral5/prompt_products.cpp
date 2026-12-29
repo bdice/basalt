@@ -71,12 +71,18 @@ bool PromptPath::bf16_proj_ready(const GdpWeights& g, int rows) const {
 }
 
 void PromptPath::gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int rows, uint16_t* proj, float* ab, int64_t ld,
-                                cudaStream_t st) {
-    const void* planes = xa + (size_t) rows * g.in.K;
-    const size_t asc_off = ((size_t) rows * (size_t) g.in.K + 15) & ~(size_t) 15;
-    swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (g.in.K >> 5), st);
+                                cudaStream_t st, bool pre_swizzled) {
+    const auto* codes = reinterpret_cast<const uint8_t*>(xa + (size_t) rows * g.in.K);
+    const uint8_t* sc = lt_sc_;
+    if (pre_swizzled) {
+        const size_t sc_off = (((size_t) rows * (size_t) g.in.K) + 255u) & ~(size_t) 255u;
+        sc = codes + sc_off;
+    } else {
+        const size_t asc_off = ((size_t) rows * (size_t) g.in.K + 15) & ~(size_t) 15;
+        swizzle_ue8m0_128x4(codes + asc_off, lt_sc_, rows, (int) (g.in.K >> 5), st);
+    }
     const size_t wsc_off = ((size_t) g.in.rows * (size_t) g.in.K + 15) & ~(size_t) 15;
-    lt_gemm(false, g.in.mx8_lt, g.in.mx8_lt + wsc_off, planes, lt_sc_, (int) g.in.rows, rows, (int) g.in.K,
+    lt_gemm(false, g.in.mx8_lt, g.in.mx8_lt + wsc_off, codes, sc, (int) g.in.rows, rows, (int) g.in.K,
             1.0f, proj, true, st);
     gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
 }
