@@ -103,7 +103,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         for (int i = 0; i < v.n; ++i) {
             Session* s = static_cast<Session*>(v.ss[i]);
             const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-            if (s->win_rows_ > 0 && !s->settle(sg.pos0, err)) return false;
+            if (!s->settle(sg.pos0, err)) return false;
             const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
             segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
             any_head_ = any_head_ || v.head[i] > 0;
@@ -229,7 +229,9 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                 mx8(m_.batch().w, m_.head(), hx, h, s->logits_);
             }
             if (m_.mtp()) {
-                // Clear leader's segs_ while running per-session mtp_history so s1->sdsa_keys() treats it as solo.
+                // Save w.hn into disjoint w.routed before mtp_history (w.hn aliases w.proj when share==true)
+                // and clear leader's segs_ so s1->sdsa_keys() treats it as solo.
+                cudaMemcpyAsync(w.routed, w.hn, (size_t) v.w.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
                 auto saved_segs = std::move(segs_);
                 segs_.clear();
                 batch_prompt_ = false;
@@ -243,11 +245,11 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                         cudaMemcpyAsync(s->ds_.w.hn, s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
                         if (!s->mtp_history(s->w_, sg.pos - 1, 1, req.tokens, s->ds_.w.hn, err)) { mtp_ok = false; break; }
                     }
-                    if (sg.rows > 1 && !s->mtp_history(w, sg.pos, sg.rows - 1, req.tokens + 1, w.hn + (size_t) sg.row0 * E, err)) {
+                    if (sg.rows > 1 && !s->mtp_history(w, sg.pos, sg.rows - 1, req.tokens + 1, w.routed + (size_t) sg.row0 * E, err)) {
                         mtp_ok = false;
                         break;
                     }
-                    cudaMemcpyAsync(s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
+                    cudaMemcpyAsync(s->h_last_, w.routed + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
                                     cudaMemcpyDeviceToDevice, stream_);
                     s->mtp_next_ = sg.pos + sg.rows - 1;
                 }
