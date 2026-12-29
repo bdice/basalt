@@ -901,6 +901,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             };
             const char* nv4_env = std::getenv("MISTRAL5_PREFILL_NV4_MIN_LAYER");
             const int nv4_min_layer = nv4_env ? std::atoi(nv4_env) : 7;
+            const bool fused_up_on = [&] {
+                if (const char* e = std::getenv("MISTRAL5_MLP_FUSED_UP")) return e[0] != '0';
+                return is_sm121;
+            }();
             auto conv_nv4_lt = [&](Mx8& m) {
                 if (!m.w || m.K % 128 != 0 || m.rows % 128 != 0) return;
                 const uint64_t sc_off = ((uint64_t) m.rows * (uint64_t) (m.K >> 1) + 15u) & ~(uint64_t) 15u;
@@ -922,9 +926,13 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 } else if (bw.b.kind == Kind::Sdsa) {
                     conv_lt(bw.sdsa.qkv); conv_lt(bw.sdsa.out); conv_lt(bw.sdsa.idx_q);
                 } else if (bw.b.kind == Kind::Mlp) {
-                    conv_lt(bw.up); conv_lt(bw.down);
+                    if (!fused_up_on || bw.up.K % 512 != 0) conv_lt(bw.up);
+                    conv_lt(bw.down);
                 }
-                if (bw.moe.layer >= 0) { conv_lt(bw.moe.sh_up); conv_lt(bw.moe.sh_down); }
+                if (bw.moe.layer >= 0) {
+                    if (!fused_up_on || bw.moe.sh_up.K % 512 != 0) conv_lt(bw.moe.sh_up);
+                    conv_lt(bw.moe.sh_down);
+                }
                 ++bi_lt;
             }
             if (mtp_) conv_lt(mtp_w_[0].eh);

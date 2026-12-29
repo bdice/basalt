@@ -82,10 +82,11 @@ struct Seg {
 struct Args {
     TmaDesc tm[1 + kDenseMaxOut];   // the activation codes, then each segment's weight codes (or paired code/scale maps)
     Seg seg[kDenseMaxOut];
-    const uint8_t* a_scale;         // [tokens][cols / 32] UE8M0
-    uint8_t* relu2_scales;          // [tokens][rows / 32] UE8M0 (when RELU2)
+    const uint8_t* a_scale;         // [tokens][cols / 32] UE8M0 (or 128x4 swizzled when a_lt_scales)
+    uint8_t* relu2_scales;          // [tokens][rows / 32] UE8M0 (or 128x4 swizzled when relu2_lt_scales)
     float relu2_cap;                // soft clamp for squared ReLU (when RELU2)
     int nseg, ntok, tok_tiles, row_tiles, group, k_tiles, tiles, bf16;   // k_tiles: blocks (128 K) a row
+    int a_lt_scales, relu2_lt_scales;
 };
 
 __device__ __forceinline__ float fast_tanh(float x) {
@@ -205,11 +206,20 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         tile(b, si, row0, tok0);
         // this thread's tokens' scale words: tok_a + 16 mt (a token past the call: a zero word)
         const int tok_a = tok0 + wtk * WTOK + sfa_row;
-        const unsigned* sa_ptr = reinterpret_cast<const unsigned*>(p.a_scale) + (int64_t) tok_a * a_words;
+        const unsigned* sa_base = reinterpret_cast<const unsigned*>(p.a_scale);
+        const unsigned* sa_ptr = sa_base + (int64_t) tok_a * a_words;
         const int sa_live = min(max((p.ntok - tok_a + 15) / 16, 0), MT);   // mt < sa_live: the token is in the call
+        const bool a_lt = p.a_lt_scales != 0;
+        auto load_sfa = [&](int mt, int kt_i) -> unsigned {
+            if (mt >= sa_live) return 0u;
+            if (!a_lt) return __ldg(sa_ptr + (int64_t) mt * 16 * a_words + kt_i);
+            const int r = tok_a + mt * 16;
+            const int64_t idx = ((int64_t) (r >> 7) * a_words + kt_i) * 128 + (r & 31) * 4 + ((r >> 5) & 3);
+            return __ldg(sa_base + idx);
+        };
         unsigned sfa_next[MT];
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) sfa_next[mt] = mt < sa_live ? __ldg(sa_ptr + mt * 16 * a_words) : 0u;
+        for (int mt = 0; mt < MT; ++mt) sfa_next[mt] = load_sfa(mt, 0);
         float acc[MT][MR][4] = {};
         for (int kt = 0; kt < p.k_tiles; ++kt, ++n) {
             const int st = n % ST;
@@ -217,7 +227,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 sfa[mt] = sfa_next[mt];
-                if (kt + 1 < p.k_tiles) sfa_next[mt] = mt < sa_live ? __ldg(sa_ptr + mt * 16 * a_words + kt + 1) : 0u;
+                if (kt + 1 < p.k_tiles) sfa_next[mt] = load_sfa(mt, kt + 1);
             }
             ft::cta_mbarrier_wait(full + st, (n / ST) & 1u);
             const unsigned char* as = act + st * BT * BK;
@@ -312,12 +322,15 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                         for (int r = 0; r < 4; ++r)
 #pragma unroll
                             for (int e = 0; e < 2; ++e) {
-                                // Match moe_mxfp8::run's relu2 expression bit for bit.
+                                // Match moe_mxfp8::run's relu2 expression bit for bit; skip tanh on negative x.
                                 const float x = acc[mt][hb * 4 + r][2 * h + e];
-                                const float c = fmaxf(cap * fast_tanh(cap16 ? (x * 0.0625f) : (x / cap)), 0.0f);
-                                const float sq = c * c;
+                                float sq = 0.0f;
+                                if (x > 0.0f) {
+                                    const float c = cap * fast_tanh(cap16 ? (x * 0.0625f) : (x / cap));
+                                    sq = c * c;
+                                    amax = fmaxf(amax, sq);
+                                }
                                 v[2 * r + e] = sq;
-                                amax = fmaxf(amax, sq);
                             }
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
@@ -343,8 +356,15 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                         }
                     }
                     if (live && q == 0) {
-                        *reinterpret_cast<uint16_t*>(p.relu2_scales + (int64_t) tk * (F >> 5) + blk0) =
-                            (uint16_t) (sbs[0] | (sbs[1] << 8));
+                        const uint16_t packed_sb = (uint16_t) (sbs[0] | (sbs[1] << 8));
+                        if (p.relu2_lt_scales) {
+                            const int64_t kg_cols = F >> 7;
+                            const int64_t soff = ((int64_t) (tk >> 7) * kg_cols + (blk0 >> 2)) * 512 +
+                                                 (tk & 31) * 16 + ((tk >> 5) & 3) * 4 + (blk0 & 3);
+                            *reinterpret_cast<uint16_t*>(p.relu2_scales + soff) = packed_sb;
+                        } else {
+                            *reinterpret_cast<uint16_t*>(p.relu2_scales + (int64_t) tk * (F >> 5) + blk0) = packed_sb;
+                        }
                     }
                 }
         } else {
@@ -523,8 +543,9 @@ bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out
 
 namespace {
 template <class C, bool RELU2 = false, bool PAIRS = false>
-void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t tokens, bool bf16, float relu2_cap,
-            uint8_t* relu2_scales, void* stream) {
+void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t tokens, bool bf16,
+            float relu2_cap, uint8_t* relu2_scales, void* stream,
+            const uint8_t* a_scale_override = nullptr, bool a_lt_scales = false, bool relu2_lt_scales = false) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
@@ -581,7 +602,7 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
             tiles += (int) ((o.rows + BR - 1) / BR);
         }
     }
-    p.a_scale = static_cast<const uint8_t*>(act) + scale_off(tokens, cols);
+    p.a_scale = a_scale_override ? a_scale_override : (static_cast<const uint8_t*>(act) + scale_off(tokens, cols));
     p.relu2_scales = relu2_scales;
     p.relu2_cap = relu2_cap;
     p.nseg = n;
@@ -589,6 +610,8 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
     p.tok_tiles = (int) ((tokens + BT - 1) / BT);
     p.k_tiles = (int) nkt;
     p.bf16 = bf16 ? 1 : 0;
+    p.a_lt_scales = a_lt_scales ? 1 : 0;
+    p.relu2_lt_scales = relu2_lt_scales ? 1 : 0;
     p.row_tiles = tiles;
     p.tiles = tiles * p.tok_tiles;
     // the group's activation codes a quarter of the L2, every token tile when they all fit
@@ -632,6 +655,19 @@ void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* ac
     const DenseOut out = {w, rows, out_mxfp8, rows};
     uint8_t* scales = static_cast<uint8_t*>(out_mxfp8) + scale_off(tokens, rows);
     launch<Tile, true, false>(&out, 1, cols, act, tokens, false, cap, scales, stream);
+}
+
+void dense_relu2_mxfp8_lt(const void* w, int64_t rows, int64_t cols, const void* a_codes, const uint8_t* a_lt_scales,
+                          int64_t tokens, float cap, void* out_codes, uint8_t* out_lt_scales, void* stream) {
+    if (tokens <= 0) return;
+    if (!dense_relu2_fits(cols, w, rows, out_codes) || tokens >= (int64_t) 1 << 24 || ((uintptr_t) a_codes & 15) != 0 ||
+        !a_lt_scales || !out_lt_scales || !(cap > 0.0f)) {
+        basalt::log::error("basalt", "prefill mxfp8 dense_relu2_mxfp8_lt: [%lld x %lld], %lld tokens, cap=%g",
+                           (long long) rows, (long long) cols, (long long) tokens, cap);
+        std::exit(1);
+    }
+    const DenseOut out = {w, rows, out_codes, rows};
+    launch<Tile, true, false>(&out, 1, cols, a_codes, tokens, false, cap, out_lt_scales, stream, a_lt_scales, true, true);
 }
 
 }  // namespace basalt::prefill::mxfp8

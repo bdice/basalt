@@ -58,4 +58,10 @@ bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out
 void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* act, int64_t tokens,
                        float cap, void* out_mxfp8, void* stream);
 
+/// Variant of `dense_relu2_mxfp8` taking cuBLASLt 128x4 swizzled input UE8M0 scales (`a_lt_scales`)
+/// and writing E4M3 codes to `out_codes` and cuBLASLt 128x4 swizzled output UE8M0 scales to `out_lt_scales`,
+/// eliminating intermediate BF16 activation round-trips before a cuBLASLt MXFP8 down projection.
+void dense_relu2_mxfp8_lt(const void* w, int64_t rows, int64_t cols, const void* a_codes, const uint8_t* a_lt_scales,
+                          int64_t tokens, float cap, void* out_codes, uint8_t* out_lt_scales, void* stream);
+
 }  // namespace basalt::prefill::mxfp8

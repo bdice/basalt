@@ -279,8 +279,21 @@ bool PromptPath::mx8_lt_bf16(const Mx8& m, const void* codes, const uint8_t* sca
     return true;
 }
 
+static bool mlp_fused_up_on() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_MLP_FUSED_UP")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
 bool PromptPath::mlp_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y_bf16, cudaStream_t st) {
-    if (!m_.prefill_lt() || !lt_ || !up.mx8_lt || !down.mx8_lt || !lt_sc_ || rows < 512 ||
+    const bool has_up = up.mx8_lt != nullptr || (mlp_fused_up_on() && up.w && up.K % 512 == 0);
+    if (!m_.prefill_lt() || !lt_ || !has_up || !down.mx8_lt || !lt_sc_ || rows < 512 ||
         up.K % 128 != 0 || up.rows % 128 != 0 || down.K != up.rows || down.rows % 128 != 0)
         return false;
     const void* planes = input_planes();
@@ -291,42 +304,64 @@ bool PromptPath::mlp_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y_
 
 bool PromptPath::mlp_bf16_lt(const Mx8& up, const Mx8& down, int rows, const void* codes, const uint8_t* scales,
                              uint16_t* y_bf16, cudaStream_t st) {
-    if (!m_.prefill_lt() || !lt_ || !up.mx8_lt || !down.mx8_lt || !scales || rows < 512 ||
+    auto* base = reinterpret_cast<uint8_t*>(w_->proj);
+    const bool use_fused = mlp_fused_up_on() && up.w && mx::dense_relu2_fits(up.K, up.w, up.rows, base);
+    if (!m_.prefill_lt() || !lt_ || (!up.mx8_lt && !use_fused) || !down.mx8_lt || !scales || rows < 512 ||
         up.K % 128 != 0 || up.rows % 128 != 0 || down.K != up.rows || down.rows % 128 != 0)
         return false;
-    const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
-    auto* base = reinterpret_cast<uint8_t*>(w_->proj);
-    auto* h_bf16 = reinterpret_cast<uint16_t*>(base);
-    const size_t h_bf16_b = (((size_t) rows * (size_t) up.rows * 2u) + 255u) & ~(size_t) 255u;
-    uint8_t* hc = base + h_bf16_b;
-    const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 15u) & ~(size_t) 15u;
-    uint8_t* hs = hc + hc_b;
-    lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, codes, scales, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
-    relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+    uint8_t* hc = nullptr;
+    uint8_t* hs = nullptr;
+    if (use_fused) {
+        hc = base;
+        const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 255u) & ~(size_t) 255u;
+        hs = hc + hc_b;
+        mx::dense_relu2_mxfp8_lt(up.w, up.rows, up.K, codes, scales, rows, m_.geo().clamp, hc, hs, st);
+    } else {
+        const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
+        auto* h_bf16 = reinterpret_cast<uint16_t*>(base);
+        const size_t h_bf16_b = (((size_t) rows * (size_t) up.rows * 2u) + 255u) & ~(size_t) 255u;
+        hc = base + h_bf16_b;
+        const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 15u) & ~(size_t) 15u;
+        hs = hc + hc_b;
+        lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, codes, scales, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
+        relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+    }
     const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
     lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y_bf16, true, st);
     return true;
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
-    if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt && lt_sc_ &&
+    auto* base = reinterpret_cast<uint8_t*>(w_->proj);
+    const bool use_fused = mlp_fused_up_on() && up.w && mx::dense_relu2_fits(up.K, up.w, up.rows, base);
+    if (m_.prefill_lt() && lt_ && (up.mx8_lt || use_fused) && down.mx8_lt && lt_sc_ &&
         rows >= 512 && up.K % 128 == 0 && up.rows % 128 == 0 && down.K == up.rows && down.rows % 128 == 0) {
-        // Place h_bf16 and MXFP8 H (codes + 128x4 scales) side by side inside w_->proj (45 KiB/row > 37.3 KiB/row).
         const void* planes = input_planes();
         const size_t asc_off = ((size_t) rows * (size_t) up.K + 15) & ~(size_t) 15;
         swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (up.K >> 5), st);
-        const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
-        auto* base = reinterpret_cast<uint8_t*>(w_->proj);
-        auto* h_bf16 = reinterpret_cast<uint16_t*>(base);
-        const size_t h_bf16_b = (((size_t) rows * (size_t) up.rows * 2u) + 255u) & ~(size_t) 255u;
-        uint8_t* hc = base + h_bf16_b;
-        const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 15u) & ~(size_t) 15u;
-        uint8_t* hs = hc + hc_b;
-        lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, planes, lt_sc_, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
-        relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+        uint16_t* y_bf16 = nullptr;
+        uint8_t* hc = nullptr;
+        uint8_t* hs = nullptr;
+        if (use_fused) {
+            hc = base;
+            const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 255u) & ~(size_t) 255u;
+            hs = hc + hc_b;
+            const size_t hs_b = ((((size_t) ((rows + 127) & ~127) * (size_t) (up.rows >> 5))) + 255u) & ~(size_t) 255u;
+            y_bf16 = reinterpret_cast<uint16_t*>(hs + hs_b);
+            mx::dense_relu2_mxfp8_lt(up.w, up.rows, up.K, planes, lt_sc_, rows, m_.geo().clamp, hc, hs, st);
+        } else {
+            const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
+            y_bf16 = reinterpret_cast<uint16_t*>(base);
+            const size_t h_bf16_b = (((size_t) rows * (size_t) up.rows * 2u) + 255u) & ~(size_t) 255u;
+            hc = base + h_bf16_b;
+            const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 15u) & ~(size_t) 15u;
+            hs = hc + hc_b;
+            lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, planes, lt_sc_, (int) up.rows, rows, (int) up.K, 1.0f, y_bf16, true, st);
+            relu2_bf16_to_mxfp8_lt(y_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+        }
         const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
-        lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, h_bf16, true, st);
-        bf16_to_f32(h_bf16, y, (int64_t) rows * down.rows, st);
+        lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y_bf16, true, st);
+        bf16_to_f32(y_bf16, y, (int64_t) rows * down.rows, st);
         return;
     }
     if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {

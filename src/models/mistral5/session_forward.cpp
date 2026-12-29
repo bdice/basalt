@@ -1063,7 +1063,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             mid();
             adapted_mlp(w, up, down, rows);
         } else if (bf16_streams && !touched(w, At::DownAfter) && rows >= 512 && prompt_ && prompt_->lt_scales() &&
-                   up.mx8_lt && down.mx8_lt && up.K % 128 == 0 && up.rows % 128 == 0 && down.rows % 128 == 0) {
+                   (up.mx8_lt || (up.w && up.K % 512 == 0)) && down.mx8_lt && up.K % 128 == 0 && up.rows % 128 == 0 && down.rows % 128 == 0) {
             StreamRead rd{b.ffn.read, b.ffn_norm};
             rd.out_mx_codes = static_cast<uint8_t*>(prompt_->input_planes());
             rd.out_mx_scales = prompt_->lt_scales();
@@ -1181,7 +1181,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
-        const bool block_k2 = use_k2 && b.moe.layer >= 0 && !scan_beside && b.moe.sh_up.mx8_lt && b.moe.sh_down.mx8_lt &&
+        const bool block_k2 = use_k2 && b.moe.layer >= 0 && !scan_beside &&
+                              (b.moe.sh_up.mx8_lt || (b.moe.sh_up.w && b.moe.sh_up.K % 512 == 0)) && b.moe.sh_down.mx8_lt &&
                               b.moe.sh_up.K % 128 == 0 && b.moe.sh_up.rows % 128 == 0 && b.moe.sh_down.rows % 128 == 0;
         if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
