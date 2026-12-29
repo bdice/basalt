@@ -912,6 +912,32 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                                   lt_n, (double) lt_bytes / (double) kGiB);
             }
         }
+        const char* lat_env = std::getenv("MISTRAL5_LATENT");
+        const std::string lat_mode = lat_env ? std::string(lat_env) : "mx8";
+        if (lat_mode == "mx8") {
+            uint64_t lat_bytes = 0;
+            int lat_n = 0;
+            auto conv_lat = [&](Bf16& m) {
+                if (!m.w || m.K % 128 != 0) return;
+                const uint64_t mb = (uint64_t) m.rows * (uint64_t) (m.K / 128) * 132u;
+                void* dst = nullptr;
+                if (cudaMalloc(&dst, mb) != cudaSuccess) { (void) cudaGetLastError(); return; }
+                dev_[0].push_back(dst);
+                bf16_to_mx8(m.w, static_cast<uint8_t*>(dst), m.rows, m.K, nullptr);
+                m.mx8 = {static_cast<const uint8_t*>(dst), m.rows, m.K};
+                lat_bytes += mb;
+                ++lat_n;
+            };
+            for (BlockWeights& bw : blocks_[0]) {
+                if (bw.moe.layer >= 0) { conv_lat(bw.moe.lat_down); conv_lat(bw.moe.lat_up); }
+            }
+            if (mtp_) { conv_lat(mtp_w_[0].moe.lat_down); conv_lat(mtp_w_[0].moe.lat_up); }
+            if (lat_n > 0) {
+                (void) cudaDeviceSynchronize();
+                basalt::log::info("basalt mistral5", "MISTRAL5_LATENT=mx8: converted %d matrices (%.1f MiB) on card",
+                                  lat_n, (double) lat_bytes / (1024.0 * 1024.0));
+            }
+        }
     }
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     if (head_screen_[0]) {   // the draft head is on the card now

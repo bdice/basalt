@@ -105,7 +105,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     };
     bool bf16_streams = m_.prefill_lt() && E == 3072 && !m_.adapters();
     for (int s = 0; s < S && bf16_streams; ++s)
-        if (n_of(s) < 128) bf16_streams = false;
+        if (n_of(s) < 512) bf16_streams = false;
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
@@ -224,10 +224,15 @@ int Session::prefill_alone_rows() const {
     return m_.slots() > 1 && !m_.tp2() ? prompt_->pass_rows() : prefill_window_rows();   // (the tensor pair has a path of its own)
 }
 
+int64_t Session::prefill_between_min_rows() const {
+    return m_.slots() > 1 && !m_.tp2() && !m_.experts()->off_card() ? 4096 : 0;
+}
+
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
 int Session::chunk_from() const {
+    if (!m_.experts()->off_card()) return 2 * kRows;
     return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows);
 }
 

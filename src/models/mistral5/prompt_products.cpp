@@ -45,17 +45,17 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 }
 
 bool PromptPath::mx8_bf16(const Mx8& m, const float* x, int rows, uint16_t* y_bf16, cudaStream_t st) {
-    if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !lt_sc_ || rows < 128 || m.K % 128 != 0 || m.rows % 128 != 0)
+    if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !lt_sc_ || rows < 512 || m.K % 128 != 0 || m.rows % 128 != 0)
         return false;
     void* planes = out_act_;
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
     return mx8_planes_bf16(m, planes, rows, y_bf16, st);
 }
 
-void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes) {
+void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes, uint16_t* bf16_tmp) {
     if (!planes) planes = y == w_->upd ? out_act_ : act_;
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
-    mx8_planes(m, planes, rows, y, st);
+    mx8_planes(m, planes, rows, y, st, bf16_tmp);
 }
 
 void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
@@ -66,7 +66,7 @@ void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, fl
 }
 
 bool PromptPath::bf16_proj_ready(const GdpWeights& g, int rows) const {
-    return m_.prefill_lt() && lt_ && g.in.mx8_lt && lt_sc_ && rows >= 128 &&
+    return m_.prefill_lt() && lt_ && g.in.mx8_lt && lt_sc_ && rows >= 512 &&
            g.in.K % 128 == 0 && g.in.rows % 128 == 0 && gdp_tc_scr_ != nullptr;
 }
 
@@ -186,7 +186,7 @@ void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, co
 }
 
 void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st, uint16_t* bf16_tmp) {
-    if (m_.prefill_lt() && lt_ && m.mx8_lt && lt_sc_ && rows >= 128 &&
+    if (m_.prefill_lt() && lt_ && m.mx8_lt && lt_sc_ && rows >= 512 &&
         m.K % 128 == 0 && m.rows % 128 == 0) {
         const size_t asc_off = ((size_t) rows * (size_t) m.K + 15) & ~(size_t) 15;
         swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (m.K >> 5), st);
@@ -218,7 +218,7 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
 }
 
 bool PromptPath::mx8_planes_bf16(const Mx8& m, const void* planes, int rows, uint16_t* y_bf16, cudaStream_t st) {
-    if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !lt_sc_ || rows < 128 || m.K % 128 != 0 || m.rows % 128 != 0)
+    if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !lt_sc_ || rows < 512 || m.K % 128 != 0 || m.rows % 128 != 0)
         return false;
     const size_t asc_off = ((size_t) rows * (size_t) m.K + 15) & ~(size_t) 15;
     swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (m.K >> 5), st);
@@ -228,7 +228,7 @@ bool PromptPath::mx8_planes_bf16(const Mx8& m, const void* planes, int rows, uin
 }
 
 bool PromptPath::mlp_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y_bf16, cudaStream_t st) {
-    if (!m_.prefill_lt() || !lt_ || !up.mx8_lt || !down.mx8_lt || !lt_sc_ || rows < 128 ||
+    if (!m_.prefill_lt() || !lt_ || !up.mx8_lt || !down.mx8_lt || !lt_sc_ || rows < 512 ||
         up.K % 128 != 0 || up.rows % 128 != 0 || down.K != up.rows || down.rows % 128 != 0)
         return false;
     const void* planes = input_planes();
@@ -250,7 +250,7 @@ bool PromptPath::mlp_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y_
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt && lt_sc_ &&
-        rows >= 128 && up.K % 128 == 0 && up.rows % 128 == 0 && down.K == up.rows && down.rows % 128 == 0) {
+        rows >= 512 && up.K % 128 == 0 && up.rows % 128 == 0 && down.K == up.rows && down.rows % 128 == 0) {
         // Place h_bf16 and MXFP8 H (codes + 128x4 scales) side by side inside w_->proj (45 KiB/row > 37.3 KiB/row).
         const void* planes = input_planes();
         const size_t asc_off = ((size_t) rows * (size_t) up.K + 15) & ~(size_t) 15;

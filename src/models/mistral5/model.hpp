@@ -56,6 +56,7 @@ struct Mx8 {
 struct Bf16 {
     const uint16_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    Mx8 mx8{};   ///< optional MXFP8 decode copy on SM121 (MISTRAL5_LATENT=mx8)
 };
 /// A block's port on the residual streams: its read logits, its write logits and its retention logits (kStreams each).
 struct Ports {

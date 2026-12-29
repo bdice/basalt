@@ -252,11 +252,11 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                    maj == 12 && min == 1;
         }();
-        constexpr int kWySlice = 1024;
-        if (use_wy && scan_fork_ < 0 && tc_scr && gdp_wy_scratch_bytes(kWySlice, s.heads) <= tc_bytes) {
+        const int wy_slice = (tc_scr && gdp_wy_scratch_bytes(2048, s.heads) <= tc_bytes) ? 2048 : 1024;
+        if (use_wy && scan_fork_ < 0 && tc_scr && gdp_wy_scratch_bytes(wy_slice, s.heads) <= tc_bytes) {
             const int64_t oc = s.out_cols();
-            for (int off = 0; off < rows; off += kWySlice) {
-                const int n = std::min(kWySlice, rows - off);
+            for (int off = 0; off < rows; off += wy_slice) {
+                const int n = std::min(wy_slice, rows - off);
                 gdp_wy_prefill_bf16(p16 + (size_t) off * P, P, b.gdp.conv, cst, ab + (size_t) off * lab, lab,
                                     b.gdp.a_log, b.gdp.dt_bias, st, n, s, w.go + (size_t) off * oc, tc_scr, stream_,
                                     off >= s.conv - 1);
@@ -330,13 +330,19 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, kv, xq ? nullptr : x, rows, w.proj);
         adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld, x, rows, w.ad_z);
     } else {
-        mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+        if (w.prompt_rows(rows) && prompt_ && !xq && s.qkv.rows <= 2 * g_.n_embd)
+            prompt_->mx8(s.qkv, x, rows, w.proj, stream_, nullptr, reinterpret_cast<uint16_t*>(w.upd));
+        else
+            mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
         adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
     }
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
-        mx8(w, s.idx_q, w.xln, rows, w.iq);
+        if (w.prompt_rows(rows) && prompt_ && s.idx_q.rows <= 2 * g_.n_embd)
+            prompt_->mx8(s.idx_q, w.xln, rows, w.iq, stream_, nullptr, reinterpret_cast<uint16_t*>(w.upd));
+        else
+            mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
@@ -632,7 +638,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    if (!w.prompt_rows(rows) && mw.lat_up.mx8.w) mx8(w, mw.lat_up.mx8, w.latn, rows, out);
+    else bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
 }
@@ -649,7 +656,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
-    if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
+    if (!w.prompt_rows(rows) && !mw.lat_down.mx8.w && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
         if (ring && rows <= 4 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
@@ -658,8 +665,15 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
             bk::router_logits_bf16(x, mw.router.w, rows, ra, w.rlog, stream_);
         bk::router_select_latent(w.rlog, mw.bias, rows, ra.weight_scale, ids, w.rw, x, mw.lat_down.w, w.lat, stream_);
     } else {
-        bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
-        bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+        if (ring && !w.prompt_rows(rows) && rows <= 4 && E == 3072 && g_.n_expert == 512 &&
+            !(reinterpret_cast<uintptr_t>(x) & 15u) && !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u)) {
+            bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
+            bk::router_select(w.rlog, mw.bias, rows, ra, ids, w.rw, stream_);
+        } else {
+            bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
+        }
+        if (!w.prompt_rows(rows) && mw.lat_down.mx8.w) mx8(w, mw.lat_down.mx8, x, rows, w.lat);
+        else bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     }
     adapt(w, {{At::LatDown, w.lat}}, LT, x, rows, w.ad_zr);
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
