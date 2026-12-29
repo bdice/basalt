@@ -598,9 +598,39 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
 // card from the tier's table (and those off it through the doorbell, `ring`), their weighted sum's norm and the projection
 // back. moe_start up to the experts' launch (the CPU's begin at once), moe_finish from their merge: the block reads its
 // experts' input before its mixer, so the mixer and the shared expert run while the CPU works.
-void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out) {
-    moe_start(w, mw, x, rows, ring);
-    moe_finish(w, mw, rows, ring, out);
+namespace {
+bool sm121_router_bf16_single(bool reproducible) {
+    if (reproducible) return false;
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_ROUTER_BF16_SINGLE")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
+bool sm121_ex_rows_bf16(bool reproducible) {
+    if (reproducible) return false;
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_EX_ROWS_BF16")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+}  // namespace
+
+void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out, bool out_bf16) {
+    const bool ex_bf16 = w.prompt_rows(rows) && rows > 1024 && !m_.adapters() && m_.experts()->all_on_card() &&
+                         sm121_ex_rows_bf16(m_.flags().reproducible);
+    moe_start(w, mw, x, rows, ring, false, ex_bf16);
+    moe_finish(w, mw, rows, ring, out, nullptr, ex_bf16, out_bf16);
 }
 
 // A prompt chunk's routed experts of layer scan_fork_: forked to side_ from the start of gdp_scan_prompt and joined
@@ -614,20 +644,22 @@ void Session::experts_beside(Work& w, int rows) {
     scan_fork_ = -1;
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside) {
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside, bool ex_bf16) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         const auto* x_hi = reinterpret_cast<const uint16_t*>(x);
-        prompt_->route(x_hi, x_hi + (size_t) rows * E, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw,
-                       w.lat, stream_);
+        const bool single_r = sm121_router_bf16_single(m_.flags().reproducible);
+        prompt_->route(x_hi, single_r ? nullptr : x_hi + (size_t) rows * E, rows, mw.router.w, mw.bias, ra, mw.lat_down.w,
+                       w.rlog, w.ids, w.rw, w.lat, stream_);
         adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr, adapter::Num::BF16);
         if (beside) {   // quantize after adapt(At::LatDown) before gdp_input reuses w.proj (which holds w.lat)
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
-            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_, false,
+                             ex_bf16 ? reinterpret_cast<uint16_t*>(w.ex_rows) : nullptr);
         }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -654,7 +686,8 @@ int effective_moe_k(const Geometry& g, int layer) {
 }  // namespace
 
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
+void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm,
+                         bool ex_bf16, bool out_bf16) {
     const int E = g_.n_embd, LT = g_.n_latent;
     const int k = w.prompt_rows(rows) ? g_.n_used : effective_moe_k(g_, mw.layer);
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
@@ -666,6 +699,16 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
             bk::pdl_state().plain = 1;
     } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
+    if (w.prompt_rows(rows) && (ex_bf16 || out_bf16) && !m_.adapters()) {
+        uint16_t* xb = prompt_->act_bf16();
+        if (ex_bf16)
+            latent_combine_bf16_from_bf16(reinterpret_cast<const uint16_t*>(w.ex_rows), w.rw, rows, k, LT, mw.lat_norm,
+                                          g_.rms_eps, xb, stream_);
+        else
+            latent_combine_bf16(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, xb, stream_);
+        prompt_->bf16_preq_out(mw.lat_up.w, E, LT, xb, rows, out, E, out_bf16, stream_);
+        return;
+    }
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     if (!w.prompt_rows(rows) && mw.lat_up.mx8.w) {
         // Use w.exq (side-stream-private, dead after experts finish) instead of w.xq (shared with main stream mixer).
@@ -962,10 +1005,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
             if (!fork) {
-                // Pack BF16 hi + lo directly into w.xr (two BF16 planes fit the FP32 row), skipping f32_to_bf16 + bf16_lo.
+                // Pack BF16 hi (+ optional lo when !router_bf16_single) directly into w.xr.
                 routed_rd.out = nullptr;
                 routed_rd.out_bf16 = reinterpret_cast<uint16_t*>(w.xr);
-                routed_rd.out_bf16_lo = routed_rd.out_bf16 + (size_t) rows * E;
+                routed_rd.out_bf16_lo = sm121_router_bf16_single(m_.flags().reproducible)
+                                            ? nullptr
+                                            : routed_rd.out_bf16 + (size_t) rows * E;
             }
             step(routed_rd, attn, 2);
             if (fork) {
@@ -994,7 +1039,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else if (scan_beside) {
                 moe_start(w, b.moe, w.xr, rows, true, true);
             } else {
-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                moe(w, b.moe, w.xr, rows, true, w.routed, bf16_streams);   // release the expert rows for the mixer
             }
         } else {
             step(attn, {}, 1);

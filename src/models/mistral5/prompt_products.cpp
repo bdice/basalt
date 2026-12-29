@@ -289,6 +289,18 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
     gemm_xb(w, n_out, K, act_, rows, y, ld_y, false, st);
 }
 
+void PromptPath::bf16_preq_out(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, void* y,
+                               int64_t ld_y, bool out_bf16, cudaStream_t st) {
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    const float one = 1.0f, zero = 0.0f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
+                                          x, CUDA_R_16BF, (int) K, &zero, y, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, (int) ld_y,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
+}
+
 // y [rows][ld_y] (+)= x [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
 void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                          bool accumulate, cudaStream_t st) {
@@ -317,7 +329,7 @@ void PromptPath::route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, con
     }
     gemm_xb(lat_down, g.n_latent, E, x_hi, rows, lat, g.n_latent, false, st);
     gemm_xb(router, g.n_expert, E, x_hi, rows, rlog, g.n_expert, false, st);
-    gemm_xb(router, g.n_expert, E, x_lo, rows, rlog, g.n_expert, true, st);
+    if (x_lo) gemm_xb(router, g.n_expert, E, x_lo, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
@@ -365,7 +377,7 @@ int prefill_w4a4_for_rows(int rows, bool reproducible) {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
-                     const float* rw) {
+                     const float* rw, uint16_t* out_bf16) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     const bool use_nm = b.neuron_major && !colmajor_down && !down_sectors && !rw;
     const int w4a4 = use_nm ? prefill_w4a4_for_rows(rows, false) : 0;
@@ -420,7 +432,8 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
         dn.dst_tok = b.tok;
         dn.dst_weights = rw;
     }
-    dn.dst = out;
+    dn.dst = out_bf16 ? nullptr : out;
+    dn.dst_bf16 = out_bf16;
     dn.ld_dst = LT;
     mx::run(dn, st);
 }
@@ -434,7 +447,8 @@ void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
     else mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
 }
 
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready,
+                         uint16_t* out_bf16) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     if (!lat_ready) quantize_latent(lat, rows, st);
@@ -443,7 +457,8 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors, nullptr,
+                    out_bf16);
     if (l == 0) pass_rows_ += rows;
     if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;
     if (staging_ && !hold_) {

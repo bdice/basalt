@@ -412,10 +412,12 @@ private:
               float* out, bool xq = false, int state = -1, int64_t prompt_end = 0, bool allow_bf16_upd = false);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
-    void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
+    void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out, bool out_bf16 = false);
     void experts_beside(Work& w, int rows);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
-    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false,
+                   bool ex_bf16 = false);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr,
+                    bool ex_bf16 = false, bool out_bf16 = false);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     void decode_own_fused(Work& w, const MoeWeights& mw, int rows, const int32_t* ids, float* out);

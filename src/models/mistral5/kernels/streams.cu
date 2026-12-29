@@ -330,7 +330,9 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
             if constexpr (BF16Upd) u = load_bf16x4(reinterpret_cast<const uint16_t*>(a.update) + (size_t) r * W, iv);
             else u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[iv];
             if (has_u2) {
-                const float4 u2 = reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[iv];
+                float4 u2;
+                if constexpr (BF16Upd) u2 = load_bf16x4(reinterpret_cast<const uint16_t*>(a.update2) + (size_t) r * W, iv);
+                else u2 = reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[iv];
                 u.x += u2.x;
                 u.y += u2.y;
                 u.z += u2.z;

@@ -73,6 +73,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
 /// Same as latent_combine, emitting q8_1 rows directly (eliminates FP32 round-trip + native_quantize_q8_1 in decode).
 void latent_combine_q8(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
                        void* out_q8, void* stream);
+/// Same as latent_combine, emitting BF16 rows directly (eliminates FP32 round-trip + f32_to_bf16 in prefill).
+void latent_combine_bf16(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
+                         uint16_t* out_bf16, void* stream);
+/// Same as latent_combine_bf16, reading BF16 expert rows (halves w.ex_rows DRAM traffic when rows > 512 spills L2).
+void latent_combine_bf16_from_bf16(const uint16_t* e, const float* w, int rows, int k, int width, const float* norm,
+                                   float eps, uint16_t* out_bf16, void* stream);
 /// Split the prompt router input in one pass. The first n values are hi = bf16(x),
 /// the next n are bf16(x - hi) for the correction product.
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
