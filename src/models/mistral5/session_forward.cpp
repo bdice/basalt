@@ -470,12 +470,11 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                          rows >= 512 && c.fmt == KvFmt::Fp8 && (segs_.empty() || batch_prompt_) &&
                          g_.n_head == 16 && g_.head_dim == 256 && !touched(w, At::Out) && !touched(w, At::OutAfter) &&
                          prompt_->out_planes() != nullptr && prompt_->lt_scales() != nullptr;
-    auto* att_mc = att_mx8 ? static_cast<uint8_t*>(prompt_->out_planes()) : nullptr;
     uint8_t* att_ms = att_mx8 ? prompt_->lt_scales() : nullptr;
     const auto run_attend_rows = [&](const SdsaCache& att_sc, int g0, int gn) {
         if (att_mx8)
             sdsa_attend_rows_mxfp8(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale,
-                                   att_sc, att_mc, att_ms, g0, stream_);
+                                   att_sc, reinterpret_cast<uint8_t*>(att) + (size_t) g0 * qd, att_ms, g0, stream_);
         else
             sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
                              att + (size_t) g0 * qd, stream_);
@@ -690,7 +689,8 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const SdsaCache& c0 = seg_cache(segs_[0], state);
         window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
-    if (att_mx8 && prompt_->mx8_lt_bf16(s.out, att_mc, att_ms, rows, reinterpret_cast<uint16_t*>(out), stream_)) {
+    if (att_mx8 && prompt_->mx8_lt_bf16(s.out, reinterpret_cast<const uint8_t*>(att), att_ms, rows,
+                                        reinterpret_cast<uint16_t*>(out), stream_)) {
         return true;
     }
     if (allow_bf16_upd && rows_f32 && w.prompt_rows(rows) && prompt_ && !touched(w, At::Out) && !touched(w, At::OutAfter) &&
@@ -736,7 +736,7 @@ bool sm121_ex_rows_bf16(bool reproducible) {
 }  // namespace
 
 void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out, bool out_bf16) {
-    const bool ex_bf16 = w.prompt_rows(rows) && rows > 1024 && !m_.adapters() && m_.experts()->all_on_card() &&
+    const bool ex_bf16 = w.prompt_rows(rows) && rows >= 512 && !m_.adapters() && m_.experts()->all_on_card() &&
                          sm121_ex_rows_bf16(m_.flags().reproducible);
     moe_start(w, mw, x, rows, ring, false, ex_bf16);
     moe_finish(w, mw, rows, ring, out, nullptr, ex_bf16, out_bf16);
@@ -809,7 +809,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     if (w.prompt_rows(rows) && (ex_bf16 || out_bf16) && !m_.adapters()) {
-        uint16_t* xb = prompt_->act_bf16();
+        // Combine into w.latn (w.xr, strictly before scratch/w.ex_rows and disjoint from w.upd/w.routed).
+        auto* xb = reinterpret_cast<uint16_t*>(w.latn);
         if (ex_bf16)
             latent_combine_bf16_from_bf16(reinterpret_cast<const uint16_t*>(w.ex_rows), w.rw, rows, k, LT, mw.lat_norm,
                                           g_.rms_eps, xb, stream_);
