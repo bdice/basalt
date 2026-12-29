@@ -474,7 +474,7 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const auto run_attend_rows = [&](const SdsaCache& att_sc, int g0, int gn) {
         if (att_mx8)
             sdsa_attend_rows_mxfp8(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale,
-                                   att_sc, reinterpret_cast<uint8_t*>(att) + (size_t) g0 * qd, att_ms, g0, stream_);
+                                   att_sc, reinterpret_cast<uint8_t*>(att), att_ms, g0, stream_);
         else
             sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
                              att + (size_t) g0 * qd, stream_);
