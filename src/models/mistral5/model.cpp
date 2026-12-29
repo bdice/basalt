@@ -74,7 +74,8 @@ bool vmm_lazy_ok(const model::LoadRequest& req) {
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
     // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
-    if (req.sessions <= 1 && drafts == kMaxDrafts &&
+    // Extended SM121 solo streaks (drafts >= kRows) also need kSoloRows even when --max-running > 1.
+    if (((req.sessions <= 1 && drafts == kMaxDrafts) || drafts >= kRows) &&
         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
          req.gpus.mode == program::GpuMode::Peer))
         return kSoloRows;
@@ -558,7 +559,19 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        static const int extend_drafts = [] {
+            if (const char* e = std::getenv("MISTRAL5_MTP_EXTEND")) return std::atoi(e);
+            int d = 0, maj = 0, min = 0;
+            const bool sm121 = cudaGetDevice(&d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                               maj == 12 && min == 1;
+            return sm121 ? 5 : 3;
+        }();
+        const int cap = (!req.reproducible && req.spec >= 4 && g.mtp_depth >= 3 && extend_drafts > 3)
+                            ? std::min(extend_drafts, kMaxDrafts)
+                            : std::min({req.spec - 1, g.mtp_depth, 3});
+        drafts_ = std::min(cap, kMaxDrafts);
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_[0] ? dhead_[0].rows : V;

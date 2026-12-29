@@ -528,9 +528,28 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     }
 }
 
+namespace {
+int effective_moe_k(const Geometry& g, int layer) {
+    if (layer < g.n_moe) return g.n_used;
+    // Speculative verification is exact: trimming MTP drafter experts to 6 on SM121 cuts 40% of draft expert reads
+    // across both solo and batched draft steps without hurting acceptance rate.
+    static const int mtp_k = [] {
+        if (const char* e = std::getenv("MISTRAL5_MTP_TOP_K")) return std::atoi(e);
+        int dev = 0;
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess &&
+                              cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 1;
+        return is_sm121 ? 6 : 0;
+    }();
+    return (mtp_k >= 1 && mtp_k <= g.n_used) ? mtp_k : g.n_used;
+}
+}  // namespace
+
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int E = g_.n_embd, LT = g_.n_latent;
+    const int k = w.prompt_rows(rows) ? g_.n_used : effective_moe_k(g_, mw.layer);
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
@@ -551,7 +570,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second card's still come
 // (its doorbell visit costs no CPU pool).
 const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int E = g_.n_embd, LT = g_.n_latent;
+    const int k = w.prompt_rows(rows) ? g_.n_used : effective_moe_k(g_, mw.layer);
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     TierExperts& ex = *m_.experts();
@@ -580,7 +600,8 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 }
 
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
-    const int LT = g_.n_latent, k = g_.n_used;
+    const int LT = g_.n_latent;
+    const int k = effective_moe_k(g_, mw.layer);
     TierExperts& ex = *m_.experts();
     if (rows <= kSoloRows && k == 10 && g_.n_expert == 512 && LT == 768) {
         moe_plan_q8(ids, rows, ex.tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);

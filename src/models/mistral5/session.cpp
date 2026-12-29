@@ -245,6 +245,7 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
     b.dr.hin = f(rows * E), b.dr.cat = f(rows * 2 * E), b.dr.x = f(rows * E), b.dr.res = f(rows * E);
     b.dr.lp = f((int64_t) kMaxDrafts * rows * bk::kLogprobStride);
     b.dr.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(rows, g.n_vocab));
+    b.dr.screen = a(bk::mx_screen_multi_scratch_bytes(g.n_vocab, 8));
 }
 
 // The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.

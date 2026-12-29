@@ -97,6 +97,8 @@ struct Drafts {
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    int tail_n = 0;
+    int64_t pos = 0;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
@@ -117,6 +119,7 @@ struct BatchScratch {
     struct {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
+        void* screen = nullptr;
     } dr;
     /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
     /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
@@ -233,6 +236,25 @@ public:
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
+    int round_rows(int slots) const override {
+        static const bool is_sm121 = [] {
+            int d = 0, maj = 0, min = 0;
+            return cudaGetDevice(&d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        if (!is_sm121 || slots <= 1) return m_.batch_rows();
+        static const int cap5 = [] {
+            if (const char* e = std::getenv("MISTRAL5_ROUND_ROWS_5")) return std::atoi(e);
+            return -8;
+        }();
+        if (slots >= 5) {
+            if (cap5 == -8) return std::min(m_.batch_rows(), std::max(slots, 8));
+            if (cap5 > 0) return std::min(m_.batch_rows(), slots * cap5);
+        }
+        return m_.batch_rows();
+    }
     // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
     // graph's capture and instantiation cost more than the launches it saves
     bool batch_captured() const override { return false; }
@@ -413,6 +435,7 @@ private:
     /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
     bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
     bool history_flush(std::string& err);
+    void draft_step(int j, int64_t keys);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
