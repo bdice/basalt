@@ -202,6 +202,32 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
+        static const bool gdp_mega_on = [] {
+            if (const char* e = std::getenv("MISTRAL5_GDP_MEGA")) return e[0] != '0';
+            int d = 0, maj = 0, min = 0;
+            return cudaGetDevice(&d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        if (gdp_mega_on && s.n == 3 && s.conv == 4 && !w.prompt_rows(rows) && !touched(w, At::Out)) {
+            if (batch) {
+                const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc,
+                                 (int64_t) b.state * kRows * abw, (int64_t) b.state * (int64_t) sf};
+                gdp_decode_mega_segs(w.proj, P, b.gdp.conv, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, b.gdp.norm,
+                                     g_.rms_eps, s, nullptr, w.xq, m_.batch().gseg, (int) segs_.size(), off, stream_);
+            } else {
+                float* in = rec_in_ + (size_t) b.state * stride * cc;
+                float* conv = rows > 1 ? (rec_conv_ + (size_t) b.state * stride * cc) : nullptr;
+                float* rab = rows > 1 ? ab : nullptr;
+                gdp_decode_mega(w.proj, P, b.gdp.conv, cst, ab, rab, abw, b.gdp.a_log, b.gdp.dt_bias, st,
+                                rows == 1 ? st : gs_win_ + (size_t) b.state * sf, conv, in, b.gdp.norm, g_.rms_eps,
+                                rows, s, nullptr, w.xq, false, stream_);
+            }
+            mx8(w, b.gdp.out, nullptr, rows, w.upd);
+            adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
+            return;
+        }
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
                              (int64_t) b.state * (int64_t) sf};
@@ -579,7 +605,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
     if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
-        if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+        if (ring && rows <= 4 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
             bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
         else
@@ -833,7 +859,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         copy_rows_to_ptrs(w.hn, m_.batch().tap_row, rows, E, stream_);
-        if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+        if (head > 0) {
+            if (vhead && m_.vproxy() && m_.vhead_scratch() && bk::mx_vhead_supported(E, (int) m_.head().rows, rows)) {
+                bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
+                bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, m_.batch().logits, E, (int) m_.head().rows, rows,
+                             m_.vhead_scratch(), stream_, nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+            } else {
+                mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
+            }
+        }
         return;
     }
     if (head == 0) return;

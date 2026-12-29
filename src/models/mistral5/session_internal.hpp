@@ -260,7 +260,7 @@ public:
     }
     // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
     // graph's capture and instantiation cost more than the launches it saves
-    bool batch_captured() const override { return false; }
+    bool batch_captured() const override;
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
@@ -596,6 +596,9 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    bool batch_capture_ok_ = false;
+    int batch_vhead_ = 0;
+    int batch_draw_mode_ = 0;
     int scan_fork_ = -1;
     bool join_pending_ = false;
 };

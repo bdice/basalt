@@ -256,6 +256,14 @@ void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* s
 enum class GdpCodes { Q8_1, MXFP8 };
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
 /// apart. Write y as q8_1 blocks or MXFP8 planes in `codes`, and optionally the unrounded floats in `y`.
+void gdp_decode_mega(const float* proj, int64_t ld, const float* conv_w, float* conv_state, const float* ab_in,
+                     float* rec_ab, int64_t ld_ab, const float* a_log, const float* dt_bias, const float* state,
+                     float* state_out, float* rec_conv, float* rec_in, const float* norm_w, float eps, int rows,
+                     const GdpShape& s, float* y, void* yq, bool conv_inplace, void* stream);
+void gdp_decode_mega_segs(const float* proj, int64_t ld, const float* conv_w, const float* ab_in, int64_t ld_ab,
+                          const float* a_log, const float* dt_bias, const float* norm_w, float eps, const GdpShape& s,
+                          float* y, void* yq, const GdpSeg* segs, int nseg, GdpOff off, void* stream);
+
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* codes, GdpCodes format, void* stream);
 

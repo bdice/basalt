@@ -567,8 +567,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     // For solo partial-acceptance windows, GDP state/conv commit uses disjoint buffers from mtp_history(w_, ...),
     // so overlap GDP commit on side_ beside mtp_history on stream_.
     const bool fork = !win_inplace_ && n < win_rows_ && win_rows_ <= kRows && m_.mtp() && from < to &&
-                      m_.slots() == 1 && m_.batch_rows() == 0 && segs_.empty() &&
-                      !m_.experts()->peer() && side_ && fork_ev_ && join_ev_;
+                      segs_.empty() && !m_.experts()->peer() && side_ && fork_ev_ && join_ev_;
     const cudaStream_t gst = fork ? side_ : stream_;
     struct DrainSide {
         cudaStream_t st;
