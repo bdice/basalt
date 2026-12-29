@@ -753,4 +753,414 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 
 #include "gdp_conv_segs.cuh"
 
+
+namespace {
+
+__device__ __forceinline__ size_t sf_idx_128x4_ops(int r, int kb, int k_blocks) {
+    const int kt = (k_blocks + 3) >> 2;
+    return (((size_t) (r >> 7) * kt + (kb >> 2)) << 9) + ((r & 31) << 4) + (((r >> 5) & 3) << 2) + (kb & 3);
+}
+
+
+__device__ __forceinline__ float decode_mx8_elem(const uint8_t* blk, int idx_in_128) {
+    const uint32_t u = blk[idx_in_128 >> 5];
+    const float scale = u == 0xFFu ? 0.0f : u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+    __nv_fp8_e4m3 c;
+    c.__x = blk[4 + idx_in_128];
+    const float v = (float) c * scale;
+    return isfinite(v) ? v : 0.0f;
+}
+
+template <bool kMseClip>
+__global__ void mx8_to_q4_0_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ q, int64_t blocks, int kb) {
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= blocks) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = b / kb;
+    const int j = (int) (b % kb);
+    const uint8_t* blk = w + (row * (kb >> 2) + (j >> 2)) * 132;
+    const float v = decode_mx8_elem(blk, (j & 3) * 32 + lane);
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+    float d = 0.0f;
+    if constexpr (kMseClip) {
+        const uint32_t m = __ballot_sync(0xFFFFFFFFu, fabsf(v) == amax);
+        const float signed_max = __shfl_sync(0xFFFFFFFFu, v, __ffs(m) - 1);
+        const float base_d = signed_max / -8.0f;
+        const float shrinks[7] = {1.0f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f};
+        float best_err = 1e38f;
+#pragma unroll
+        for (int si = 0; si < 7; ++si) {
+            const float cand_d = __half2float(__float2half(base_d * shrinks[si]));
+            const float id = cand_d != 0.0f ? 1.0f / cand_d : 0.0f;
+            const int qi = max(0, min(15, (int) floorf(v * id + 8.5f)));
+            const float diff = v - (float) (qi - 8) * cand_d;
+            float err = diff * diff;
+            for (int o = 16; o > 0; o >>= 1) err += __shfl_xor_sync(0xFFFFFFFFu, err, o);
+            if (err < best_err) { best_err = err; d = cand_d; }
+        }
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const int x0 = max(0, min(15, (int) floorf(v * id + 8.5f)));
+        const int x1 = __shfl_sync(0xFFFFFFFFu, x0, (lane + 16) & 31);
+        uint8_t* out = q + b * 18;
+        if (lane < 16) out[2 + lane] = (uint8_t) (x0 | (x1 << 4));
+        if (lane == 0) *reinterpret_cast<__half*>(out) = __float2half(d);
+    } else {
+        const uint32_t m = __ballot_sync(0xFFFFFFFFu, fabsf(v) == amax);
+        const float signed_max = __shfl_sync(0xFFFFFFFFu, v, __ffs(m) - 1);
+        d = signed_max / -8.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const float hi = __shfl_sync(0xFFFFFFFFu, v, (lane + 16) & 31);
+        uint8_t* out = q + b * 18;
+        if (lane < 16) {
+            const int x0 = min(15, (int) (v * id + 8.5f));
+            const int x1 = min(15, (int) (hi * id + 8.5f));
+            out[2 + lane] = (uint8_t) (x0 | (x1 << 4));
+        }
+        if (lane == 0) *reinterpret_cast<__half*>(out) = __float2half(d);
+    }
+}
+
+// One block (8 warps = 256 threads) per 256-value Q4_K super-block (144 bytes): 8 sub-blocks of 32 values.
+template <bool kMseClip>
+__global__ void mx8_to_q4_k_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ q, int64_t sblocks, int ksb) {
+    const int64_t sb = (int64_t) blockIdx.x;
+    if (sb >= sblocks) return;
+    const int sub = threadIdx.x >> 5;   // 0..7
+    const int lane = threadIdx.x & 31;  // 0..31
+    const int64_t row = sb / ksb;
+    const int sbi = (int) (sb % ksb);
+    const uint8_t* blk = w + (row * (int64_t) (ksb * 2) + sbi * 2 + (sub >> 2)) * 132;
+    const float v = decode_mx8_elem(blk, (sub & 3) * 32 + lane);
+
+    float vmin = v, vmax = v;
+    for (int o = 16; o > 0; o >>= 1) {
+        vmin = fminf(vmin, __shfl_xor_sync(0xFFFFFFFFu, vmin, o));
+        vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFu, vmax, o));
+    }
+    const float wmin = fminf(vmin, 0.0f), wmax = fmaxf(vmax, 0.0f);
+    float sub_d = (wmax - wmin) / 15.0f;
+    float sub_m = -wmin;
+    if constexpr (kMseClip) {
+        const float shrinks[7] = {1.0f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f};
+        float best_err = 1e38f;
+#pragma unroll
+        for (int si = 0; si < 7; ++si) {
+            const float lo = wmin * shrinks[si], hi = wmax * shrinks[si];
+            const float cd = (hi - lo) / 15.0f;
+            const float cm = -lo;
+            const float id = cd > 0.0f ? 1.0f / cd : 0.0f;
+            const int qi = max(0, min(15, (int) rintf((v + cm) * id)));
+            const float diff = v - ((float) qi * cd - cm);
+            float err = diff * diff;
+            for (int o = 16; o > 0; o >>= 1) err += __shfl_xor_sync(0xFFFFFFFFu, err, o);
+            if (err < best_err) { best_err = err; sub_d = cd; sub_m = cm; }
+        }
+    }
+    __shared__ float sd[8], sm[8];
+    __shared__ uint8_t qsc[8], qmn[8];
+    __shared__ uint8_t qvals[8][32];
+    if (lane == 0) { sd[sub] = sub_d; sm[sub] = sub_m; }
+    __syncthreads();
+
+    __shared__ float dall_s, dmin_s;
+    if (threadIdx.x == 0) {
+        float max_d = 0.0f, max_m = 0.0f;
+        for (int i = 0; i < 8; ++i) { max_d = fmaxf(max_d, sd[i]); max_m = fmaxf(max_m, sm[i]); }
+        const __half hd = __float2half(max_d / 63.0f);
+        const __half hm = __float2half(max_m / 63.0f);
+        dall_s = __half2float(hd);
+        dmin_s = __half2float(hm);
+        uint8_t* out = q + sb * 144;
+        *reinterpret_cast<__half2*>(out) = make_half2(hd, hm);
+        const float id = dall_s > 0.0f ? 1.0f / dall_s : 0.0f;
+        const float im = dmin_s > 0.0f ? 1.0f / dmin_s : 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            qsc[i] = (uint8_t) min(63, max(0, (int) rintf(sd[i] * id)));
+            qmn[i] = (uint8_t) min(63, max(0, (int) rintf(sm[i] * im)));
+        }
+        uint8_t* sc = out + 4;
+        for (int i = 0; i < 4; ++i) {
+            sc[i]     = (uint8_t) ((qsc[i] & 63) | ((qsc[i + 4] >> 4) << 6));
+            sc[i + 4] = (uint8_t) ((qmn[i] & 63) | ((qmn[i + 4] >> 4) << 6));
+            sc[i + 8] = (uint8_t) ((qsc[i + 4] & 0xF) | ((qmn[i + 4] & 0xF) << 4));
+        }
+    }
+    __syncthreads();
+
+    const float eff_d = dall_s * (float) qsc[sub];
+    const float eff_m = dmin_s * (float) qmn[sub];
+    const float inv_d = eff_d > 0.0f ? 1.0f / eff_d : 0.0f;
+    qvals[sub][lane] = (uint8_t) max(0, min(15, (int) rintf((v + eff_m) * inv_d)));
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        const int il = threadIdx.x >> 5;   // 0..3
+        const int l = threadIdx.x & 31;    // 0..31
+        uint8_t* qs = q + sb * 144 + 16;
+        qs[32 * il + l] = (uint8_t) (qvals[2 * il][l] | (qvals[2 * il + 1][l] << 4));
+    }
+}
+
+__global__ void bf16_to_mx8_kernel(const uint16_t* __restrict__ src, uint8_t* __restrict__ dst, int64_t blocks128, int k128) {
+    const int lane = threadIdx.x & 31;
+    const int sub = (threadIdx.x >> 5) & 3;
+    const int64_t b = (int64_t) blockIdx.x * (blockDim.x >> 7) + (threadIdx.x >> 7);
+    if (b >= blocks128) return;
+    const int64_t row = b / k128;
+    const int g = (int) (b % k128);
+    const uint16_t h = src[(row * (int64_t) k128 + g) * 128 + sub * 32 + lane];
+    float v = __uint_as_float((uint32_t) h << 16);
+    if (!isfinite(v)) v = 0.0f;
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+    uint8_t ue8m0 = 0;
+    float inv = 0.0f;
+    if (amax > 0.0f) {
+        const int e = (int) ceilf(log2f(amax / 448.0f));
+        const int clamped = max(-126, min(127, e));
+        ue8m0 = (uint8_t) (clamped + 127);
+        inv = __uint_as_float((uint32_t) (127 - clamped) << 23);
+    }
+    uint8_t* out = dst + b * 132;
+    if (lane == 0) out[sub] = ue8m0;
+    out[4 + sub * 32 + lane] = (uint8_t) __nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+}
+
+}  // namespace
+
+__device__ __forceinline__ uint8_t cvt_f32x2_e2m1_ops(float lo, float hi) {
+#if __CUDA_ARCH__ >= 1200
+    uint32_t out = 0;
+    asm volatile("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; cvt.u32.u8 %0, b; }"
+                 : "=r"(out) : "f"(hi), "f"(lo));
+    return (uint8_t) out;
+#else
+    auto q1 = [](float x) -> uint8_t {
+        uint8_t s = x < 0.0f ? 8u : 0u;
+        float a = fabsf(x);
+        uint8_t c = a < 0.25f ? 0u : a < 0.75f ? 1u : a < 1.25f ? 2u : a < 1.75f ? 3u :
+                    a < 2.5f  ? 4u : a < 3.5f  ? 5u : a < 5.0f  ? 6u : 7u;
+        return s | c;
+    };
+    return (uint8_t) (q1(lo) | (q1(hi) << 4));
+#endif
+}
+
+__device__ __forceinline__ float e2m1_deq(uint8_t nib) {
+    constexpr float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = kMag[nib & 7u];
+    return (nib & 8u) ? -v : v;
+}
+
+void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse_clip, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) basalt::throw_invalid("mistral5 mx8_to_q4_0: K must be a multiple of 128");
+    const int64_t blocks = rows * (K / 32);
+    if (mse_clip)
+        mx8_to_q4_0_kernel<true><<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            w, static_cast<uint8_t*>(q4_0), blocks, (int) (K / 32));
+    else
+        mx8_to_q4_0_kernel<false><<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            w, static_cast<uint8_t*>(q4_0), blocks, (int) (K / 32));
+    check("mx8_to_q4_0");
+}
+
+// 16 half-warps/block, one half-warp (16 lanes) per 16-value NVFP4 block (8 contiguous E2M1 bytes + 1 UE4M3 scale boosted 64x).
+template <bool kMseClip, bool kSwizzleLt = false>
+__global__ void mx8_to_nvfp4_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                    int64_t blocks, int kb16) {
+    constexpr float kBoost = 64.0f;
+    const int64_t b = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 4);
+    if (b >= blocks) return;
+    const int t = threadIdx.x & 15;
+    const int64_t row = b / kb16;
+    const int bi = (int) (b % kb16);
+    const uint8_t* blk = w + (row * (int64_t) (kb16 >> 3) + (bi >> 3)) * 132;
+    const float v = decode_mx8_elem(blk, (bi & 7) * 16 + t);
+    const float vb = v * kBoost;
+
+    float amax = fabsf(vb);
+#pragma unroll
+    for (int m = 8; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, m));
+
+    uint8_t best_sb = 0u;
+    float best_inv = 0.0f;
+    if (amax > 0.0f) {
+        const float s0 = amax * (1.0f / 6.0f);
+        if constexpr (kMseClip) {
+            constexpr float kShrinks[7] = {1.0f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f, 0.64f};
+            float best_err = 1e38f;
+#pragma unroll
+            for (int si = 0; si < 7; ++si) {
+                const uint8_t sb = (uint8_t) __nv_cvt_float_to_fp8(fminf(s0 * kShrinks[si], 448.0f), __NV_SATFINITE, __NV_E4M3) & 0x7Fu;
+                const float sr = __half2float(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3));
+                const float inv = sr > 0.0f ? (1.0f / sr) : 0.0f;
+                const uint8_t qn = cvt_f32x2_e2m1_ops(vb * inv, 0.0f) & 15u;
+                const float d = vb - e2m1_deq(qn) * sr;
+                float err = d * d;
+#pragma unroll
+                for (int m = 8; m >= 1; m >>= 1) err += __shfl_xor_sync(0xFFFFFFFFu, err, m);
+                if (err < best_err) { best_err = err; best_sb = sb; best_inv = inv; }
+            }
+        } else {
+            best_sb = (uint8_t) __nv_cvt_float_to_fp8(fminf(s0, 448.0f), __NV_SATFINITE, __NV_E4M3) & 0x7Fu;
+            const float sr = __half2float(__nv_cvt_fp8_to_halfraw(best_sb, __NV_E4M3));
+            best_inv = sr > 0.0f ? (1.0f / sr) : 0.0f;
+        }
+    }
+    const float vb_odd = __shfl_xor_sync(0xFFFFFFFFu, vb, 1);
+    if ((t & 1) == 0) codes[b * 8 + (t >> 1)] = cvt_f32x2_e2m1_ops(vb * best_inv, vb_odd * best_inv);
+    if (t == 0) {
+        if constexpr (kSwizzleLt)
+            scales[sf_idx_128x4_ops((int) row, bi, kb16)] = best_sb;
+        else
+            scales[b] = best_sb;
+    }
+}
+
+__global__ void mx8_to_lt_mx8_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                     int64_t blocks128, int kb128) {
+    // 256 threads = 2 superblocks of 128 elements (1 thread per E4M3 byte).
+    const int64_t b = (int64_t) blockIdx.x * 2 + (threadIdx.x >> 7);
+    if (b >= blocks128) return;
+    const int t = threadIdx.x & 127;
+    const int64_t row = b / kb128;
+    const int bi = (int) (b % kb128);
+    const uint8_t* blk = w + b * 132;
+    codes[b * 128 + t] = blk[4 + t];
+    if (t < 4) {
+        const uint8_t s = blk[t];
+        scales[sf_idx_128x4_ops((int) row, bi * 4 + t, kb128 * 4)] = (s == 0xFFu) ? 0u : s;
+    }
+}
+
+__global__ void quantize_f32_to_mxfp8_lt_kernel(const float* __restrict__ x, int rows, int K,
+                                                uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    const int kb = K >> 5;
+    const int64_t b = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (b >= (int64_t) rows * kb) return;
+    const int lane = threadIdx.x & 31;
+    const int r = (int) (b / kb);
+    const int j = (int) (b % kb);
+    const float v = x[b * 32 + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+    uint8_t sb = 0u;
+    float inv = 0.0f;
+    if (amax > 0.0f) {
+        const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+        e = max(-127, min(127, e));
+        sb = (uint8_t) (e + 127);
+        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+    }
+    codes[b * 32 + lane] = (uint8_t) __nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+    if (lane == 0) scales[sf_idx_128x4_ops(r, j, kb)] = sb;
+}
+
+__global__ void relu2_bf16_to_mxfp8_lt_kernel(const uint16_t* __restrict__ x, int rows, int K, float cap, float inv_cap,
+                                              uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    // 16 lanes per 32-element MXFP8 block (each lane processes 2 adjacent BF16 elements via uint32_t load / uint16_t store).
+    basalt::kernels::pdl_wait();
+    const int kb = K >> 5;
+    const int64_t b = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 4);
+    if (b >= (int64_t) rows * kb) return;
+    const int t = threadIdx.x & 15;
+    const int r = (int) (b / kb);
+    const int j = (int) (b % kb);
+    const uint32_t u = reinterpret_cast<const uint32_t*>(x)[b * 16 + t];
+    const float x0 = __uint_as_float((u & 0xFFFFu) << 16);
+    const float x1 = __uint_as_float(u & 0xFFFF0000u);
+    auto r2 = [&](float v) -> float {
+        if (v <= 0.0f) return 0.0f;
+        float t;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(v * inv_cap));
+        const float c = cap * t;
+        return c * c;
+    };
+    const float y0 = r2(x0), y1 = r2(x1);
+    float amax = fmaxf(y0, y1);
+#pragma unroll
+    for (int m = 8; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+    uint8_t sb = 0u;
+    float inv = 0.0f;
+    if (amax > 0.0f) {
+        const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+        e = max(-127, min(127, e));
+        sb = (uint8_t) (e + 127);
+        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+    }
+    const uint16_t c0 = (uint16_t) (uint8_t) __nv_cvt_float_to_fp8(y0 * inv, __NV_SATFINITE, __NV_E4M3);
+    const uint16_t c1 = (uint16_t) (uint8_t) __nv_cvt_float_to_fp8(y1 * inv, __NV_SATFINITE, __NV_E4M3);
+    reinterpret_cast<uint16_t*>(codes)[b * 16 + t] = (uint16_t) (c0 | (c1 << 8));
+    if (t == 0) scales[sf_idx_128x4_ops(r, j, kb)] = sb;
+}
+
+void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse_clip, void* stream, bool swizzle_128x4) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) basalt::throw_invalid("mistral5 mx8_to_nvfp4: K must be a multiple of 128");
+    const int kb16 = (int) (K / 16);
+    const int64_t blocks = rows * kb16;
+    const size_t sc_off = ((size_t) rows * (size_t) (K >> 1) + 15) & ~(size_t) 15;
+    auto* codes = static_cast<uint8_t*>(nv4);
+    uint8_t* scales = codes + sc_off;
+    const unsigned grid = (unsigned) ((blocks + 15) / 16);
+    if (swizzle_128x4) {
+        if (mse_clip) mx8_to_nvfp4_kernel<true, true><<<grid, 256, 0, (cudaStream_t) stream>>>(w, codes, scales, blocks, kb16);
+        else mx8_to_nvfp4_kernel<false, true><<<grid, 256, 0, (cudaStream_t) stream>>>(w, codes, scales, blocks, kb16);
+    } else {
+        if (mse_clip) mx8_to_nvfp4_kernel<true, false><<<grid, 256, 0, (cudaStream_t) stream>>>(w, codes, scales, blocks, kb16);
+        else mx8_to_nvfp4_kernel<false, false><<<grid, 256, 0, (cudaStream_t) stream>>>(w, codes, scales, blocks, kb16);
+    }
+    check("mx8_to_nvfp4");
+}
+
+void mx8_to_lt_mx8(const uint8_t* w, void* out, int64_t rows, int64_t K, void* stream) {
+    if (rows <= 0 || K <= 0 || rows % 128 != 0 || K % 128 != 0)
+        basalt::throw_invalid("mistral5 mx8_to_lt_mx8: rows and K must be multiples of 128");
+    const int kb128 = (int) (K / 128);
+    const int64_t blocks128 = rows * kb128;
+    const size_t sc_off = ((size_t) rows * (size_t) K + 15) & ~(size_t) 15;
+    auto* codes = static_cast<uint8_t*>(out);
+    uint8_t* scales = codes + sc_off;
+    mx8_to_lt_mx8_kernel<<<(unsigned) ((blocks128 + 1) / 2), 256, 0, (cudaStream_t) stream>>>(w, codes, scales, blocks128, kb128);
+    check("mx8_to_lt_mx8");
+}
+
+void quantize_f32_to_mxfp8_lt(const float* x, int rows, int K, uint8_t* codes, uint8_t* scales, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) return;
+    const int64_t blocks = (int64_t) rows * (K >> 5);
+    quantize_f32_to_mxfp8_lt_kernel<<<(unsigned) ((blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, rows, K, codes, scales);
+    check("quantize_f32_to_mxfp8_lt");
+}
+
+void relu2_bf16_to_mxfp8_lt(const uint16_t* x, int rows, int K, float cap, uint8_t* codes, uint8_t* scales, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) return;
+    const int64_t blocks = (int64_t) rows * (K >> 5);
+    basalt::kernels::launch_pdl(relu2_bf16_to_mxfp8_lt_kernel, dim3((unsigned) ((blocks + 15) / 16)), dim3(256), 0,
+                   (cudaStream_t) stream, x, rows, K, cap, 1.0f / cap, codes, scales);
+    check("relu2_bf16_to_mxfp8_lt");
+}
+
+void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 256 != 0) basalt::throw_invalid("mistral5 mx8_to_q4_k: K must be a multiple of 256");
+    const int64_t sblocks = rows * (K / 256);
+    if (mse_clip)
+        mx8_to_q4_k_kernel<true><<<(unsigned) sblocks, 256, 0, (cudaStream_t) stream>>>(
+            w, static_cast<uint8_t*>(q4_k), sblocks, (int) (K / 256));
+    else
+        mx8_to_q4_k_kernel<false><<<(unsigned) sblocks, 256, 0, (cudaStream_t) stream>>>(
+            w, static_cast<uint8_t*>(q4_k), sblocks, (int) (K / 256));
+    check("mx8_to_q4_k");
+}
+
+void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0) basalt::throw_invalid("mistral5 bf16_to_mx8: K must be a multiple of 128");
+    const int64_t blocks128 = rows * (K / 128);
+    bf16_to_mx8_kernel<<<(unsigned) ((blocks128 + 1) / 2), 256, 0, (cudaStream_t) stream>>>(w, mx8, blocks128, (int) (K / 128));
+    check("bf16_to_mx8");
+}
+
+
 }  // namespace basalt::models::mistral5

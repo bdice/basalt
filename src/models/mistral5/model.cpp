@@ -742,7 +742,7 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
-        if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+        if (!m.w || m.q4 || m.q4k || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
         return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
     };
     size_t max_b = 0;
@@ -788,15 +788,9 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     const bool decode_copies = automatic_copies(req) && !req.reproducible;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, decode_copies, err)))
         return {model::Status::Error, "mistral5: " + err};
-    if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     prompt_peer_windows_ = !tier_->peers().empty() && !req.reproducible && !req.diag_tier_frozen &&
                            prompt_peer_resident(tier_->gpu_slots(), (int64_t) pack_.geo.n_expert * pack_.geo.n_moe,
                                                 tier_->peer_homes(), pack_.geo.n_expert);
-    // With homes on the card the base homes cannot be lent; elastic ext_ copy slots beside them shrink on demand
-    // during PromptPath::begin(), so KV growth credits ext_ toward this soft prompt reserve target (and drops any
-    // remaining soft headroom down to free_floor() before shrinking or refusing). Copies-only, a prompt borrows the
-    // copies (PromptPath::begin) and the floor stays the tier's own. The staging counts every expert that
-    // has no home on the card: a prompt drops the copies beside the homes first and stages their experts too.
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
         const int max_off = tier_->most_off_without_ext((int) pack_.experts.size());
@@ -809,6 +803,64 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                              const_cast<uint8_t*>(dhead_[0].w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
     }
+    {
+        // SM121 decode trunk Q4_0 / Q4_K (MSE-clipped on-card copies of MXFP8 dense trunk matrices).
+        // Toggleable via MISTRAL5_TRUNK_Q4=0|1|all|q4k|q4k_all; defaults to "all" on SM121 single-GPU.
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 1;
+        const char* q4e = std::getenv("MISTRAL5_TRUNK_Q4");
+        const bool q4_def = is_sm121 && !req.reproducible && (!q4e || !*q4e);
+        const bool use_q4k = q4e && (std::string_view(q4e) == "q4k" || std::string_view(q4e) == "q4k_all");
+        const bool q4_on = q4_def || (q4e && q4e[0] != '0');
+        const bool q4_all = q4_def || (q4e && (std::string_view(q4e) == "all" || std::string_view(q4e) == "q4k_all"));
+        if (q4_on) {
+            const char* mse_e = std::getenv("MISTRAL5_TRUNK_Q4_MSE");
+            const bool mse_clip = !mse_e || mse_e[0] != '0';
+            uint64_t q4_bytes = 0;
+            int n_conv = 0;
+            auto conv_q4 = [&](Mx8& m) {
+                if (!m.w || m.rows <= 0 || m.K <= 0) return;
+                if (use_q4k && (m.K % 256) == 0) {
+                    const size_t bytes = (size_t) m.rows * (size_t) (m.K / 256) * 144u;
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, bytes) != cudaSuccess) { (void) cudaGetLastError(); return; }
+                    dev_[0].push_back(p);
+                    mx8_to_q4_k(m.w, p, m.rows, m.K, mse_clip, nullptr);
+                    m.q4k = static_cast<const uint8_t*>(p);
+                    q4_bytes += bytes;
+                    ++n_conv;
+                } else if ((m.K % 32) == 0) {
+                    const size_t bytes = (size_t) m.rows * (size_t) (m.K / 32) * 18u;
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, bytes) != cudaSuccess) { (void) cudaGetLastError(); return; }
+                    dev_[0].push_back(p);
+                    mx8_to_q4_0(m.w, p, m.rows, m.K, mse_clip, nullptr);
+                    m.q4 = static_cast<const uint8_t*>(p);
+                    q4_bytes += bytes;
+                    ++n_conv;
+                }
+            };
+            for (BlockWeights& bw : blocks_[0]) {
+                if (bw.b.kind == Kind::Gdp) { conv_q4(bw.gdp.in); conv_q4(bw.gdp.out); }
+                else if (bw.b.kind == Kind::Mlp) { conv_q4(bw.up); conv_q4(bw.down); }
+                if (q4_all && bw.moe.layer >= 0) { conv_q4(bw.moe.sh_up); conv_q4(bw.moe.sh_down); }
+            }
+            if (q4_all && dmap_[0]) conv_q4(dhead_[0]);
+            if (q4_all && mtp_) {
+                conv_q4(mtp_w_[0].eh);
+                conv_q4(mtp_w_[0].moe.sh_up);
+                conv_q4(mtp_w_[0].moe.sh_down);
+            }
+            if (n_conv > 0) {
+                (void) cudaDeviceSynchronize();
+                basalt::log::info("basalt mistral5", "SM121 decode trunk: converted %d matrices to %s%s (%.2f GiB)",
+                                  n_conv, use_q4k ? "Q4_K" : "Q4_0", mse_clip ? " (MSE-clipped)" : "",
+                                  (double) q4_bytes / (double) kGiB);
+            }
+        }
+    }
+    if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     if (head_screen_[0]) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_[0], nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};

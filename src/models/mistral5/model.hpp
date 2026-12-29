@@ -47,6 +47,10 @@ struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool paired = false;
+    const uint8_t* q4 = nullptr;     ///< optional MSE-clipped Q4_0 decode copy on SM121
+    const uint8_t* q4k = nullptr;    ///< optional Q4_K decode copy on SM121
+    const uint8_t* nv4 = nullptr;    ///< optional NVFP4 prefill copy on SM121
+    const uint8_t* mx8_lt = nullptr; ///< optional cuBLASLt 128x4 MXFP8 prefill copy on SM121
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {

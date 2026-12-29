@@ -529,4 +529,12 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);
 
+/// Convert an MXFP8 weight matrix [rows][K] (132 B per 128 cols) to ggml Q4_0 [rows][K/32] (18 B/block),
+/// Q4_K [rows][K/256] (144 B/superblock), NVFP4 (with optional 128x4 swizzled scales), or cuBLASLt 128x4 MXFP8.
+void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse_clip, void* stream);
+void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream);
+void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse_clip, void* stream,
+                  bool swizzle_128x4 = false);
+void mx8_to_lt_mx8(const uint8_t* w, void* out, int64_t rows, int64_t K, void* stream);
+
 }  // namespace basalt::models::mistral5

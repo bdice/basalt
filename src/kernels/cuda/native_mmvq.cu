@@ -271,6 +271,27 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     begin_launch(stream);
     if (ncols > 1) {
+        static const bool is_sm121 = [] {
+            int dev = 0;
+            cudaDeviceProp prop{};
+            return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                   prop.major == 12 && prop.minor == 1;
+        }();
+        static const bool use_warp1r = [] {
+            const char* e = std::getenv("BASALT_Q4K_WARP1R");
+            return !e || e[0] != '0';
+        }();
+        if (is_sm121 && use_warp1r && ncols >= 7 && ncols <= 8) {
+            const auto* w = static_cast<const Q4KBlock*>(weights);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1);
+            const auto s = static_cast<cudaStream_t>(stream);
+            const dim3 grid(unsigned((std::size_t(n_out) + 3) / 4));
+            const dim3 threads(WARP, 4);
+            if (ncols == 7) launch_pdl(native_q4k_warp1r_exact_kernel<7>, grid, threads, 0, s, w, x, y, n_in, n_out);
+            else launch_pdl(native_q4k_warp1r_exact_kernel<8>, grid, threads, 0, s, w, x, y, n_in, n_out);
+            launch_check();
+            return;
+        }
         mmvq_files::launch_kquant_columns(12, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
@@ -377,8 +398,108 @@ void native_shexp_q6k(const float* x, void* x_q8_1, const void* w_gate, const vo
     launch_check();
 }
 
+static bool sm121_q40_fast_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_SM121_FAST");
+        if (e && e[0] == '0') return false;
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+               prop.major == 12 && prop.minor == 1;
+    }();
+    return on;
+}
+
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+    static const bool q40_stage_on = [] {
+        const char* e = std::getenv("MISTRAL5_Q40_STAGE");
+        return !e || e[0] != '0';
+    }();
+    static const bool trunk_tma_on = [] {
+        const char* e = std::getenv("BASALT_TRUNK_TMA");
+        return !e || e[0] != '0';
+    }();
+    if (q40_stage_on && trunk_tma_on && sm121_q40_fast_enabled() &&
+        (ncols == 1 || ncols >= 6) &&
+        n_in <= 4096 && n_in % 512 == 0 && n_out >= 1024 && (n_out & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(weights) & 15u) == 0) {
+        validate_shape(n_in, std::min(ncols, 8), 32);
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        begin_launch(stream);
+        const dim3 grid(unsigned(n_out / 4)), threads(32, 4);
+        const size_t smem = 4u * size_t(n_in / 32) * 18u;
+        const auto* w = static_cast<const Q40Block*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        if (ncols > 8) {
+            launch_pdl(native_q40_tma_fullk_slab_exact_kernel, grid, threads, smem, s, w, x, y, n_in, n_out, ncols);
+        } else {
+            switch (ncols) {
+            case 1: launch_pdl(native_q40_tma_fullk_exact_kernel<1>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+            case 6: launch_pdl(native_q40_tma_fullk_exact_kernel<6>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+            case 7: launch_pdl(native_q40_tma_fullk_exact_kernel<7>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+            default: launch_pdl(native_q40_tma_fullk_exact_kernel<8>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+            }
+        }
+        launch_check();
+        return;
+    }
+    if (ncols > 8) {
+        const size_t xq_row_b = size_t(n_in / 32) * 36u;
+        for (int r0 = 0; r0 < ncols; r0 += 8) {
+            const int n = ncols - r0 < 8 ? ncols - r0 : 8;
+            native_q4_0_mmvq(weights, static_cast<const uint8_t*>(x_q8_1) + size_t(r0) * xq_row_b,
+                             y + size_t(r0) * n_out, n_in, n_out, n, stream);
+        }
+        return;
+    }
+    if (q40_stage_on && sm121_q40_fast_enabled() && ncols >= 1 && ncols <= 8 && n_in % 1024 == 0 && n_out >= 1024 &&
+        (reinterpret_cast<uintptr_t>(weights) & 15u) == 0 && (reinterpret_cast<uintptr_t>(x_q8_1) & 15u) == 0) {
+        validate_shape(n_in, ncols, 32);
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        begin_launch(stream);
+        const dim3 grid(unsigned((n_out + 3) / 4)), threads(32, 4);
+        const size_t smem = 2u * (4u * 32u * 18u + size_t(ncols) * 32u * 36u);
+        const auto* w = static_cast<const Q40Block*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        switch (ncols) {
+        case 1: launch_pdl(native_q40_staged32_exact_kernel<1>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+        case 2: launch_pdl(native_q40_staged32_exact_kernel<2>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+        case 3: launch_pdl(native_q40_staged32_exact_kernel<3>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+        case 4: launch_pdl(native_q40_staged32_exact_kernel<4>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+        case 5: launch_pdl(native_q40_staged32_exact_kernel<5>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+        case 6: launch_pdl(native_q40_staged32_exact_kernel<6>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+        case 7: launch_pdl(native_q40_staged32_exact_kernel<7>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+        default: launch_pdl(native_q40_staged32_exact_kernel<8>, grid, threads, smem, s, w, x, y, n_in, n_out); break;
+        }
+        launch_check();
+        return;
+    }
+    if (sm121_q40_fast_enabled() && ncols >= 5 && ncols <= 8 && n_in % 32 == 0 && n_out >= 1024) {
+        validate_shape(n_in, ncols, 32);
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        begin_launch(stream);
+        const dim3 grid(unsigned((n_out + 3) / 4)), threads(32, 4);
+        const auto* w = static_cast<const Q40Block*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        switch (ncols) {
+        case 5: launch_pdl(native_q40_warp1r_exact_kernel<5>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+        case 6: launch_pdl(native_q40_warp1r_exact_kernel<6>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+        case 7: launch_pdl(native_q40_warp1r_exact_kernel<7>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+        default: launch_pdl(native_q40_warp1r_exact_kernel<8>, grid, threads, 0, s, w, x, y, n_in, n_out); break;
+        }
+        launch_check();
+        return;
+    }
     small_mmvq<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
