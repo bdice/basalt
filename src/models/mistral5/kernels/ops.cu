@@ -1599,7 +1599,7 @@ __device__ __forceinline__ void gdp_decode_mega_stage(
     }
 }
 
-__global__ void __launch_bounds__(512) gdp_decode_mega_kernel(
+__global__ void __launch_bounds__(512, 2) gdp_decode_mega_kernel(
     const float* __restrict__ proj, int64_t ld, const float* __restrict__ conv_w, float* __restrict__ conv_state,
     bool conv_inplace, const float* __restrict__ ab_in, float* __restrict__ rec_ab, int64_t ld_ab,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ state,

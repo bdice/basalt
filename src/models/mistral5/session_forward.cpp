@@ -25,6 +25,18 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 // A call's tokens and positions (pos0..) to the card.
+static bool sm121_gdp_mega_on() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_GDP_MEGA")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    return on;
+}
+
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
@@ -116,7 +128,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     win_pos_ = pos0;
     win_rows_ = rows;
     win_inplace_ = rows == 1;
-    win_conv_inplace_ = false;
+    win_conv_inplace_ = rows == 1 && sm121_gdp_mega_on() && g_.gdp.n == 3 && g_.gdp.conv == 4 && !adapted_;
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
@@ -233,15 +245,7 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
                              (int64_t) b.state * (int64_t) sf};
             const int nseg = (int) segs_.size();
-            static const bool batch_mega_on = [] {
-                if (const char* e = std::getenv("MISTRAL5_BATCH_GDP_MEGA")) return e[0] != '0';
-                int d = 0, maj = 0, min = 0;
-                return cudaGetDevice(&d) == cudaSuccess &&
-                       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-                       maj == 12 && min == 1;
-            }();
-            if (batch_mega_on && rows == nseg && s.n == 3 && s.conv == 4 && !touched(w, At::Out)) {
+            if (sm121_gdp_mega_on() && s.n == 3 && s.conv == 4 && !touched(w, At::Out)) {
                 // Force non-PDL barrier so gdp.in finishes before gdp_decode_mega_segs reads w.proj and overwrites w.xq.
                 if (bk::pdl_state().on) bk::pdl_state().plain = 1;
                 gdp_decode_mega_segs(w.proj, P, b.gdp.conv, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, b.gdp.norm,
@@ -256,6 +260,17 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         } else {
             float* in = rec_in_ + (size_t) b.state * stride * cc;
             float* conv = rec_conv_ + (size_t) b.state * stride * cc;
+            if (sm121_gdp_mega_on() && s.n == 3 && s.conv == 4 && !touched(w, At::Out)) {
+                const bool inplace = (rows == 1);
+                if (bk::pdl_state().on) bk::pdl_state().plain = 1;
+                gdp_decode_mega(w.proj, P, b.gdp.conv, cst, ab, inplace ? nullptr : ab, abw, b.gdp.a_log, b.gdp.dt_bias,
+                                st, inplace ? st : (gs_win_ + (size_t) b.state * sf), inplace ? nullptr : conv,
+                                inplace ? nullptr : in, b.gdp.norm, g_.rms_eps, rows, s, nullptr, w.xq, inplace,
+                                stream_);
+                mx8(w, b.gdp.out, nullptr, rows, w.upd);
+                adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
+                return false;
+            }
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
