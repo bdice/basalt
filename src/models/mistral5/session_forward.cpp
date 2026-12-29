@@ -190,10 +190,29 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const bool batch = !segs_.empty();
     const int stride = rows > kRows ? kSoloRows : kRows;
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
-    const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     const bool bf16_proj = !window && w.prompt_rows(rows) && prompt_ && prompt_->bf16_proj_ready(b.gdp, rows) &&
                            s.conv == 4 && s.n == 3 && !touched(w, At::Q) && !touched(w, At::K) &&
                            !touched(w, At::V) && !touched(w, At::Gate);
+    static const bool use_wy = [] {
+        if (const char* e = std::getenv("MISTRAL5_GDP_WY")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const int gdp_slice_cfg = [] {
+        if (const char* e = std::getenv("MISTRAL5_GDP_SLICE")) {
+            const int v = std::atoi(e);
+            return v <= 0 ? 128 : v;
+        }
+        return 128;
+    }();
+    const bool wy_fused_slice = bf16_proj && use_wy && scan_fork_ < 0 && prompt_->gdp_tc_scratch() != nullptr &&
+                                gdp_wy_scratch_bytes(gdp_slice_cfg, s.heads) <= prompt_->gdp_tc_bytes() &&
+                                !touched(w, At::Out) && prompt_->lt_scales() != nullptr && b.gdp.out.mx8_lt != nullptr &&
+                                b.gdp.out.K % 128 == 0 && b.gdp.out.rows % 128 == 0;
+    const int64_t lab = (window || wy_fused_slice) ? abw : abw + (int64_t) s.heads * s.rec_n();
     if (bf16_proj) {
         prompt_->gdp_input_bf16(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows,
                                 reinterpret_cast<uint16_t*>(w.proj), ab, lab, stream_);
@@ -244,36 +263,48 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         auto* p16 = reinterpret_cast<uint16_t*>(w.proj);
         void* tc_scr = prompt_->gdp_tc_scratch();
         const size_t tc_bytes = prompt_->gdp_tc_bytes();
-        static const bool use_wy = [] {
-            if (const char* e = std::getenv("MISTRAL5_GDP_WY")) return e[0] != '0';
-            int d = 0, maj = 0, min = 0;
-            return cudaGetDevice(&d) == cudaSuccess &&
-                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-                   maj == 12 && min == 1;
-        }();
-        const int wy_slice = (tc_scr && gdp_wy_scratch_bytes(2048, s.heads) <= tc_bytes) ? 2048 : 1024;
-        const auto run_bf16_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
-            const int64_t oc = s.out_cols();
-            if (use_wy && scan_fork_ < 0 && tc_scr && gdp_wy_scratch_bytes(wy_slice, s.heads) <= tc_bytes) {
-                for (int off = 0; off < seg_rows; off += wy_slice) {
+        const int64_t oc = s.out_cols();
+        if (wy_fused_slice) {
+            // 128-row L2-resident WY + immediate gate_norm -> direct 128x4 swizzled scales (6.3 MiB live << 24 MiB L2).
+            auto* xq_c = static_cast<uint8_t*>(prompt_->input_planes());
+            uint8_t* lt_sc = prompt_->lt_scales();
+            const auto run_l2_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
+                for (int off = 0; off < seg_rows; off += gdp_slice_cfg) {
                     const int r0 = seg_r0 + off;
-                    const int n = std::min(wy_slice, seg_rows - off);
+                    const int n = std::min(gdp_slice_cfg, seg_rows - off);
                     gdp_wy_prefill_bf16(p16 + (size_t) r0 * P, P, b.gdp.conv, cst_s, ab + (size_t) r0 * lab, lab,
-                                        b.gdp.a_log, b.gdp.dt_bias, st_s, n, s, w.go + (size_t) r0 * oc, tc_scr, stream_,
+                                        b.gdp.a_log, b.gdp.dt_bias, st_s, n, s, w.go, tc_scr, stream_,
                                         off >= s.conv - 1);
+                    gdp_gate_norm_mxfp8_bf16(w.go, p16 + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                                             xq_c + (size_t) r0 * oc, lt_sc, stream_, true, r0);
                 }
                 gdp_conv_commit_bf16(p16 + (size_t) seg_r0 * P, P, cst_s, seg_rows, s, stream_);
+            };
+            if (segs_.empty()) {
+                run_l2_range(st, cst, 0, rows);
             } else {
-                gdp_conv_prompt_bf16(p16 + (size_t) seg_r0 * P, P, b.gdp.conv, cst_s, seg_rows, s, w.conv,
-                                     ab + (size_t) seg_r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-                if (scan_fork_ >= 0 && segs_.empty()) experts_beside(w, seg_rows);
-                const bool tc_used = gdp_scan_tc_prompt_bf16(p16 + (size_t) seg_r0 * P, P, ab + (size_t) seg_r0 * lab, lab,
-                                                             st_s, st_s, seg_rows, s, w.go + (size_t) seg_r0 * oc, stream_,
-                                                             tc_scr, tc_bytes);
-                prompt_->note_gdp_tc(tc_used);
-                if (!tc_used) throw std::runtime_error("mistral5 gdp: bf16 tensor-core scan rejected");
+                for (const Seg& sg : segs_)
+                    run_l2_range(sg.s->gs_ + (size_t) b.state * sf, sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc,
+                                 sg.row0, sg.rows);
             }
+            if (allow_bf16_upd && !touched(w, At::OutAfter) &&
+                prompt_->mx8_lt_bf16(b.gdp.out, xq_c, lt_sc, rows, reinterpret_cast<uint16_t*>(w.upd), stream_)) {
+                return true;
+            }
+            prompt_->mx8_lt_bf16(b.gdp.out, xq_c, lt_sc, rows, reinterpret_cast<uint16_t*>(w.go), stream_);
+            bf16_to_f32(reinterpret_cast<const uint16_t*>(w.go), w.upd, (int64_t) rows * E, stream_);
+            adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
+            return false;
+        }
+        const auto run_bf16_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
+            gdp_conv_prompt_bf16(p16 + (size_t) seg_r0 * P, P, b.gdp.conv, cst_s, seg_rows, s, w.conv,
+                                 ab + (size_t) seg_r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            if (scan_fork_ >= 0 && segs_.empty()) experts_beside(w, seg_rows);
+            const bool tc_used = gdp_scan_tc_prompt_bf16(p16 + (size_t) seg_r0 * P, P, ab + (size_t) seg_r0 * lab, lab,
+                                                         st_s, st_s, seg_rows, s, w.go + (size_t) seg_r0 * oc, stream_,
+                                                         tc_scr, tc_bytes);
+            prompt_->note_gdp_tc(tc_used);
+            if (!tc_used) throw std::runtime_error("mistral5 gdp: bf16 tensor-core scan rejected");
         };
         if (segs_.empty()) {
             run_bf16_range(st, cst, 0, rows);

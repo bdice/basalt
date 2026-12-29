@@ -284,7 +284,10 @@ void gdp_decode_mega_segs(const float* proj, int64_t ld, const float* conv_w, co
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* codes, GdpCodes format, void* stream);
 void gdp_gate_norm_bf16_gate(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows,
-                             const GdpShape& s, float* y, void* codes, GdpCodes format, void* stream);
+                             const GdpShape& s, float* y, void* yq, GdpCodes codes, void* stream);
+void gdp_gate_norm_mxfp8_bf16(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows,
+                              const GdpShape& s, uint8_t* codes, uint8_t* scales, void* stream,
+                              bool swizzle_128x4 = false, int row_off = 0);
 void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------

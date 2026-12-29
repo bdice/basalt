@@ -949,6 +949,76 @@ void gdp_conv_prompt_bf16(uint16_t* proj, int64_t ld, const float* w, float* sta
     check("gdp_conv_prompt_bf16");
 }
 
+__device__ __forceinline__ size_t sf_idx_128x4_gn(int r, int kb, int k_blocks) {
+    const int kt = (k_blocks + 3) >> 2;
+    return (((size_t) (r >> 7) * kt + (kb >> 2)) << 9) + ((r & 31) << 4) + (((r >> 5) & 3) << 2) + (kb & 3);
+}
+
+template <bool kSwizzleLt>
+__global__ void gdp_gate_norm_mxfp8_bf16_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gate,
+                                                int64_t ld, const float* __restrict__ w, float eps, int heads,
+                                                uint8_t* __restrict__ codes, uint8_t* __restrict__ scales, int row_off) {
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    float wn[2] = {0.f, 0.f};
+    if (h < heads)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) wn[i] = w[h * kGdpV + lane + 32 * i];
+    bk::pdl_wait();
+    if (h >= heads) return;
+    const float* xr = x + ((size_t) r * heads + h) * kGdpV;
+    const uint16_t* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
+    float t[2], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float g = __bfloat162float(__ushort_as_bfloat16(gr[lane + 32 * i]));
+        t[i] = xr[lane + 32 * i] * (g / (1.0f + expf(-g)));
+        ss += t[i] * t[i];
+    }
+    const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
+    uint8_t* cr = codes + ((size_t) r * heads + h) * kGdpV;
+    const int kb_total = heads * (kGdpV >> 5);
+    uint8_t* sr = scales + ((size_t) r * heads + h) * (kGdpV >> 5);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float v = t[i] * inv * wn[i];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+        uint8_t sb = 0u;
+        float inv_s = 0.0f;
+        if (amax > 0.0f) {
+            const float ratio = amax * (1.0f / 448.0f);
+            const uint32_t bits = __float_as_uint(ratio);
+            int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+            if (e < -127) e = -127;
+            if (e > 127) e = 127;
+            sb = (uint8_t) (e + 127);
+            inv_s = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+        }
+        cr[lane + 32 * i] = (uint8_t) __nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3);
+        if (lane == 0) {
+            if constexpr (kSwizzleLt)
+                scales[sf_idx_128x4_gn(row_off + r, h * (kGdpV >> 5) + i, kb_total)] = sb;
+            else
+                sr[i] = sb;
+        }
+    }
+}
+
+void gdp_gate_norm_mxfp8_bf16(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows,
+                              const GdpShape& s, uint8_t* codes, uint8_t* scales, void* stream,
+                              bool swizzle_128x4, int row_off) {
+    if (rows <= 0) return;
+    if (swizzle_128x4)
+        bk::launch_pdl(gdp_gate_norm_mxfp8_bf16_kernel<true>, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows),
+                       dim3(256), 0, (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, codes, scales, row_off);
+    else
+        bk::launch_pdl(gdp_gate_norm_mxfp8_bf16_kernel<false>, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows),
+                       dim3(256), 0, (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, codes, scales, 0);
+    check("gdp_gate_norm_mxfp8_bf16");
+}
+
 void gdp_gate_norm_bf16_gate(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows,
                              const GdpShape& s, float* y, void* codes, GdpCodes format, void* stream) {
     if (rows <= 0) return;

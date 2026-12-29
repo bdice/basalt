@@ -106,6 +106,26 @@ void PromptPath::destroy_lt_plans(void* p) {
 
 void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
                          int M, int N, int K, float alpha, void* y, bool out_bf16, cudaStream_t st) {
+    // Optional L2-resident M-chunking (aligned to 128-row UE8M0 scale tiles) to keep activations hot across N-tiles.
+    static const int lt_mchunk = [] {
+        if (const char* e = std::getenv("MISTRAL5_LT_MCHUNK")) return std::atoi(e);
+        return 0;
+    }();
+    if (!nv4 && lt_mchunk >= 512 && (lt_mchunk & 127) == 0 && M >= 4096 && N > lt_mchunk) {
+        const size_t kt = (size_t) (((K >> 5) + 3) >> 2);
+        const size_t sc_per_128 = kt << 9;
+        const size_t y_elem = out_bf16 ? 2u : 4u;
+        for (int n0 = 0; n0 < N; n0 += lt_mchunk) {
+            const int nc = std::min(lt_mchunk, N - n0);
+            lt_gemm(false, w_codes, w_scales,
+                    static_cast<const uint8_t*>(a_codes) + (size_t) n0 * (size_t) K,
+                    static_cast<const uint8_t*>(a_scales) + (size_t) (n0 >> 7) * sc_per_128,
+                    M, nc, K, alpha,
+                    static_cast<uint8_t*>(y) + (size_t) n0 * (size_t) M * y_elem,
+                    out_bf16, st);
+        }
+        return;
+    }
     const auto lt = static_cast<cublasLtHandle_t>(lt_);
     if (!lt_cache_) lt_cache_ = new LtPlanMap();
     auto* cache = static_cast<LtPlanMap*>(lt_cache_);
@@ -224,6 +244,15 @@ bool PromptPath::mx8_planes_bf16(const Mx8& m, const void* planes, int rows, uin
     swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (m.K >> 5), st);
     const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
     lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, planes, lt_sc_, (int) m.rows, rows, (int) m.K, 1.0f, y_bf16, true, st);
+    return true;
+}
+
+bool PromptPath::mx8_lt_bf16(const Mx8& m, const void* codes, const uint8_t* scales, int rows, uint16_t* y_bf16,
+                             cudaStream_t st) {
+    if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !scales || rows < 512 || m.K % 128 != 0 || m.rows % 128 != 0)
+        return false;
+    const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+    lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, codes, scales, (int) m.rows, rows, (int) m.K, 1.0f, y_bf16, true, st);
     return true;
 }
 

@@ -23,8 +23,8 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
     const Geometry& g = m_.geo();
     const int chunks = gdp_tc_choose_chunks(rows_, g.gdp.n, g.gdp.heads, boundary_ >= 0);
     uint64_t b = chunks ? gdp_scan_tc_prompt_strip_bytes(g.gdp, chunks) : 0;
-    if (b && rows_ >= 2048 && m_.prefill_lt())
-        b = std::max<uint64_t>(b, gdp_wy_scratch_bytes(2048, g.gdp.heads));
+    if (b && m_.prefill_lt())
+        b = std::max<uint64_t>(b, gdp_wy_scratch_bytes(256, g.gdp.heads));
     if (!b) return true;
     const uint64_t own = core::cuda_malloc_bytes(b);
     core::ExpertTier* tier = m_.tier();
