@@ -330,19 +330,13 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, kv, xq ? nullptr : x, rows, w.proj);
         adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld, x, rows, w.ad_z);
     } else {
-        if (w.prompt_rows(rows) && prompt_ && !xq && s.qkv.rows <= 2 * g_.n_embd)
-            prompt_->mx8(s.qkv, x, rows, w.proj, stream_, nullptr, reinterpret_cast<uint16_t*>(w.upd));
-        else
-            mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+        mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
         adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
     }
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
-        if (w.prompt_rows(rows) && prompt_ && s.idx_q.rows <= 2 * g_.n_embd)
-            prompt_->mx8(s.idx_q, w.xln, rows, w.iq, stream_, nullptr, reinterpret_cast<uint16_t*>(w.upd));
-        else
-            mx8(w, s.idx_q, w.xln, rows, w.iq);
+        mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
@@ -638,8 +632,13 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    if (!w.prompt_rows(rows) && mw.lat_up.mx8.w) mx8(w, mw.lat_up.mx8, w.latn, rows, out);
-    else bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    if (!w.prompt_rows(rows) && mw.lat_up.mx8.w) {
+        // Use w.exq (side-stream-private, dead after experts finish) instead of w.xq (shared with main stream mixer).
+        bk::native_quantize_q8_1(w.latn, w.exq, LT, rows, stream_);
+        bk::native_mxfp8_mmvq(mw.lat_up.mx8.w, w.exq, out, LT, E, rows, stream_);
+    } else {
+        bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    }
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
 }
@@ -672,8 +671,13 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
         } else {
             bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
         }
-        if (!w.prompt_rows(rows) && mw.lat_down.mx8.w) mx8(w, mw.lat_down.mx8, x, rows, w.lat);
-        else bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+        if (!w.prompt_rows(rows) && mw.lat_down.mx8.w) {
+            // Use w.ex_rows (side-stream-private, dead before experts run) instead of w.xq (shared with main stream mixer).
+            bk::native_quantize_q8_1(x, w.ex_rows, E, rows, stream_);
+            bk::native_mxfp8_mmvq(mw.lat_down.mx8.w, w.ex_rows, w.lat, E, LT, rows, stream_);
+        } else {
+            bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+        }
     }
     adapt(w, {{At::LatDown, w.lat}}, LT, x, rows, w.ad_zr);
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
