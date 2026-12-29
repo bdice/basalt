@@ -471,12 +471,16 @@ class EngineBatch:
                         left = min(left, room)                  # the slot's room
                         while not self.slot_q[slot].empty():
                             self.slot_q[slot].get_nowait()
+                        slot_meets = meets()
+                        unread = size() - (slot_meets[slot] if slot is not None and slot < len(slot_meets) else 0)
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
+                            if self.waiting == 0 and unread <= 256 and size() <= 512 and self.batch >= 2:
+                                self.slot_cv.wait(timeout=0.004)
                             # A peer handing its prompt to the engine has not joined _take_control yet.
                             # Include it in the first admission without delaying a lone request.
                             incoming = (not out and self.info.get("continuous") and self.batch > 1
                                         and self.prompt_lock.locked() and sum(self.slot_busy) == 1)
-                            more = " more=1" if self.waiting or incoming else ""
+                            more = " more=1" if ((self.waiting > 0 and unread <= 256) or incoming) else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._start_read(yielded_read if not out else None)

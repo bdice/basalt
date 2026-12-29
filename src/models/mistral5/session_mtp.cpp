@@ -119,6 +119,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         // stream and the card's own experts run beside the mixer and the shared expert on the side stream (hiding the
         // the routed experts read the block's input before its mixer: run them on the side stream beside attention and shared MLP
         const bool fork = m_.experts()->all_on_card() || (m_.experts()->off_card() && m_.experts()->peer());
+        const bool fused_moe = fork && mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card() && g_.n_latent == 768;
         if (fork) {
             const bool route_first = !m_.experts()->all_on_card();
             const int32_t* ids = route_first ? moe_route(w, mt.moe, w.xr, rows, false) : nullptr;
@@ -128,7 +129,10 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
             {
                 const bk::PdlScope pdl(true, true);
                 if (route_first) decode_own(w, mt.moe, rows, ids);
-                else moe_start(w, mt.moe, w.xr, rows, false);
+                else if (fused_moe) {
+                    const int32_t* fids = moe_route(w, mt.moe, w.xr, rows, false);
+                    decode_own_fused(w, mt.moe, rows, fids, w.routed);
+                } else moe_start(w, mt.moe, w.xr, rows, false);
             }
             std::swap(stream_, side_);
             cudaEventRecord(join_ev_, side_);
@@ -139,7 +143,8 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, rows);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
-            moe_finish(w, mt.moe, rows, false, w.routed);
+            if (!fused_moe) moe_finish(w, mt.moe, rows, false, w.routed);
+            else bk::pdl_state().plain = 1;
         } else {
             moe(w, mt.moe, w.xr, rows, false, w.routed);
         }
@@ -293,10 +298,17 @@ void Session::draft_step(int j, int64_t keys) {
     mx8(w, mt.eh, ds_.cat, 1, ds_.x);
     bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
     const bool ring = j == 0 && m_.experts()->draft_ram_step0();
+    const bool fused_moe = mt.moe.lat_up.mx8.w != nullptr && m_.experts()->all_on_card() && g_.n_latent == 768;
     cudaEventRecord(fork_ev_, stream_);
     cudaStreamWaitEvent(side_, fork_ev_, 0);
     std::swap(stream_, side_);
-    moe_start(w, mt.moe, w.xr, 1, ring);
+    if (fused_moe) {
+        const bk::PdlScope pdl(true, true);
+        const int32_t* fids = moe_route(w, mt.moe, w.xr, 1, ring);
+        decode_own_fused(w, mt.moe, 1, fids, w.routed);
+    } else {
+        moe_start(w, mt.moe, w.xr, 1, ring);
+    }
     std::swap(stream_, side_);
     cudaEventRecord(join_ev_, side_);
     bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -304,7 +316,8 @@ void Session::draft_step(int j, int64_t keys) {
     bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
     window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
     cudaStreamWaitEvent(stream_, join_ev_, 0);
-    moe_finish(w, mt.moe, 1, ring, w.routed);
+    if (!fused_moe) moe_finish(w, mt.moe, 1, ring, w.routed);
+    else bk::pdl_state().plain = 1;
     bk::add_rms_norm(w.routed, w.upd, ds_.res, mt.norm, 1, E, eps, nullptr, w.hn, stream_);
     const Mx8& head = m_.draft_head();
     float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;

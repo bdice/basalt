@@ -770,6 +770,50 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
                               w.ex_scr, w.ex_rows, stream_);
 }
 
+void Session::decode_own_fused(Work& w, const MoeWeights& mw, int rows, const int32_t* ids, float* out) {
+    const int LT = g_.n_latent;
+    const int k = effective_moe_k(g_, mw.layer);
+    TierExperts& ex = *m_.experts();
+    const int zs_mode = ex.all_on_card() ? ex.zeroskip_mode() : 0;
+    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+    bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                 nullptr, nullptr, nullptr, zs_mode ? ex.wt_tab(mw.layer) : nullptr, zs_mode ? w.ex_wt_ptr : nullptr);
+    const int pairs = rows * k;
+    const int cap_g = std::min(pairs, g_.n_expert);
+    static const bool a37_on = [] {
+        const char* e = std::getenv("MISTRAL5_A37");
+        return !e || e[0] != '0';
+    }();
+    const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
+    if (a37_on && zs_mode == 3 && rows <= 8 && LT == 768 && g_.n_ff_exp == 4096 && g_.clamp == 16.f && cap_g == pairs) {
+        zeroskip_a37_moe_combine_q8(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, rows, k, w.exq, w.ex_scr,
+                                    w.ex_act_ids, w.ex_act_cnt, w.rw, mw.lat_norm, g_.rms_eps, w.exq, stream_, up_nm);
+    } else {
+        if (zs_mode == 3) {
+            if (up_nm) {
+                zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+            } else {
+                bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+                bk::native_expert_gateless(L, g_.clamp);
+                bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cap_g, pairs, w.exq,
+                                          w.ex_scr, w.ex_rows, stream_);
+                latent_combine_q8(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.exq, stream_);
+                bk::native_mxfp8_mmvq(mw.lat_up.mx8.w, w.exq, out, LT, g_.n_embd, rows, stream_);
+                return;
+            }
+            zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
+                                w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
+        } else {
+            bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+            bk::native_expert_gateless(L, g_.clamp);
+            bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cap_g, pairs, w.exq,
+                                      w.ex_scr, w.ex_rows, stream_);
+        }
+        latent_combine_q8(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.exq, stream_);
+    }
+    bk::native_mxfp8_mmvq(mw.lat_up.mx8.w, w.exq, out, LT, g_.n_embd, rows, stream_);
+}
+
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.
 void Session::glu(Work& w, float* h, int64_t n) {
     relu2_q8_1(h, h, w.xq, n, g_.clamp, stream_);
@@ -881,9 +925,19 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             steer(bi);
             continue;
         }
+        static const bool moe_decode_fuse = [] {
+            if (const char* e = std::getenv("MISTRAL5_MOE_DECODE_FUSE")) return e[0] != '0';
+            int d = 0, maj = 0, min = 0;
+            return cudaGetDevice(&d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        const bool side_finish = fork && moe_decode_fuse && b.moe.layer >= 0 && m_.experts()->all_on_card() &&
+                                 b.moe.lat_up.mx8.w != nullptr && g_.n_latent == 768 && !w.prompt_rows(rows);
         // After sparse attention the card's experts can finish before the shared MLP. Collect
         // and project the routed rows on their own stream while the mixer writes its update.
-        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
+        const bool overlap = fork && b.moe.layer >= 0 && (b.b.kind == Kind::Sdsa || side_finish);
         const auto finish = [&] {
             Mx8 warm;
             if (bi + 1 < blocks.size()) {
@@ -929,8 +983,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 {
                     const bk::PdlScope pdl(true, true);
                     if (route_first) decode_own(w, b.moe, rows, ids);
-                    else moe_start(w, b.moe, w.xr, rows, true);
-                    if (overlap) finish();
+                    else if (side_finish) {
+                        const int32_t* fids = moe_route(w, b.moe, w.xr, rows, true);
+                        decode_own_fused(w, b.moe, rows, fids, w.routed);
+                    } else moe_start(w, b.moe, w.xr, rows, true);
+                    if (overlap && !side_finish) finish();
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);

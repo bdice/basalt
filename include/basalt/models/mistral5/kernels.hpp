@@ -70,6 +70,9 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Same as latent_combine, emitting q8_1 rows directly (eliminates FP32 round-trip + native_quantize_q8_1 in decode).
+void latent_combine_q8(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps,
+                       void* out_q8, void* stream);
 /// Split the prompt router input in one pass. The first n values are hi = bf16(x),
 /// the next n are bf16(x - hi) for the correction product.
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
