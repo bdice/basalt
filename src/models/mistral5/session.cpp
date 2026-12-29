@@ -115,9 +115,22 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ex_act_ids = (uint16_t*) a((size_t) RW * (size_t) g.n_used * (size_t) g.n_ff_exp * sizeof(uint16_t));
     w.ex_act_cnt = (int32_t*) a((size_t) RW * (size_t) g.n_used * sizeof(int32_t));
     w.ex_rows = share ? scratch : f(pairs);
-    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
+    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 4,032 = 28x144 waves on SM121)
+    static const int max_pass_cfg = [] {
+        if (const char* e = std::getenv("MISTRAL5_SDSA_PASS")) {
+            const int v = std::atoi(e);
+            if (v >= 64) return v;
+        }
+        int d = 0, maj = 0, min = 0;
+        return (cudaGetDevice(&d) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                maj == 12 && min == 1)
+                   ? 4032
+                   : 1024;
+    }();
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
-    w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
+    w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(max_pass_cfg, w.score_cap / g.top_k)));
     // Batched selection leaves only sel live. The attention kernels wait on that same stream before writing
     // their partials, so they can overwrite the scores, even when the indexer took several tiles.
     const size_t attention = attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context);
@@ -126,7 +139,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
                             : temp(w.score_cap, w.upd);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = share_scores ? w.scores : a(attention);
-    w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
+    w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : std::min(w.pass, 1024), g.top_k, context), 256));
     w.io = (int32_t*) a((size_t) (g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {
         w.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));

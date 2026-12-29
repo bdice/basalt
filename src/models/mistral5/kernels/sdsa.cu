@@ -7,6 +7,7 @@
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
 #include "sdsa_sampled.cuh"
+#include "sdsa_sm121.cuh"
 #include "sdsa_topk.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
@@ -663,6 +664,46 @@ int sdsa_pass_rows(int limit, void* stream, int heads, KvFmt fmt, bool decouple_
     if (!full) return limit;
     if (decouple_scores) return full;
     return (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
+}
+
+void idx_scores_u8(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
+                   int64_t max_keys, uint8_t* scores, int64_t ld, void* stream) {
+    if (rows <= 0 || max_keys <= top_k) return;
+    if (heads != kIdxHeads) basalt::throw_runtime("mistral5 idx_scores_u8: the indexer has 4 heads");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t cs = idx_stride(c);
+    const int tiles = max_keys <= 65536 ? 8 : 16;
+    const int64_t width = (int64_t) kScoreKeys * tiles;
+    const dim3 grid((unsigned) ((rows + kScoreRows - 1) / kScoreRows),
+                    (unsigned) ((max_keys + width - 1) / width));
+    if (cs == 144)
+        bk::launch_pdl(idx_scores_u8_kernel<true>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
+                       ld, tiles);
+    else
+        bk::launch_pdl(idx_scores_u8_kernel<false>, grid, dim3(256), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
+                       ld, tiles);
+    check("idx_scores_u8");
+}
+
+void idx_topk_u8(const uint8_t* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
+                 int32_t* sel, void* stream) {
+    if (rows <= 0 || max_keys <= top_k) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+    bk::launch_pdl(idx_topk_u8_kernel, dim3((unsigned) rows), dim3(512), 0, st, scores, ld, pos, top_k, sel);
+    check("idx_topk_u8");
+}
+
+void sdsa_attend_rows_mxfp8(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
+                            int top_k, float scale, const SdsaCache& c, uint8_t* mx_codes, uint8_t* mx_scales,
+                            int row_off, void* stream) {
+    if (rows <= 0) return;
+    if (heads > kSdsaMaxHeads || c.fmt != KvFmt::Fp8)
+        basalt::throw_runtime("mistral5 sdsa_attend_rows_mxfp8: requires FP8 KV and <=16 heads");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const size_t cs = (size_t) kv_stride(c);
+    bk::launch_pdl(attend_rows_fp8_e4m3_mxfp8_kernel<true>, dim3((unsigned) rows), dim3(256), 0, st, q, ld_q, pos, sel,
+                   heads, top_k, scale, c.kv, cs, mx_codes, mx_scales, row_off);
+    check("sdsa_attend_rows_mxfp8");
 }
 
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

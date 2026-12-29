@@ -435,7 +435,40 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                              static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_, row_kv);
     };
     float* att = w.att;
+    static const bool sdsa_attend_e4m3_cfg = [] {
+        if (const char* e = std::getenv("MISTRAL5_SDSA_ATTEND_E4M3")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    static const bool sdsa_scores_u8_cfg = [] {
+        if (const char* e = std::getenv("MISTRAL5_SDSA_SCORES_U8")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    const bool att_mx8 = sdsa_attend_e4m3_cfg && !m_.flags().reproducible && allow_bf16_upd && !use_q8 && prompt_ != nullptr &&
+                         m_.prefill_lt() && s.out.mx8_lt != nullptr && s.out.K % 128 == 0 && s.out.rows % 128 == 0 &&
+                         rows >= 512 && c.fmt == KvFmt::Fp8 && (segs_.empty() || batch_prompt_) &&
+                         g_.n_head == 16 && g_.head_dim == 256 && !touched(w, At::Out) && !touched(w, At::OutAfter) &&
+                         prompt_->out_planes() != nullptr && prompt_->lt_scales() != nullptr;
+    auto* att_mc = att_mx8 ? static_cast<uint8_t*>(prompt_->out_planes()) : nullptr;
+    uint8_t* att_ms = att_mx8 ? prompt_->lt_scales() : nullptr;
+    const auto run_attend_rows = [&](const SdsaCache& att_sc, int g0, int gn) {
+        if (att_mx8)
+            sdsa_attend_rows_mxfp8(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale,
+                                   att_sc, att_mc, att_ms, g0, stream_);
+        else
+            sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
+                             att + (size_t) g0 * qd, stream_);
+    };
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
+        const bool use_u8 = sdsa_scores_u8_cfg && !m_.flags().reproducible && !use_q8 && g_.top_k == 2048 && kb > 32768 &&
+                            H == 4 && g_.idx_dim == kIdxDim && (idx_stride(sc) & 3) == 0;
         uint32_t* k_panels = nullptr;
         uint32_t* k_panels_hi = nullptr;
         int64_t k_split = 0;
@@ -443,7 +476,7 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int64_t pos_end = std::min(kb, backed_);
         float* scores = w.scores;
         bool screen = false;
-        const bool panel_ctx = !use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work();
+        const bool panel_ctx = !use_u8 && !use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work();
         if (panel_ctx) {
             // Only QKV remains live in the projection after idx_prepare. Lay out attention just past
             // QKV, followed by a whole score panel for retries, then the packed keys and queries.
@@ -474,7 +507,28 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                 att_sc.cs = (int64_t) kv_row_bytes(sc.fmt);
             }
         }
-        const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+        if (use_u8) {
+            // 8-bit E4M4 long-context indexer (>32K): 4x smaller score buffer + 512T zero-hoist top-k + 4032-row attend super-batch.
+            const int64_t u8_cap = w.score_cap * 4;
+            const int u8_pass = (int) std::max<int64_t>(1, std::min<int64_t>(1024, u8_cap / std::max<int64_t>(kb, 1)));
+            const int u8_group = std::min(nrows, w.pass);
+            auto* s8 = reinterpret_cast<uint8_t*>(w.scores);
+            for (int off = 0; off < nrows; off += u8_group) {
+                const int g0 = row0 + off;
+                const int gn = std::min(u8_group, nrows - off);
+                for (int r = 0; r < gn; r += u8_pass) {
+                    const int n = std::min(u8_pass, gn - r);
+                    int32_t* selected = w.sel + (size_t) r * g_.top_k;
+                    idx_scores_u8(w.qf + (size_t) (g0 + r) * H * g_.idx_dim, w.qw + (size_t) (g0 + r) * H,
+                                  pos + g0 + r, n, H, g_.top_k, sc, kb, s8, kb, stream_);
+                    idx_topk_u8(s8, kb, pos + g0 + r, n, g_.top_k, kb, selected, stream_);
+                }
+                prompt_->stage_kv_wait(stream_);
+                run_attend_rows(att_sc, g0, gn);
+            }
+            return;
+        }
+        const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(std::min(w.pass, 1024), w.score_cap / std::max<int64_t>(kb, 1)));
         const int pass = screen ? 32 : !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
@@ -544,8 +598,7 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                                           w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
                 }
                 prompt_->stage_kv_wait(stream_);
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
-                                 att + (size_t) g0 * qd, stream_);
+                run_attend_rows(att_sc, g0, gn);
             }
             if (k_panels_hi) { k_panels = nullptr; q_panels = nullptr; }   // tail rows fall back safely to idx_scores
             start_row = nr_panel;
@@ -592,8 +645,7 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             }
             if (!use_q8) {   // a prompt chunk: a block per row, no chunk scratch
                 prompt_->stage_kv_wait(stream_);
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
-                                 att + (size_t) g0 * qd, stream_);
+                run_attend_rows(att_sc, g0, gn);
             }
         }
     };
@@ -614,6 +666,9 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         const SdsaCache& c0 = seg_cache(segs_[0], state);
         window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+    }
+    if (att_mx8 && prompt_->mx8_lt_bf16(s.out, att_mc, att_ms, rows, reinterpret_cast<uint16_t*>(out), stream_)) {
+        return true;
     }
     if (allow_bf16_upd && rows_f32 && w.prompt_rows(rows) && prompt_ && !touched(w, At::Out) && !touched(w, At::OutAfter) &&
         prompt_->mx8_bf16(s.out, att, rows, reinterpret_cast<uint16_t*>(out), stream_)) {
