@@ -1539,16 +1539,18 @@ __global__ void __launch_bounds__(512) gdp_decode_mega_kernel(
                           ld_ab, a_log, dt_bias, state, state_out, rec_conv, rec_in, norm_w, eps, y_out, yq);
 }
 
-__global__ void __launch_bounds__(512) gdp_decode_mega_segs_kernel(
+__global__ void __launch_bounds__(512, 2) gdp_decode_mega_segs_kernel(
     const float* __restrict__ proj, int64_t ld, const float* __restrict__ conv_w, const float* __restrict__ ab_in,
     int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ norm_w,
     float eps, int heads, float* __restrict__ y_out, Q81* __restrict__ yq, const GdpSeg* __restrict__ segs, GdpOff off) {
-    const GdpSeg sg = segs[blockIdx.y];
-    const bool inplace = (sg.rows == 1);
-    gdp_decode_mega_stage(blockIdx.x, sg.row0, sg.rows, heads, proj, ld, conv_w, sg.conv_state + off.conv_state,
-                          inplace, ab_in, inplace ? nullptr : (sg.rec_ab + off.ab), ld_ab, a_log, dt_bias,
-                          sg.state + off.state, sg.state_win + off.state,
-                          inplace ? nullptr : (sg.rec_conv + off.rec), inplace ? nullptr : (sg.rec_in + off.rec),
+    __shared__ GdpSeg s_sg;
+    if (threadIdx.x == 0) s_sg = segs[blockIdx.y];
+    __syncthreads();
+    const bool inplace = (s_sg.rows == 1);
+    gdp_decode_mega_stage(blockIdx.x, s_sg.row0, s_sg.rows, heads, proj, ld, conv_w, s_sg.conv_state + off.conv_state,
+                          inplace, ab_in, inplace ? nullptr : (s_sg.rec_ab + off.ab), ld_ab, a_log, dt_bias,
+                          s_sg.state + off.state, s_sg.state_win + off.state,
+                          inplace ? nullptr : (s_sg.rec_conv + off.rec), inplace ? nullptr : (s_sg.rec_in + off.rec),
                           norm_w, eps, y_out, yq);
 }
 
