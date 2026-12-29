@@ -899,11 +899,33 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 lt_bytes += mb;
                 ++lt_n;
             };
+            const char* nv4_env = std::getenv("MISTRAL5_PREFILL_NV4_MIN_LAYER");
+            const int nv4_min_layer = nv4_env ? std::atoi(nv4_env) : 7;
+            auto conv_nv4_lt = [&](Mx8& m) {
+                if (!m.w || m.K % 128 != 0 || m.rows % 128 != 0) return;
+                const uint64_t sc_off = ((uint64_t) m.rows * (uint64_t) (m.K >> 1) + 15u) & ~(uint64_t) 15u;
+                const uint64_t mb = sc_off + (uint64_t) m.rows * (uint64_t) (m.K >> 4);
+                void* dst = nullptr;
+                if (cudaMalloc(&dst, mb) != cudaSuccess) { (void) cudaGetLastError(); return; }
+                dev_[0].push_back(dst);
+                mx8_to_nvfp4(m.w, dst, m.rows, m.K, /*mse_clip=*/true, nullptr, /*swizzle_128x4=*/true);
+                m.nv4 = static_cast<const uint8_t*>(dst);
+                lt_bytes += mb;
+                ++lt_n;
+            };
+            int bi_lt = 0;
             for (BlockWeights& bw : blocks_[0]) {
-                if (bw.b.kind == Kind::Gdp) { conv_lt(bw.gdp.in); conv_lt(bw.gdp.out); }
-                else if (bw.b.kind == Kind::Sdsa) { conv_lt(bw.sdsa.qkv); conv_lt(bw.sdsa.out); conv_lt(bw.sdsa.idx_q); }
-                else if (bw.b.kind == Kind::Mlp) { conv_lt(bw.up); conv_lt(bw.down); }
+                if (bw.b.kind == Kind::Gdp) {
+                    if (bi_lt >= nv4_min_layer) conv_nv4_lt(bw.gdp.in);
+                    else conv_lt(bw.gdp.in);
+                    conv_lt(bw.gdp.out);
+                } else if (bw.b.kind == Kind::Sdsa) {
+                    conv_lt(bw.sdsa.qkv); conv_lt(bw.sdsa.out); conv_lt(bw.sdsa.idx_q);
+                } else if (bw.b.kind == Kind::Mlp) {
+                    conv_lt(bw.up); conv_lt(bw.down);
+                }
                 if (bw.moe.layer >= 0) { conv_lt(bw.moe.sh_up); conv_lt(bw.moe.sh_down); }
+                ++bi_lt;
             }
             if (mtp_) conv_lt(mtp_w_[0].eh);
             if (lt_n > 0) {

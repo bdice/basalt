@@ -1148,10 +1148,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         bool use_entry_ext = false;
         if (!fork && b.b.kind == Kind::Gdp) {
             // Both projections read after the routed branch has used the prompt's own input planes.
-            // The BF16 rows and the MXFP8 planes (with direct 128x4 scales when gdp_pre_lt) fit in the FP32 rows.
+            // When gdp.in uses deep-layer NVFP4 prefill, skip emitting unused MXFP8 planes from stream_step.
             attn.out = nullptr;
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
-            if (gdp_pre_lt) {
+            if (gdp_pre_lt && b.gdp.in.nv4 != nullptr) {
+                // NVFP4 path quantizes BF16 w.xa directly in gdp_input_bf16.
+            } else if (gdp_pre_lt) {
                 const size_t sc_off = (((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u;
                 attn.out_mx_codes = reinterpret_cast<uint8_t*>(attn.out_bf16 + (size_t) rows * E);
                 attn.out_mx_scales = attn.out_mx_codes + sc_off;

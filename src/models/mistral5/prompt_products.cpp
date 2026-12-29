@@ -66,12 +66,21 @@ void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, fl
 }
 
 bool PromptPath::bf16_proj_ready(const GdpWeights& g, int rows) const {
-    return m_.prefill_lt() && lt_ && g.in.mx8_lt && lt_sc_ && rows >= 512 &&
+    return m_.prefill_lt() && lt_ && (g.in.mx8_lt || g.in.nv4) && lt_sc_ && rows >= 512 &&
            g.in.K % 128 == 0 && g.in.rows % 128 == 0 && gdp_tc_scr_ != nullptr;
 }
 
 void PromptPath::gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int rows, uint16_t* proj, float* ab, int64_t ld,
                                 cudaStream_t st, bool pre_swizzled) {
+    if (g.in.nv4) {
+        auto* nv4_codes = reinterpret_cast<uint8_t*>(const_cast<uint16_t*>(xa) + (size_t) rows * g.in.K);
+        quantize_bf16_to_nvfp4_lt(xa, rows, (int) g.in.K, nv4_codes, lt_sc_, st);
+        const size_t wsc_off = ((size_t) g.in.rows * (size_t) (g.in.K >> 1) + 15u) & ~(size_t) 15u;
+        lt_gemm(true, g.in.nv4, g.in.nv4 + wsc_off, nv4_codes, lt_sc_, (int) g.in.rows, rows, (int) g.in.K,
+                1.0f / 512.0f, proj, true, st);
+        gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
+        return;
+    }
     const auto* codes = reinterpret_cast<const uint8_t*>(xa + (size_t) rows * g.in.K);
     const uint8_t* sc = lt_sc_;
     if (pre_swizzled) {
