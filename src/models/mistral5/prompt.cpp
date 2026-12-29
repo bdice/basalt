@@ -26,6 +26,7 @@
 #include "models/mistral5/queued_copy.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include <cublasLt.h>
 #include <cublas_v2.h>
 
 #include <algorithm>
@@ -84,6 +85,9 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : staged_)
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    destroy_lt_plans(lt_cache_);
+    lt_cache_ = nullptr;
+    if (lt_) cublasLtDestroy((cublasLtHandle_t) lt_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
     if (kv_copy_) cudaStreamDestroy(kv_copy_);
@@ -180,6 +184,8 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    cublasLtHandle_t lth = nullptr;
+    if (cublasLtCreate(&lth) == CUBLAS_STATUS_SUCCESS) lt_ = lth;
     routed_measure();
     return open_bounce(err);
 }
@@ -277,6 +283,8 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
+    const size_t max_k = (size_t) std::max<int64_t>({g.n_embd, g.n_ff, g.n_ff_exp, g.gdp.out_cols(), (int64_t) g.n_head * g.head_dim});
+    lt_sc_ = (uint8_t*) a((size_t) ((R + 127) & ~127) * (max_k >> 5));
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -292,6 +300,7 @@ void PromptPath::free_all() {
     file_ring_.begin_pass();   // drops what an unfinished pass had read ahead
     file_on_ = false;
     for (void* p : bufs_.owned) cudaFree(p);
+    lt_sc_ = nullptr;
     bufs_.owned.clear();
     bufs_.base = nullptr;
     bufs_.left = 0;

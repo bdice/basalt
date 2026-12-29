@@ -127,6 +127,7 @@ public:
     /// heads and the MLP width halved.
     const Geometry& local_geo() const { return local_geo_; }
     bool tp2() const { return tp2_; }
+    bool prefill_lt() const { return prefill_lt_; }
 
     // `rank`: the card of a --gpu-mode tensor pair (0 the main card); one card and peer use rank 0 only.
     const std::vector<BlockWeights>& blocks(int rank = 0) const { return blocks_[rank]; }
@@ -345,6 +346,7 @@ private:
     std::unique_ptr<TpPromptPath> tp_prompt_;
     std::unique_ptr<BatchScratch> batch_[2];
     uint64_t batch_round_gen_ = 0;
+    bool prefill_lt_ = false;
     mutable core::SharedKvPool kv_pool_[2];
     mutable std::mutex sessions_mu_;
     std::vector<Session*> sessions_;

@@ -881,6 +881,37 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                                   (double) q4_bytes / (double) kGiB);
             }
         }
+        // SM121 cuBLASLt MXFP8 dense prefill (bit-exact unpack of MXFP8 weights into 128x4 scale layout).
+        const char* lte = std::getenv("MISTRAL5_PREFILL_LT");
+        prefill_lt_ = is_sm121 && !req.reproducible && (!lte || lte[0] != '0');
+        if (prefill_lt_) {
+            uint64_t lt_bytes = 0;
+            int lt_n = 0;
+            auto conv_lt = [&](Mx8& m) {
+                if (!m.w || m.K % 128 != 0 || m.rows % 128 != 0) return;
+                const uint64_t sc_off = ((uint64_t) m.rows * (uint64_t) m.K + 15) & ~(uint64_t) 15;
+                const uint64_t mb = sc_off + (uint64_t) m.rows * (uint64_t) (m.K >> 5);
+                void* dst = nullptr;
+                if (cudaMalloc(&dst, mb) != cudaSuccess) { (void) cudaGetLastError(); return; }
+                dev_[0].push_back(dst);
+                mx8_to_lt_mx8(m.w, dst, m.rows, m.K, nullptr);
+                m.mx8_lt = static_cast<const uint8_t*>(dst);
+                lt_bytes += mb;
+                ++lt_n;
+            };
+            for (BlockWeights& bw : blocks_[0]) {
+                if (bw.b.kind == Kind::Gdp) { conv_lt(bw.gdp.in); conv_lt(bw.gdp.out); }
+                else if (bw.b.kind == Kind::Sdsa) { conv_lt(bw.sdsa.qkv); conv_lt(bw.sdsa.out); conv_lt(bw.sdsa.idx_q); }
+                else if (bw.b.kind == Kind::Mlp) { conv_lt(bw.up); conv_lt(bw.down); }
+                if (bw.moe.layer >= 0) { conv_lt(bw.moe.sh_up); conv_lt(bw.moe.sh_down); }
+            }
+            if (mtp_) conv_lt(mtp_w_[0].eh);
+            if (lt_n > 0) {
+                (void) cudaDeviceSynchronize();
+                basalt::log::info("basalt mistral5", "MISTRAL5_PREFILL_LT=1: unpacked %d MXFP8 matrices for cuBLASLt prefill (%.2f GiB)",
+                                  lt_n, (double) lt_bytes / (double) kGiB);
+            }
+        }
     }
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     if (head_screen_[0]) {   // the draft head is on the card now

@@ -321,6 +321,12 @@ private:
     void* gdp_tc_scr_ = nullptr;
     size_t gdp_tc_bytes_ = 0;
     uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
+    void* lt_ = nullptr;
+    void* lt_cache_ = nullptr;
+    uint8_t* lt_sc_ = nullptr;
+    void lt_gemm(const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
+                 int M, int N, int K, float* y, cudaStream_t st);
+    static void destroy_lt_plans(void* p);
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
     // ---- a routed read (routed_pays())
     /// Why no read of this start can be a routed one; null when one can.

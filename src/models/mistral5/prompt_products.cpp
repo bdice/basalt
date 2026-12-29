@@ -19,10 +19,12 @@
 #include "models/mistral5/prompt_peer_ping.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include <cublasLt.h>
 #include <cublas_v2.h>
 
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -55,7 +57,115 @@ void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, fl
     gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
 }
 
+namespace {
+struct LtPlan {
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr;
+    cublasLtMatrixLayout_t lB = nullptr;
+    cublasLtMatrixLayout_t lC = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+};
+using LtPlanMap = std::unordered_map<uint64_t, LtPlan>;
+}  // namespace
+
+void PromptPath::destroy_lt_plans(void* p) {
+    auto* m = static_cast<LtPlanMap*>(p);
+    if (!m) return;
+    for (auto& kv : *m) {
+        if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
+        if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
+        if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
+        if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+    }
+    delete m;
+}
+
+void PromptPath::lt_gemm(const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
+                         int M, int N, int K, float* y, cudaStream_t st) {
+    const auto lt = static_cast<cublasLtHandle_t>(lt_);
+    if (!lt_cache_) lt_cache_ = new LtPlanMap();
+    auto* cache = static_cast<LtPlanMap*>(lt_cache_);
+    const uint64_t key = ((uint64_t) (M & 0xFFFFFu) << 40) | ((uint64_t) (N & 0xFFFFFu) << 20) | (uint64_t) (K & 0xFFFFFu);
+    LtPlan* plan = nullptr;
+    if (auto it = cache->find(key); it != cache->end()) plan = &it->second;
+    if (!plan) {
+        LtPlan local{};
+        if (cublasLtMatmulDescCreate(&local.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("mistral5 prompt lt_gemm: desc create failed");
+        const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        const cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
+        cublasLtMatmulDescSetAttribute(local.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
+
+        cublasLtMatrixLayoutCreate(&local.lA, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) M, (int64_t) K);
+        cublasLtMatrixLayoutCreate(&local.lB, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) N, (int64_t) K);
+        cublasLtMatrixLayoutCreate(&local.lC, CUDA_R_32F, (uint64_t) M, (uint64_t) N, (int64_t) M);
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        const size_t ws_b = kBlasWorkspace;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
+        static const bool sm121_lt_tune = [] {
+            if (const char* e = std::getenv("MISTRAL5_PREFILL_LT_TUNE")) return e[0] != '0';
+            int dev = 0, maj = 0, min = 0;
+            return cudaGetDevice(&dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        cublasLtMatmulHeuristicResult_t res[8]{};
+        int nres = 0;
+        const int want = sm121_lt_tune && N >= 4096 ? 8 : 1;
+        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, local.desc, local.lA, local.lB, local.lC, local.lC,
+                                                                 pref, want, res, &nres);
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (hs != CUBLAS_STATUS_SUCCESS || nres == 0) {
+            cublasLtMatrixLayoutDestroy(local.lA);
+            cublasLtMatrixLayoutDestroy(local.lB);
+            cublasLtMatrixLayoutDestroy(local.lC);
+            cublasLtMatmulDescDestroy(local.desc);
+            throw std::runtime_error("mistral5 prompt lt_gemm: heuristic failed (" + std::to_string((int) hs) + ")");
+        }
+        int pick = 0;
+        if (sm121_lt_tune && N >= 4096 && nres > 1) {
+            const bool want_id70 = (K <= 4096) && ((N & 127) == 0 || M >= 4096);
+            const bool want_id67_t20 = (K > 4096);
+            for (int i = 0; i < nres; ++i) {
+                int id = 0, tile = 0, sk = 1;
+                size_t sz = 0;
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sz);
+                if (want_id70 && id == 70 && tile == 20 && sk == 1) { pick = i; break; }
+                if (want_id67_t20 && id == 67 && tile == 20 && sk == 1) { pick = i; break; }
+            }
+        }
+        local.algo = res[pick].algo;
+        plan = &cache->emplace(key, local).first->second;
+    } else {
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales));
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales));
+    }
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t ms = cublasLtMatmul(lt, plan->desc, &alpha, w_codes, plan->lA, a_codes, plan->lB, &beta,
+                                             y, plan->lC, y, plan->lC, &plan->algo, blas_ws_, kBlasWorkspace, st);
+    if (ms != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("mistral5 prompt lt_gemm: matmul failed (" + std::to_string((int) ms) + ")");
+}
+
 void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st) {
+    if (m_.prefill_lt() && lt_ && m.mx8_lt && lt_sc_ && !m.paired && rows >= 128 &&
+        m.K % 128 == 0 && m.rows % 128 == 0) {
+        const size_t asc_off = ((size_t) rows * (size_t) m.K + 15) & ~(size_t) 15;
+        swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (m.K >> 5), st);
+        const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+        lt_gemm(m.mx8_lt, m.mx8_lt + wsc_off, planes, lt_sc_, (int) m.rows, rows, (int) m.K, y, st);
+        return;
+    }
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
     if (m.paired) {
         if (!mx::dense_paired_fits(m.K, d))
@@ -85,22 +195,7 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
         u.relu2_cap = m_.geo().clamp;
         mx::run(u, st);
     }
-    const mx::DenseOut dd{down.w, down.rows, y, down.rows};
-    if (down.paired) {
-        if (!mx::dense_paired_fits(down.K, dd))
-            throw std::runtime_error("mistral5 prompt: paired MXFP8 down weight did not fit dense_paired");
-        mx::dense_paired(dd, down.K, eb_.xq_h, rows, false, st);
-        return;
-    }
-    if (mx::dense_fits(down.K, &dd, 1)) {
-        mx::dense(&dd, 1, down.K, eb_.xq_h, rows, false, st);
-        return;
-    }
-    plan_rows(rows, st);
-    mx::Product d = one(down, eb_.xq_h, rows);
-    d.dst = y;
-    d.ld_dst = down.rows;
-    mx::run(d, st);
+    mx8_planes(down, eb_.xq_h, rows, y, st);
 }
 
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,

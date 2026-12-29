@@ -1119,13 +1119,35 @@ void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse
 void mx8_to_lt_mx8(const uint8_t* w, void* out, int64_t rows, int64_t K, void* stream) {
     if (rows <= 0 || K <= 0 || rows % 128 != 0 || K % 128 != 0)
         basalt::throw_invalid("mistral5 mx8_to_lt_mx8: rows and K must be multiples of 128");
-    const int kb128 = (int) (K / 128);
-    const int64_t blocks128 = rows * kb128;
+    uint8_t* codes = static_cast<uint8_t*>(out);
     const size_t sc_off = ((size_t) rows * (size_t) K + 15) & ~(size_t) 15;
-    auto* codes = static_cast<uint8_t*>(out);
     uint8_t* scales = codes + sc_off;
-    mx8_to_lt_mx8_kernel<<<(unsigned) ((blocks128 + 1) / 2), 256, 0, (cudaStream_t) stream>>>(w, codes, scales, blocks128, kb128);
+    const int64_t blocks128 = rows * (K >> 7);
+    mx8_to_lt_mx8_kernel<<<(unsigned) ((blocks128 + 1) / 2), 256, 0, (cudaStream_t) stream>>>(
+        w, codes, scales, blocks128, (int) (K >> 7));
     check("mx8_to_lt_mx8");
+}
+
+namespace {
+__global__ void swizzle_ue8m0_128x4_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                           int rows, int rows_pad, int k_blocks) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) rows_pad * k_blocks;
+    if (idx >= total) return;
+    const int r = (int) (idx / k_blocks);
+    const int kb = (int) (idx - (int64_t) r * k_blocks);
+    const uint8_t s = (r < rows) ? src[(size_t) r * k_blocks + kb] : 0u;
+    dst[sf_idx_128x4_ops(r, kb, k_blocks)] = (s == 0xFFu) ? 0u : s;
+}
+}  // namespace
+
+void swizzle_ue8m0_128x4(const uint8_t* src, uint8_t* dst, int rows, int k_blocks, void* stream) {
+    if (rows <= 0 || k_blocks <= 0) return;
+    const int rows_pad = (rows + 127) & ~127;
+    const int64_t total = (int64_t) rows_pad * k_blocks;
+    swizzle_ue8m0_128x4_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        src, dst, rows, rows_pad, k_blocks);
+    check("swizzle_ue8m0_128x4");
 }
 
 void quantize_f32_to_mxfp8_lt(const float* x, int rows, int K, uint8_t* codes, uint8_t* scales, void* stream) {

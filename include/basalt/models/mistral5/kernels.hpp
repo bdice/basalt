@@ -536,6 +536,7 @@ void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse
 void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse_clip, void* stream,
                   bool swizzle_128x4 = false);
 void mx8_to_lt_mx8(const uint8_t* w, void* out, int64_t rows, int64_t K, void* stream);
+void swizzle_ue8m0_128x4(const uint8_t* src, uint8_t* dst, int rows, int k_blocks, void* stream);
 
 void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, void* stream);
 void repack_mx4_up(const unsigned long long* blobs, int count, size_t off, void* stream);
