@@ -379,7 +379,7 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 // weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
 // to its session's cache; the products run over every row.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only, bool xq, int state) {
+                        bool keys_only, bool xq, int state, bool pre_mx8) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kv_rows = 2LL * g_.head_dim, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
@@ -387,20 +387,33 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                           s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows && kv_rows % 16 == 0;
     const int64_t ld = mx_slice ? kv_rows : s.qkv.rows;
     const int64_t k_off = mx_slice ? 0 : qd;
-    if (mx_slice) {
-        Mx8 kv = s.qkv;
-        kv.w += static_cast<size_t>(qd) * static_cast<size_t>(kv.K / 128) * 132u;
-        kv.rows = kv_rows;
-        mx8(w, kv, xq ? nullptr : x, rows, w.proj);
-        adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld, x, rows, w.ad_z);
+    if (pre_mx8 && !keys_only && !mx_slice && prompt_) {
+        // Fused stream_step emitted BF16 x in w.xa (first half), 128x4 qkv MXFP8 in out_planes() (second half of w.xa),
+        // and LN+128x4 idx_q MXFP8 in dedicated ln_planes() — all 100% disjoint from moe() and w.iq.
+        auto* qkv_c = static_cast<uint8_t*>(prompt_->out_planes());
+        const size_t qkv_sc_off = (((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u;
+        uint8_t* qkv_s = qkv_c + qkv_sc_off;
+        uint8_t* ln_c = prompt_->ln_planes();
+        uint8_t* ln_s = ln_c + qkv_sc_off;
+        prompt_->mx8_lt(s.qkv, qkv_c, qkv_s, rows, w.proj, stream_);
+        prompt_->bf16_preq_out(s.idx_kw.w, kwr, E, reinterpret_cast<const uint16_t*>(x), rows, w.kw, kwr, false, stream_);
+        prompt_->mx8_lt(s.idx_q, ln_c, ln_s, rows, w.iq, stream_);
     } else {
-        mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
-        adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
-    }
-    bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
-    if (!keys_only) {
-        bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
-        mx8(w, s.idx_q, w.xln, rows, w.iq);
+        if (mx_slice) {
+            Mx8 kv = s.qkv;
+            kv.w += static_cast<size_t>(qd) * static_cast<size_t>(kv.K / 128) * 132u;
+            kv.rows = kv_rows;
+            mx8(w, kv, xq ? nullptr : x, rows, w.proj);
+            adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld, x, rows, w.ad_z);
+        } else {
+            mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+            adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
+        }
+        bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
+        if (!keys_only) {
+            bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
+            mx8(w, s.idx_q, w.xln, rows, w.iq);
+        }
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
@@ -418,8 +431,8 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-                   float* out, bool xq, int state, int64_t prompt_end, bool allow_bf16_upd) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+                   float* out, bool xq, int state, int64_t prompt_end, bool allow_bf16_upd, bool pre_mx8) {
+    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, pre_mx8);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -508,7 +521,16 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             }
         }
         if (use_u8) {
-            // 8-bit E4M4 long-context indexer (>32K): 4x smaller score buffer + 512T zero-hoist top-k + 4032-row attend super-batch.
+            // 8-bit E4M4 long-context indexer (>32K): pack scattered idx keys into contiguous 144B rows inside dead first
+            // half of w.xa (18.9 MiB at 131K << 192 MiB, disjoint from out_planes() in second half of w.xa).
+            SdsaCache idx_sc = sc;
+            const size_t xa_half_bytes = (size_t) w.R * (size_t) g_.n_embd * 2u;
+            if (idx_stride(sc) != 144 && (size_t) kb * 144u <= xa_half_bytes) {
+                auto* dst144 = reinterpret_cast<uint8_t*>(w.xa);
+                idx_pack_keys(sc, pos + row0 + nrows - 1, kb, dst144, stream_);
+                idx_sc.idx = dst144;
+                idx_sc.idx_cs = 144;
+            }
             const int64_t u8_cap = w.score_cap * 4;
             const int u8_pass = (int) std::max<int64_t>(1, std::min<int64_t>(1024, u8_cap / std::max<int64_t>(kb, 1)));
             const int u8_group = std::min(nrows, w.pass);
@@ -520,7 +542,7 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     const int n = std::min(u8_pass, gn - r);
                     int32_t* selected = w.sel + (size_t) r * g_.top_k;
                     idx_scores_u8(w.qf + (size_t) (g0 + r) * H * g_.idx_dim, w.qw + (size_t) (g0 + r) * H,
-                                  pos + g0 + r, n, H, g_.top_k, sc, kb, s8, kb, stream_);
+                                  pos + g0 + r, n, H, g_.top_k, idx_sc, kb, s8, kb, stream_);
                     idx_topk_u8(s8, kb, pos + g0 + r, n, g_.top_k, kb, selected, stream_);
                 }
                 prompt_->stage_kv_wait(stream_);
@@ -1106,13 +1128,38 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
             moe_finish(w, b.moe, rows, true, w.routed, &warm);
         };
+        const bool sdsa_pre_mx8 = !fork && bf16_streams && b.b.kind == Kind::Sdsa && rows >= 512 && prompt_ != nullptr &&
+                                  m_.prefill_lt() && b.sdsa.qkv.mx8_lt != nullptr && b.sdsa.idx_q.mx8_lt != nullptr &&
+                                  b.sdsa.qkv.K % 128 == 0 && b.sdsa.qkv.rows % 128 == 0 &&
+                                  b.sdsa.idx_q.K % 128 == 0 && b.sdsa.idx_q.rows % 128 == 0 &&
+                                  !touched(w, At::Q) && !touched(w, At::K) && !touched(w, At::V) &&
+                                  prompt_->out_planes() != nullptr && prompt_->ln_planes() != nullptr &&
+                                  ((size_t) rows * (size_t) E * 2u >= ((((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u) +
+                                                                          (size_t) ((rows + 127) >> 7) * (size_t) ((((E >> 5) + 3) >> 2) << 9));
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
+        StreamStepExt entry_ext{};
+        bool use_entry_ext = false;
         if (!fork && b.b.kind == Kind::Gdp) {
             // Both projections read after the routed branch has used the prompt's own input planes.
             // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
             attn.out = nullptr;
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+        } else if (sdsa_pre_mx8) {
+            // Fuse SDSA prefill input: BF16 x -> w.xa first half, 128x4 qkv MXFP8 -> out_planes() (second half),
+            // LN+128x4 idx_q MXFP8 -> dedicated ln_planes().
+            const size_t qkv_sc_off = (((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u;
+            attn.out = nullptr;
+            attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
+            attn.out_mx_codes = static_cast<uint8_t*>(prompt_->out_planes());
+            attn.out_mx_scales = attn.out_mx_codes + qkv_sc_off;
+            attn.out_lt = true;
+            entry_ext.ln_w = b.sdsa.q_norm;
+            entry_ext.ln_b = b.sdsa.q_norm_b;
+            entry_ext.ln_eps = g_.idx_eps;
+            entry_ext.ln_mx_codes = prompt_->ln_planes();
+            entry_ext.ln_mx_scales = entry_ext.ln_mx_codes + qkv_sc_off;
+            use_entry_ext = true;
         }
         // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
@@ -1131,15 +1178,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                                             : routed_rd.out_bf16 + (size_t) rows * E;
             }
             if (block_k2) {
-                StreamStepExt ext{};
-                ext.h_base_out = prompt_->h_base();
-                ext.h_base_read = b.ffn.read;
-                ext.h_base_retain = b.attn.retain;
-                ext.h_base_bf16 = true;
-                step(routed_rd, attn, 2, &ext);
-            } else {
-                step(routed_rd, attn, 2);
+                entry_ext.h_base_out = prompt_->h_base();
+                entry_ext.h_base_read = b.ffn.read;
+                entry_ext.h_base_retain = b.attn.retain;
+                entry_ext.h_base_bf16 = true;
+                use_entry_ext = true;
             }
+            step(routed_rd, attn, 2, use_entry_ext ? &entry_ext : nullptr);
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 // When any expert is off the card, the router, the latent projection and what leaves the card go first,
@@ -1169,11 +1214,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 moe(w, b.moe, w.xr, rows, true, w.routed, bf16_streams);   // release the expert rows for the mixer
             }
         } else {
-            step(attn, {}, 1);
+            step(attn, {}, 1, use_entry_ext ? &entry_ext : nullptr);
         }
         bool mixer_bf16 = false;
         if (b.b.kind == Kind::Gdp) mixer_bf16 = gdp(w, b, rows, window, xq != nullptr, bf16_streams);
-        else mixer_bf16 = sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end, bf16_streams);
+        else mixer_bf16 = sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end, bf16_streams, sdsa_pre_mx8);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain, mixer_bf16};
         if (b.moe.layer < 0) {
             steer(bi);

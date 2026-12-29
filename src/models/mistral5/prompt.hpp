@@ -153,6 +153,7 @@ public:
     void gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int rows, uint16_t* proj, float* ab, int64_t ld, cudaStream_t st);
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st, uint16_t* bf16_tmp = nullptr);
     bool mx8_planes_bf16(const Mx8& m, const void* planes, int rows, uint16_t* y_bf16, cudaStream_t st);
+    bool mx8_lt(const Mx8& m, const void* codes, const uint8_t* scales, int rows, float* y, cudaStream_t st);
     bool mx8_lt_bf16(const Mx8& m, const void* codes, const uint8_t* scales, int rows, uint16_t* y_bf16, cudaStream_t st);
     uint8_t* lt_scales() const { return lt_sc_; }
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
@@ -165,6 +166,7 @@ public:
     bool mlp_bf16_lt(const Mx8& up, const Mx8& down, int rows, const void* codes, const uint8_t* scales,
                      uint16_t* y_bf16, cudaStream_t st);
     uint16_t* h_base() const { return h_base_; }
+    uint8_t* ln_planes() const { return ln_planes_; }
     void* out_planes() const { return out_act_; }
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
@@ -342,6 +344,7 @@ private:
     void* lt_cache_ = nullptr;
     uint8_t* lt_sc_ = nullptr;
     uint16_t* h_base_ = nullptr;
+    uint8_t* ln_planes_ = nullptr;
     void lt_gemm(bool nv4, const void* w_codes, const void* w_scales, const void* a_codes, const void* a_scales,
                  int M, int N, int K, float alpha, void* y, bool out_bf16, cudaStream_t st);
     static void destroy_lt_plans(void* p);

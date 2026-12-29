@@ -247,6 +247,14 @@ bool PromptPath::mx8_planes_bf16(const Mx8& m, const void* planes, int rows, uin
     return true;
 }
 
+bool PromptPath::mx8_lt(const Mx8& m, const void* codes, const uint8_t* scales, int rows, float* y, cudaStream_t st) {
+    if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !scales || rows < 512 || m.K % 128 != 0 || m.rows % 128 != 0)
+        return false;
+    const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+    lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, codes, scales, (int) m.rows, rows, (int) m.K, 1.0f, y, false, st);
+    return true;
+}
+
 bool PromptPath::mx8_lt_bf16(const Mx8& m, const void* codes, const uint8_t* scales, int rows, uint16_t* y_bf16,
                              cudaStream_t st) {
     if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !scales || rows < 512 || m.K % 128 != 0 || m.rows % 128 != 0)

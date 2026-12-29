@@ -666,6 +666,14 @@ int sdsa_pass_rows(int limit, void* stream, int heads, KvFmt fmt, bool decouple_
     return (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
 }
 
+void idx_pack_keys(const SdsaCache& c, const int32_t* pos_last, int64_t max_keys, uint8_t* dst, void* stream) {
+    if (max_keys <= 0) return;
+    const int64_t cs = idx_stride(c);
+    const unsigned blocks = (unsigned) ((max_keys + 7) / 8);
+    bk::launch_pdl(idx_pack_keys_kernel, dim3(blocks), dim3(256), 0, (cudaStream_t) stream, c.idx, cs, pos_last, max_keys, dst);
+    check("idx_pack_keys");
+}
+
 void idx_scores_u8(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                    int64_t max_keys, uint8_t* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;

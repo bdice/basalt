@@ -291,6 +291,9 @@ cudaError_t PromptPath::alloc_all() {
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
     h_base_ = (m_.prefill_lt() && m_.experts()->all_on_card()) ? (uint16_t*) a((size_t) R * g.n_embd * sizeof(uint16_t)) : nullptr;
+    const size_t ln_sc_b = (size_t) ((R + 127) >> 7) * (size_t) ((((g.n_embd >> 5) + 3) >> 2) << 9);
+    const size_t ln_c_b = (((size_t) R * (size_t) g.n_embd) + 255u) & ~(size_t) 255u;
+    ln_planes_ = (m_.prefill_lt() && m_.experts()->all_on_card()) ? (uint8_t*) a(ln_c_b + ln_sc_b) : nullptr;
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4);
@@ -340,6 +343,7 @@ void PromptPath::free_all() {
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
     log_gdp_tc_summary(); gdp_tc_scr_ = nullptr, gdp_tc_bytes_ = 0;
     h_base_ = nullptr;
+    ln_planes_ = nullptr;
     hold_ = false;
     inp_alias_ = false;
     own_scan_bufs_ = false;

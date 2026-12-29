@@ -390,6 +390,7 @@ bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos,
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream);
+void idx_pack_keys(const SdsaCache& c, const int32_t* pos_last, int64_t max_keys, uint8_t* dst, void* stream);
 void idx_scores_u8(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                    int64_t max_keys, uint8_t* scores, int64_t ld, void* stream);
 void idx_topk_u8(const uint8_t* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,

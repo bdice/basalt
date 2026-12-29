@@ -303,6 +303,20 @@ attend_rows_fp8_e4m3_mxfp8_kernel(const float* __restrict__ q, int64_t ld_q, con
     if (g + 8 < heads) sdsa_emit_mxfp8_block32(v1, r_glob, g + 8, grp, wq, t, heads, mx_codes, mx_scales);
 }
 
+__global__ void __launch_bounds__(256)
+idx_pack_keys_kernel(const uint8_t* __restrict__ src, int64_t cs, const int32_t* __restrict__ pos_last,
+                     int64_t max_keys, uint8_t* __restrict__ dst) {
+    ::basalt::kernels::pdl_wait();
+    const int64_t n_keys = min(max_keys, (int64_t) pos_last[0] + 1);
+    const int64_t k = (int64_t) ((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int lane = threadIdx.x & 31;
+    if (k >= n_keys) return;
+    const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + (size_t) k * (size_t) cs);
+    uint32_t* dp = reinterpret_cast<uint32_t*>(dst + (size_t) k * 144u);
+    dp[lane] = sp[lane];
+    if (lane == 0) dp[32] = sp[32];
+}
+
 template <bool Packed144 = false>
 __global__ void __launch_bounds__(256, 2)
 idx_scores_u8_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
