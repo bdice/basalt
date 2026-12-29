@@ -28,6 +28,10 @@ inline int64_t max_blocks_w4(int64_t rows, int n) { return (rows + kBlockTokensW
 
 /// Quantizes `rows` FP32 rows (`ld` floats apart) into MXFP8 activation planes (E4M3 codes + UE8M0 per-32 scales).
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes `rows` FP32 rows into MXFP4, NVFP4, or split-plane NVFP4 activation planes for SM121 W4A4 MoE prefill.
+void quantize_tokens_mxfp4(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+void quantize_tokens_nvfp4(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+void quantize_tokens_nvfp4_split(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP16 rows (`ld` halfs apart) into MXFP8 activation planes.
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP32 rows: row r of the planes from row ids[r] of x (`ld` floats apart; ids on the device, or null for
@@ -70,12 +74,18 @@ struct Product {
     const float* dst_weights = nullptr;
     float* dst = nullptr;               ///< FP32 output (when dst_f16 is null)
     uint16_t* dst_f16 = nullptr;        ///< optional FP16 output (replaces dst)
+    uint16_t* dst_bf16 = nullptr;       ///< optional BF16 output (replaces dst)
     int64_t ld_dst = 0;
     bool swiglu = false;                ///< fused gate/up + SwiGLU (w_rows = 2 * F, outputs F values per row)
     bool gelu = false;                  ///< with swiglu: the GELU (tanh form) gate, h = gelu(g) u (not with the softcaps)
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    bool neuron_major = false;          ///< SM121 single-copy neuron-major MXFP4 layout (zeroskip_down.cu)
+    bool nvfp4 = false;                 ///< NVFP4 weights + NVFP4 activations
+    bool a_mxfp4 = false;               ///< MXFP4 activations for W4A4 MMA
+    bool a_nvfp4_split = false;         ///< split-plane NVFP4 activations for W4A4 MMA
+    float out_scale = 1.0f;             ///< optional output rescale (1/512 for split NVFP4)
     /// With w_mxfp4: the matrix in the column-major layout of kernels::cpu::mxfp4_permute_down_colmajor (groups of 32
     /// columns: the w_rows scales, then 32 columns of w_rows / 2 bytes of row nibble pairs) instead of block rows; the
     /// same bytes, 16-byte aligned (base, stride, w_off, each blob), and the same results bit for bit.
@@ -87,10 +97,13 @@ struct Product {
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    bool relu2_mxfp4 = false;
+    bool relu2_nvfp4 = false;
     /// Resident MXFP4 768 x 4096 down weights in 64-row sectors. Plain product without GATHER, exclusive of colmajor_w4.
     bool down_sectors = false;
 };
 
 void run(const Product& p, void* stream);
+void run_sm121_w4(const Product& p, void* stream);
 
 }  // namespace basalt::prefill::mxfp8

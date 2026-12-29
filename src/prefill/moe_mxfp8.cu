@@ -848,6 +848,10 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
+    if (p.neuron_major || p.nvfp4 || p.a_mxfp4 || p.a_nvfp4_split || p.relu2_mxfp4 || p.relu2_nvfp4) {
+        run_sm121_w4(p, stream);
+        return;
+    }
     if (p.down_sectors && (p.colmajor_w4 || !p.w_mxfp4 || p.swiglu || p.ids || p.relu2_act ||
                            p.w_rows != 768 || p.w_cols != 4096)) {
         basalt::log::error("basalt", "prefill mxfp8: bad resident MXFP4 down product");

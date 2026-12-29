@@ -20,7 +20,8 @@ constexpr int kPlanMaxPairs = 4096;   ///< the (row, slot) pairs one moe_plan ca
 /// `rec_blobs` [kPlanAhead] and `rec_n`, the first groups' blobs are recorded. A programmatic dependent (pdl.hpp).
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally = nullptr,
-              unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
+              unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr,
+              const unsigned long long* blobs2 = nullptr, unsigned long long* ptr2 = nullptr);
 
 /// Opts moe_plan_kernel<512> into its dynamic shared-memory budget on the current CUDA device (call before graph capture).
 void moe_plan_warm(int n_expert);

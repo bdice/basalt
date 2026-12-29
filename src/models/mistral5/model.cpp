@@ -721,9 +721,18 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.host.bytes = [kv_host] { return kv_host; };
         reads.planned_ram_bytes += kv_host;
     }
-    s.sparse_down = true;
+    // On SM121 single-GPU (non-reproducible), zeroskip_down.cu repacks permanent homes in-place into
+    // neuron-major MXFP4 (both W_up and W_down), so keep pack row-major layout during tier load.
+    const bool sm121_zeroskip = [&] {
+        if (req.reproducible || req.gpus.cards.size() > 1 || g.n_latent != 768 || g.n_ff_exp != 4096) return false;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device_) != cudaSuccess || prop.major != 12 || prop.minor != 1) return false;
+        const char* ze = std::getenv("MISTRAL5_ZEROSKIP_DOWN");
+        return !ze || std::string_view(ze) == "mx4";
+    }();
+    s.sparse_down = !sm121_zeroskip;
     // The final layer is the drafter. Its weights keep the pack layout.
-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+    if (!sm121_zeroskip && slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
     if (req.gpus.cards.size() <= 1 && req.expert_cache <= 0 && !req.diag_tier_frozen &&

@@ -603,18 +603,45 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     const int LT = g_.n_latent;
     const int k = effective_moe_k(g_, mw.layer);
     TierExperts& ex = *m_.experts();
-    if (rows <= kSoloRows && k == 10 && g_.n_expert == 512 && LT == 768) {
+    const int zs_mode = ex.all_on_card() ? ex.zeroskip_mode() : 0;
+    if (!zs_mode && rows <= kSoloRows && k == 10 && g_.n_expert == 512 && LT == 768) {
         moe_plan_q8(ids, rows, ex.tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     } else {
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
-        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                     nullptr, nullptr, nullptr, zs_mode ? ex.wt_tab(mw.layer) : nullptr, zs_mode ? w.ex_wt_ptr : nullptr);
+    }
+    const int pairs = rows * k;
+    const int cap_g = std::min(pairs, g_.n_expert);
+    static const bool a37_on = [] {
+        const char* e = std::getenv("MISTRAL5_A37");
+        return !e || e[0] != '0';
+    }();
+    const bool up_nm = ex.all_on_card() && ex.up_neuron_major();
+    if (a37_on && zs_mode == 3 && rows <= 24 && LT == 768 && g_.n_ff_exp == 4096 && g_.clamp == 16.f && cap_g == pairs) {
+        zeroskip_a37_moe(w.ex_ptr, w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, pairs, w.exq, w.ex_scr,
+                         w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_, up_nm);
+        return;
+    }
+    if (zs_mode == 3) {
+        if (up_nm) {
+            zeroskip_up_nm(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_tok, cap_g, pairs, w.exq, w.ex_scr, stream_);
+        } else {
+            bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+            bk::native_expert_gateless(L, g_.clamp);
+            bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cap_g, pairs, w.exq,
+                                      w.ex_scr, w.ex_rows, stream_);
+            return;
+        }
+        zeroskip_relu2_down(w.ex_wt_ptr, w.ex_start, w.ex_ng, w.ex_dst, cap_g, pairs, g_.clamp, w.ex_scr,
+                            w.ex_act_ids, w.ex_act_cnt, w.ex_rows, stream_);
+        return;
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     L.colmajor_down = m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
     L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
-    const int pairs = rows * k;
-    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
+    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, cap_g, pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);
 }
 

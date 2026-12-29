@@ -146,14 +146,58 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
     return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
 }
 
+namespace {
+int prefill_w4a4_mode(bool reproducible) {
+    if (reproducible) return 0;
+    static const int mode = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_W4A4")) return std::atoi(e);
+        int d = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            maj == 12 && min == 1)
+            return 3;
+        return 0;
+    }();
+    return mode;
+}
+
+int prefill_short_w4a8_max_rows() {
+    static const int cap = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_SHORT_W4A8")) return std::atoi(e);
+        int d = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            maj == 12 && min == 1)
+            return 1024;
+        return 0;
+    }();
+    return cap;
+}
+
+int prefill_w4a4_for_rows(int rows, bool reproducible) {
+    const int mode = prefill_w4a4_mode(reproducible);
+    if (mode > 0 && rows <= prefill_short_w4a8_max_rows()) return 0;
+    return mode;
+}
+}  // namespace
+
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
                      const float* rw) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    const bool use_nm = b.neuron_major && !colmajor_down && !down_sectors && !rw;
+    const int w4a4 = use_nm ? prefill_w4a4_for_rows(rows, false) : 0;
+    const bool up_nv4 = w4a4 >= 3;
+    const bool up_w4a4 = w4a4 == 2;
+    const bool up_fast = up_nv4 || up_w4a4;
+    const bool dn_w4a4 = w4a4 >= 1;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
-    mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+    if (up_fast) mx::plan_blocks(b.bounds, NE, b.blk, st);
+    else mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+    mx::Product up;   // W4A8 or SM121 W4A4/NVFP4
     up.blobs = up_blobs;
     up.w_rows = F;
     up.w_cols = LT;
@@ -162,15 +206,27 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.act_rows = lat_rows;
     up.bounds = b.bounds;
     up.blk_off = b.blk;
-    up.blocks = mx::max_blocks_w4(max_pairs, NE);
+    up.blocks = up_fast ? mx::max_blocks(max_pairs, NE) : mx::max_blocks_w4(max_pairs, NE);
     up.ids = b.tok;
     up.w_mxfp4 = true;
-    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
+    up.neuron_major = use_nm && b.up_neuron_major;
+    up.a_mxfp4 = up_w4a4;
+    up.a_nvfp4_split = up_nv4;
+    up.out_scale = up_nv4 ? (1.0f / 512.0f) : 1.0f;
+    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8/MXFP4 in the product's epilogue: H never lands in FP32
+    up.relu2_mxfp4 = dn_w4a4;
     up.relu2_rows = max_pairs;
     up.relu2_cap = g.clamp;
     mx::run(up, st);
+    if (dn_w4a4 != up_fast) mx::plan_blocks(b.bounds, NE, b.blk, st);
     mx::Product dn = up;
     dn.relu2_act = nullptr;
+    dn.relu2_mxfp4 = false;
+    dn.a_nvfp4_split = false;
+    dn.out_scale = 1.0f;
+    dn.a_mxfp4 = dn_w4a4;
+    dn.blocks = dn_w4a4 ? mx::max_blocks(max_pairs, NE) : mx::max_blocks_w4(max_pairs, NE);
+    dn.neuron_major = use_nm;
     dn.colmajor_w4 = colmajor_down;
     dn.down_sectors = down_sectors;
     dn.blobs = dn_blobs;
@@ -192,7 +248,11 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    const bool use_nm = eb_.neuron_major && !staging_;
+    const int w4a4 = use_nm ? prefill_w4a4_for_rows(rows, m_.flags().reproducible) : 0;
+    if (w4a4 >= 3) mx::quantize_tokens_nvfp4_split(lat, rows, LT, LT, route_act_, st);
+    else if (w4a4 == 2) mx::quantize_tokens_mxfp4(lat, rows, LT, LT, route_act_, st);
+    else mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
 }
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {

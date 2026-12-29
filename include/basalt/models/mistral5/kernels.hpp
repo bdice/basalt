@@ -537,4 +537,21 @@ void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse
                   bool swizzle_128x4 = false);
 void mx8_to_lt_mx8(const uint8_t* w, void* out, int64_t rows, int64_t K, void* stream);
 
+void repack_mx4_down(const unsigned long long* blobs, int count, size_t off, void* stream);
+void repack_mx4_up(const unsigned long long* blobs, int count, size_t off, void* stream);
+void zeroskip_up_nm(const unsigned long long* grp_blob_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                    const int32_t* ent_tok, int cap_groups, int cap_entries, const void* xq, void* ex_scr, void* stream);
+void zeroskip_relu2_down(const unsigned long long* grp_wt_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                         const int32_t* ent_dst, int cap_groups, int cap_entries, float cap,
+                         void* ex_scr, uint16_t* active_ids, int32_t* active_cnt, float* out, void* stream);
+void zeroskip_a37_moe(const unsigned long long* bp, const unsigned long long* wp,
+                      const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et, int np,
+                      const void* xq, void* scr, uint16_t* ids, int32_t* cnt, float* out, void* stream,
+                      bool up_nm = false);
+void zeroskip_a37_moe_combine_q8(const unsigned long long* bp, const unsigned long long* wp,
+                                 const int32_t* gs, const int32_t* ng, const int32_t* ds, const int32_t* et,
+                                 int rows, int k, const void* xq, void* scr, uint16_t* ids, int32_t* cnt,
+                                 const float* rw, const float* lat_norm, float eps, void* out_q8, void* stream,
+                                 bool up_nm = false);
+
 }  // namespace basalt::models::mistral5

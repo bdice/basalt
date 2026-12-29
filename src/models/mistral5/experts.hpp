@@ -51,6 +51,10 @@ public:
     bool draft_ram_step0() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// SM121 single-copy neuron-major zero-skipping routed-expert mode (0 = off, 3 = in-place MXFP4).
+    int zeroskip_mode() const;
+    bool up_neuron_major() const;
+    const unsigned long long* wt_tab(int l) const;
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;

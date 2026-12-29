@@ -102,6 +102,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
+    w.ex_wt_ptr = (unsigned long long*) a((size_t) P * 8);
     w.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
     w.ex_ng = (int32_t*) a(4);
     w.ex_dst = (int32_t*) a((size_t) P * 4);
@@ -111,6 +112,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         bk::native_expert_gateless(L, g.clamp);
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
+    w.ex_act_ids = (uint16_t*) a((size_t) RW * (size_t) g.n_used * (size_t) g.n_ff_exp * sizeof(uint16_t));
+    w.ex_act_cnt = (int32_t*) a((size_t) RW * (size_t) g.n_used * sizeof(int32_t));
     w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);

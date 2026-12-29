@@ -43,6 +43,9 @@ struct TierExperts::Impl {
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
+    int zs_mode = 0;                       // 0 = off, 3 = in-place neuron-major MXFP4 W_down
+    bool up_nm = false;                    // in-place neuron-major MXFP4 W_up
+    unsigned long long* d_wt_tab = nullptr;// [n_layers][n_expert] device addresses of repacked W_down matrices
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by a second card
     std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card (visit_reads: unused)
@@ -104,6 +107,7 @@ struct TierExperts::Impl {
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
+        if (d_wt_tab) cudaFree(d_wt_tab);
         if (log_done) cudaEventDestroy(log_done);
         if (d_log) cudaFree(d_log);
         for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
@@ -499,6 +503,44 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
+    if (p.residency.all_on_card && g.n_latent == 768 && g.n_ff_exp == 4096 && !m.flags().reproducible) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        const bool is_sm121 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 1;
+        const char* ze = std::getenv("MISTRAL5_ZEROSKIP_DOWN");
+        const std::string zm = ze ? ze : (is_sm121 ? "mx4" : "off");
+        // Only permanent homes in pack row-major layout can be repacked in place.
+        if (zm == "mx4" && is_sm121 && tier.main_card_homes() == p.n_expert && tier.peers().empty() &&
+            !tier.fmt(0).sparse_down && !tier.fmt(0).down_sectors) {
+            std::vector<unsigned long long> down(tab_n);
+            for (size_t i = 0; i < tab_n; ++i) down[i] = p.h_tab[i] + p.layout.down_off;
+            if (cudaMalloc(&p.d_wt_tab, tab_n * sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemcpy(p.d_wt_tab, down.data(), tab_n * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "mistral5: cannot set up the shared MXFP4 down table";
+                return nullptr;
+            }
+            try {
+                repack_mx4_down(p.d_tab, (int) tab_n, p.layout.down_off, nullptr);
+            } catch (const std::exception& e) {
+                err = std::string("mistral5: cannot repack MXFP4 down: ") + e.what();
+                return nullptr;
+            }
+            p.zs_mode = 3;
+            basalt::log::info("basalt mistral5", "MISTRAL5_ZEROSKIP_DOWN=mx4: repacked %zu down matrices in place", tab_n);
+            const char* ue = std::getenv("MISTRAL5_REPACK_UP");
+            if (!ue || ue[0] != '0') {
+                try {
+                    repack_mx4_up(p.d_tab, (int) tab_n, 0, nullptr);
+                    p.up_nm = true;
+                    basalt::log::info("basalt mistral5", "MISTRAL5_REPACK_UP=1: repacked %zu up matrices in place", tab_n);
+                } catch (const std::exception& e) {
+                    err = std::string("mistral5: cannot repack MXFP4 up: ") + e.what();
+                    return nullptr;
+                }
+            }
+        }
+    }
     const uint64_t copy_blob = m.pack().experts.empty() ? 0 : m.pack().experts.back().blob_bytes;
     const bool uniform_blobs = std::all_of(m.pack().experts.begin(), m.pack().experts.end(),
                                            [&](const auto& layer) { return layer.blob_bytes == copy_blob; });
@@ -548,6 +590,11 @@ bool TierExperts::draft_ram_step0() const {
     return p.mtp_on_card * 4 < p.n_expert * 3;
 }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+int TierExperts::zeroskip_mode() const { return impl_->zs_mode; }
+bool TierExperts::up_neuron_major() const { return impl_->up_nm; }
+const unsigned long long* TierExperts::wt_tab(int l) const {
+    return impl_->d_wt_tab ? impl_->d_wt_tab + (size_t) l * impl_->n_expert : nullptr;
+}
 
 int32_t* TierExperts::choices(int l, int rows) const {
     // Keep the drafter beyond the entire verification log, regardless of the preceding window's width.
