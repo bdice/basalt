@@ -263,6 +263,14 @@ bool PromptPath::mlp_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y_
     const void* planes = input_planes();
     const size_t asc_off = ((size_t) rows * (size_t) up.K + 15) & ~(size_t) 15;
     swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (up.K >> 5), st);
+    return mlp_bf16_lt(up, down, rows, planes, lt_sc_, y_bf16, st);
+}
+
+bool PromptPath::mlp_bf16_lt(const Mx8& up, const Mx8& down, int rows, const void* codes, const uint8_t* scales,
+                             uint16_t* y_bf16, cudaStream_t st) {
+    if (!m_.prefill_lt() || !lt_ || !up.mx8_lt || !down.mx8_lt || !scales || rows < 512 ||
+        up.K % 128 != 0 || up.rows % 128 != 0 || down.K != up.rows || down.rows % 128 != 0)
+        return false;
     const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
     auto* base = reinterpret_cast<uint8_t*>(w_->proj);
     auto* h_bf16 = reinterpret_cast<uint16_t*>(base);
@@ -270,7 +278,7 @@ bool PromptPath::mlp_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y_
     uint8_t* hc = base + h_bf16_b;
     const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 15u) & ~(size_t) 15u;
     uint8_t* hs = hc + hc_b;
-    lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, planes, lt_sc_, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
+    lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, codes, scales, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
     relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
     const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
     lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y_bf16, true, st);

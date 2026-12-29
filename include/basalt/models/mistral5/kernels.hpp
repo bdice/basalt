@@ -50,15 +50,36 @@ struct StreamRead {
     void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
     uint16_t* out_bf16 = nullptr;   ///< round the normed float to BF16 (with out_mx for GDP, or out_bf16_lo for router split)
     uint16_t* out_bf16_lo = nullptr;   ///< with out_bf16 (no out_mx): also store bf16(y - f32(out_bf16))
+    uint8_t* out_mx_codes = nullptr;
+    uint8_t* out_mx_scales = nullptr;
+    bool out_lt = false;   ///< write UE8M0 scales in cuBLASLt 128x4 swizzled layout directly
+};
+/// Optional K=2 deferred 3-stream step, readout skip-store, and fused SDSA LayerNorm+MXFP8 hooks for stream_step_bf16.
+struct StreamStepExt {
+    const void* update_prev = nullptr;
+    const float* write_prev = nullptr;
+    const float* retain_prev = nullptr;
+    void* h_base_out = nullptr;
+    const float* h_base_read = nullptr;
+    const float* h_base_retain = nullptr;
+    bool h_base_bf16 = false;
+    bool skip_store = false;
+    const float* ln_w = nullptr;
+    const float* ln_b = nullptr;
+    float ln_eps = 0.f;
+    uint8_t* ln_mx_codes = nullptr;
+    uint8_t* ln_mx_scales = nullptr;
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
 /// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
-void stream_step_bf16(uint16_t* streams, const void* update, bool update_bf16, const float* update2, const float* write,
+void stream_step_bf16(uint16_t* streams, const void* update, bool update_bf16, const void* update2, const float* write,
                       const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
-                      int width, void* stream);
+                      int width, void* stream, const StreamStepExt* ext = nullptr);
+void stream_step_deferred_bf16(const void* h_base, bool h_base_bf16, const uint16_t* update, const float* write,
+                               const StreamRead& read, float eps, int rows, int width, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 

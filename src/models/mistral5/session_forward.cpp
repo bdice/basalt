@@ -939,19 +939,39 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const bool fork = !w.prompt_rows(rows);
     struct Write {
         const void* u = nullptr;
-        const float *u2 = nullptr, *write = nullptr, *retain = nullptr;
+        const void* u2 = nullptr;
+        const float *write = nullptr, *retain = nullptr;
         bool u_bf16 = false;
-    } pend;
-    const auto step = [&](StreamRead a, StreamRead b, int n) {
+    } pend, pend_prev;
+    static const bool stream_k2_env = [] {
+        if (const char* e = std::getenv("MISTRAL5_STREAM_K2")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    const bool use_k2 = bf16_streams && !fork && stream_k2_env && rows >= 512 && prompt_ && prompt_->h_base() != nullptr &&
+                        prompt_->lt_scales() != nullptr && !m_.adapters();
+    const auto step = [&](StreamRead a, StreamRead b, int n, const StreamStepExt* ext_in = nullptr) {
         const StreamRead rd[2] = {a, b};
         if (bf16_streams) {
+            StreamStepExt ext = ext_in ? *ext_in : StreamStepExt{};
+            const bool has_prev = pend_prev.write != nullptr;
+            if (has_prev) {
+                ext.update_prev = pend_prev.u;
+                ext.write_prev = pend_prev.write;
+                ext.retain_prev = pend_prev.retain;
+            }
+            const bool use_ext = has_prev || ext_in != nullptr;
             stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), pend.u, pend.u_bf16, pend.u2, pend.write,
-                             pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
+                             pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_, use_ext ? &ext : nullptr);
         } else {
-            stream_step(w.streams, static_cast<const float*>(pend.u), pend.u2, pend.write, pend.retain, g_.max_forget,
-                        rd, n, eps, rows, E, stream_);
+            stream_step(w.streams, static_cast<const float*>(pend.u), static_cast<const float*>(pend.u2), pend.write,
+                        pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         }
         pend = {};
+        pend_prev = {};
     };
     // Both dense and shared MLPs consume the read in its product's activation format.
     const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down, auto&& mid) -> bool {
@@ -963,6 +983,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step({b.ffn.read, b.ffn_norm, w.xf}, {}, 1);
             mid();
             adapted_mlp(w, up, down, rows);
+        } else if (bf16_streams && !touched(w, At::DownAfter) && rows >= 512 && prompt_ && prompt_->lt_scales() &&
+                   up.mx8_lt && down.mx8_lt && up.K % 128 == 0 && up.rows % 128 == 0 && down.rows % 128 == 0) {
+            StreamRead rd{b.ffn.read, b.ffn_norm};
+            rd.out_mx_codes = static_cast<uint8_t*>(prompt_->input_planes());
+            rd.out_mx_scales = prompt_->lt_scales();
+            rd.out_lt = true;
+            step(rd, {}, 1);
+            mid();
+            upd_bf16 = prompt_->mlp_bf16_lt(up, down, rows, rd.out_mx_codes, rd.out_mx_scales,
+                                            reinterpret_cast<uint16_t*>(w.upd), stream_);
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             mid();
@@ -1033,6 +1063,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
+        const bool block_k2 = use_k2 && b.moe.layer >= 0 && !scan_beside && b.moe.sh_up.mx8_lt && b.moe.sh_down.mx8_lt &&
+                              b.moe.sh_up.K % 128 == 0 && b.moe.sh_up.rows % 128 == 0 && b.moe.sh_down.rows % 128 == 0;
         if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
             if (!fork) {
@@ -1043,7 +1075,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                                             ? nullptr
                                             : routed_rd.out_bf16 + (size_t) rows * E;
             }
-            step(routed_rd, attn, 2);
+            if (block_k2) {
+                StreamStepExt ext{};
+                ext.h_base_out = prompt_->h_base();
+                ext.h_base_read = b.ffn.read;
+                ext.h_base_retain = b.attn.retain;
+                ext.h_base_bf16 = true;
+                step(routed_rd, attn, 2, &ext);
+            } else {
+                step(routed_rd, attn, 2);
+            }
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 // When any expert is off the card, the router, the latent projection and what leaves the card go first,
@@ -1083,6 +1124,21 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             steer(bi);
             continue;
         }
+        if (block_k2 && mixer_bf16) {
+            // Deferred K=2 shared_expert: skip reading/writing w.streams; emit direct 128x4 MXFP8 into out_planes()
+            // (second half of w.xa, disjoint from w.upd=pend_prev) and write shared_expert BF16 output to first half of w.xa.
+            StreamRead sh_rd{b.ffn.read, b.ffn_norm};
+            sh_rd.out_mx_codes = static_cast<uint8_t*>(prompt_->out_planes());
+            sh_rd.out_mx_scales = prompt_->lt_scales();
+            sh_rd.out_lt = true;
+            stream_step_deferred_bf16(prompt_->h_base(), true, reinterpret_cast<const uint16_t*>(w.upd), b.attn.write,
+                                      sh_rd, eps, rows, E, stream_);
+            prompt_->mlp_bf16_lt(b.moe.sh_up, b.moe.sh_down, rows, sh_rd.out_mx_codes, sh_rd.out_mx_scales,
+                                 reinterpret_cast<uint16_t*>(w.xa), stream_);
+            pend_prev = pend;
+            pend = {w.xa, w.routed, b.ffn.write, b.ffn.retain, true};
+            continue;
+        }
         // In the prompt path, moe_finish uses act_ (w.upd), which is dead after the ffn step consumes the mixer update.
         const bool ffn_bf16 = ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
             if (scan_beside) finish();
@@ -1104,7 +1160,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return;
     }
     float* hn = window && segs_.empty() ? tap_ : w.hn;
-    step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
+    if (bf16_streams && !fork) {
+        StreamStepExt ext{};
+        ext.skip_store = true;   // residual streams are dead after readout
+        step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1, &ext);
+    } else {
+        step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
+    }
     if (!segs_.empty() && !batch_prompt_) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         copy_rows_to_ptrs(w.hn, m_.batch().tap_row, rows, E, stream_);
         if (head > 0) {
