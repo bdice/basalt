@@ -55,6 +55,27 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
+int Session::batch_capacity() const {
+    if (m_.slots() <= 1 || m_.tp2() || !m_.experts()->all_on_card()) return m_.batch_rows();
+    return std::max(m_.batch_rows(), kGridRows);
+}
+
+int Session::prompt_fold_window() const {
+    static const int fw = [] {
+        if (const char* e = std::getenv("MISTRAL5_BATCH_PROMPT_FOLD")) {
+            const int v = std::atoi(e);
+            return v <= 0 ? kRows : (v == 1 ? 256 : v);
+        }
+        int d = 0, maj = 0, min = 0;
+        const bool is_sm121 = cudaGetDevice(&d) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                              maj == 12 && min == 1;
+        return is_sm121 ? 8192 : kRows;
+    }();
+    return (fw > kRows && m_.slots() > 1 && !m_.tp2() && !m_.adapters() && m_.experts()->all_on_card()) ? fw : kRows;
+}
+
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
     m_.bump_batch_round_gen();
     for (const int32_t t : v.w.tokens)
@@ -63,6 +84,33 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             return false;
         }
     BatchScratch& b = m_.batch();
+    batch_prompt_ = v.w.rows > b.w.R;
+    batch_capture_ok_ = false;
+    batch_vhead_ = 0;
+    if (batch_prompt_) {
+        if (!prompt_) {
+            err = "batched prompt requires PromptPath";
+            return false;
+        }
+        bool windows = false;
+        if (!prompt_->begin(stream_, v.w.rows, windows, err)) return false;
+        if (windows) {
+            err = "out of device memory for batched prompt";
+            return false;
+        }
+        segs_.clear();
+        any_head_ = false;
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            if (s->win_rows_ > 0 && !s->settle(sg.pos0, err)) return false;
+            const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
+            segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
+            any_head_ = any_head_ || v.head[i] > 0;
+        }
+        prompt_->stage_batch(v.w.tokens.data(), v.w.positions.data(), v.w.rows, stream_);
+        return check(err);
+    }
     if (v.w.rows > b.w.R) {
         err = "a batch window of " + std::to_string(v.w.rows) + " rows (at most " + std::to_string(b.w.R) + ")";
         return false;
@@ -163,6 +211,56 @@ void Session::stage_row_kv(int slot, bool mtp) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    if (batch_prompt_) {
+        Work& w = prompt_->work();
+        try {
+            const int E = g_.n_embd;
+            const bool bf16_s = m_.prefill_lt() && E == 3072 && !m_.adapters() && v.w.rows >= 512;
+            if (bf16_s) embed_streams_bf16(m_.embedding(), w.io, v.w.rows, E, reinterpret_cast<uint16_t*>(w.streams), stream_);
+            else embed_streams(m_.embedding(), w.io, v.w.rows, E, w.streams, stream_);
+            prompt_->start(stream_);
+            body(w, v.w.rows, 0, 0, false, -1, 0, 0, {}, bf16_s);
+            for (int i = 0; i < v.n; ++i) {
+                const int h = v.head[i];
+                if (h <= 0) continue;
+                Session* s = static_cast<Session*>(v.ss[i]);
+                const Seg& sg = segs_[(size_t) i];
+                const float* hx = w.hn + (size_t) (sg.row0 + sg.rows - h) * E;
+                mx8(m_.batch().w, m_.head(), hx, h, s->logits_);
+            }
+            if (m_.mtp()) {
+                // Clear leader's segs_ while running per-session mtp_history so s1->sdsa_keys() treats it as solo.
+                auto saved_segs = std::move(segs_);
+                segs_.clear();
+                batch_prompt_ = false;
+                bool mtp_ok = true;
+                for (int i = 0; i < v.n; ++i) {
+                    Session* s = static_cast<Session*>(v.ss[i]);
+                    const Seg& sg = saved_segs[(size_t) i];
+                    if (sg.rows <= 0) continue;
+                    const model::DecodeRequest& req = v.reqs[i];
+                    if (sg.pos > 0 && s->mtp_next_ == sg.pos - 1) {
+                        cudaMemcpyAsync(s->ds_.w.hn, s->h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                        if (!s->mtp_history(s->w_, sg.pos - 1, 1, req.tokens, s->ds_.w.hn, err)) { mtp_ok = false; break; }
+                    }
+                    if (sg.rows > 1 && !s->mtp_history(w, sg.pos, sg.rows - 1, req.tokens + 1, w.hn + (size_t) sg.row0 * E, err)) {
+                        mtp_ok = false;
+                        break;
+                    }
+                    cudaMemcpyAsync(s->h_last_, w.hn + (size_t) (sg.row0 + sg.rows - 1) * E, (size_t) E * 4,
+                                    cudaMemcpyDeviceToDevice, stream_);
+                    s->mtp_next_ = sg.pos + sg.rows - 1;
+                }
+                segs_ = std::move(saved_segs);
+                batch_prompt_ = true;
+                if (!mtp_ok) return false;
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+        return check(err);
+    }
     Work& w = m_.batch().w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
@@ -179,6 +277,24 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+    const bool bp = static_cast<Session*>(v.ss[0])->batch_prompt_;
+    if (bp) {
+        hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+        hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+        win_pos_ = r.pos + r.n_tokens;
+        win_rows_ = 0;
+        win_row0_ = 0;
+        win_tok_.clear();
+        const int h = v.head[i];
+        head_rows_ = h;
+        head_exact_ = true;
+        batch_logits_ = nullptr;
+        if (h > 0 && r.logits) {
+            const size_t V = (size_t) g_.n_vocab;
+            cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
+        }
+        return;
+    }
     if (i == 0) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
         m_.experts()->issue_copies();
         m_.experts()->end_window(v.w.rows, v.stream);
@@ -211,6 +327,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 // one its own call makes.
 bool Session::batch_draw_rows(const model::BatchView& v) {
     batch_draw_mode_ = 0;
+    if (batch_prompt_) return false;
     bk::SamplerParams* own = m_.batch().rows_p;
     const model::BatchWindow::Seg& s0 = v.w.segs[0];
     int total = 0;
@@ -364,7 +481,11 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
 bool Session::batch_end(std::optional<cudaError_t> synced) {
     bool ok = synced.has_value() && *synced == cudaSuccess;
     std::string err;
-    if (ok && m_.experts()->failed(err)) ok = false;
+    if (batch_prompt_ && prompt_) {
+        std::string perr;
+        if (!prompt_->end(stream_, perr)) ok = false;
+    }
+    if (ok && !batch_prompt_ && m_.experts()->failed(err)) ok = false;
     if (ok)
         for (const Seg& sg : segs_) {
             sg.s->stale_ = false;
@@ -372,6 +493,7 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
         }
     segs_.clear();
     any_head_ = false;
+    batch_prompt_ = false;
     batch_capture_ok_ = false;
     batch_vhead_ = 0;
     batch_draw_mode_ = 0;

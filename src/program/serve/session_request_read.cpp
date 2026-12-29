@@ -332,7 +332,9 @@ Flow SessionRequest::read_to(int64_t to) {
         at = to;
         return Flow::proceed;
     }
-    const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
+    const int64_t fold_max = (runtime_.admit_hold || batch_first) && fw > kWindowReadMax
+                                 ? std::min<int64_t>(std::max<int64_t>(kWindowReadMax, fw), rt_.session().prompt_fold_read_limit())
+                                 : std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
         if (batch && !req_decode_only &&

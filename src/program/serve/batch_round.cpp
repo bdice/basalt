@@ -637,17 +637,45 @@ bool Runtime::batch_round() {
         }
     }
 
-    std::vector<std::vector<size_t>> groups =
-        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
-    if (any_reading) {
-        // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
-        const int prefix_cap = slot_session(act[0]).round_rows(1);
-        if (prefix_cap < batch_cap)
-            limit_folded_groups(groups, rows, prefix_cap, [&](size_t i) {
-                const BSlot& sl = bs[(size_t) act[i]];
-                return (!sl.pend.empty() && sl.pend_limit) ||
-                       (sl.pend_check > sl.p && sl.pend_check - sl.p < (int64_t) sl.pend.size());
-            });
+    bool any_wide_read = false;
+    if (any_reading && slot_session(act[0]).prompt_fold_window() > slot_session(act[0]).max_window()) {
+        for (size_t i = 0; i < act.size(); ++i)
+            if (!bs[(size_t) act[i]].pend.empty() && rows[i] > slot_session(act[i]).max_window()) any_wide_read = true;
+    }
+    std::vector<std::vector<size_t>> groups;
+    if (any_wide_read) {
+        std::vector<size_t> rd_idx, dc_idx;
+        for (size_t i = 0; i < act.size(); ++i)
+            (!bs[(size_t) act[i]].pend.empty() ? rd_idx : dc_idx).push_back(i);
+        const int rd_cap = std::max(batch_cap, slot_session(act[0]).batch_capacity());
+        auto pack = [&](const std::vector<size_t>& idxs, int gcap) {
+            std::vector<size_t> cur;
+            int sum = 0;
+            for (const size_t i : idxs) {
+                if (!cur.empty() && (sum + rows[i] > gcap || cur.size() >= (size_t) basalt::kernels::kWindowSegsMax)) {
+                    groups.push_back(std::move(cur));
+                    cur.clear();
+                    sum = 0;
+                }
+                cur.push_back(i);
+                sum += rows[i];
+            }
+            if (!cur.empty()) groups.push_back(std::move(cur));
+        };
+        pack(rd_idx, rd_cap);
+        pack(dc_idx, batch_cap);
+    } else {
+        groups = bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+        if (any_reading) {
+            // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
+            const int prefix_cap = slot_session(act[0]).round_rows(1);
+            if (prefix_cap < batch_cap)
+                limit_folded_groups(groups, rows, prefix_cap, [&](size_t i) {
+                    const BSlot& sl = bs[(size_t) act[i]];
+                    return (!sl.pend.empty() && sl.pend_limit) ||
+                           (sl.pend_check > sl.p && sl.pend_check - sl.p < (int64_t) sl.pend.size());
+                });
+        }
     }
     std::vector<bool> adapted;
     for (const int b : act) adapted.push_back(bs[(size_t) b].active_adapter() != 0);

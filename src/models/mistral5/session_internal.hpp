@@ -225,12 +225,13 @@ public:
     bool window_cold() const override { return window_cold_ || BatchSession::window_cold(); }
     double window_capture_ms() const override { return std::max(capture_ms_, BatchSession::window_capture_ms()); }
     double off_card_expert_share() const override;
-    // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
-    int prompt_fold_window() const override { return kRows; }
-    int prompt_fold_rows() const override { return kRows; }
+    // a short prompt reads as windows of kRows rows beside other requests (or batched PromptPath on SM121)
+    int batch_capacity() const override;
+    int prompt_fold_window() const override;
+    int prompt_fold_rows() const override { return prompt_fold_window(); }
     bool prompt_fold_with_company() const override { return true; }
-    int64_t prompt_fold_read_limit() const override { return chunk_from(); }
-    bool prompt_fold_headless() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return prompt_fold_window() > kRows ? kGridRows : chunk_from(); }
+    bool prompt_fold_headless() const override { return prompt_fold_window() <= kRows; }
     void between_requests() override;
     void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
@@ -597,6 +598,7 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    bool batch_prompt_ = false;
     bool batch_capture_ok_ = false;
     int batch_vhead_ = 0;
     int batch_draw_mode_ = 0;

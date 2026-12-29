@@ -966,6 +966,19 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     return true;
 }
 
+void PromptPath::stage_batch(const int32_t* tokens, const int32_t* positions, int rows, cudaStream_t st) {
+    const int slot = stage_slot_;
+    stage_slot_ = (stage_slot_ + 1) % kStageRing;
+    cudaEventSynchronize(staged_[slot]);
+    int32_t* io = io_h_ + (size_t) slot * 2 * kMaxChunk;
+    std::copy(tokens, tokens + rows, io);
+    std::copy(positions, positions + rows, io + kMaxChunk);
+    Work& w = *w_;
+    cudaMemcpyAsync(w.io, io, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(w.io + w.R, io + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_[slot], st);
+}
+
 void PromptPath::start(cudaStream_t st) {
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
     pass_rows_ = 0;

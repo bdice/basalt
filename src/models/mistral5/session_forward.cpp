@@ -253,32 +253,65 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                    maj == 12 && min == 1;
         }();
         const int wy_slice = (tc_scr && gdp_wy_scratch_bytes(2048, s.heads) <= tc_bytes) ? 2048 : 1024;
-        if (use_wy && scan_fork_ < 0 && tc_scr && gdp_wy_scratch_bytes(wy_slice, s.heads) <= tc_bytes) {
+        const auto run_bf16_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
             const int64_t oc = s.out_cols();
-            for (int off = 0; off < rows; off += wy_slice) {
-                const int n = std::min(wy_slice, rows - off);
-                gdp_wy_prefill_bf16(p16 + (size_t) off * P, P, b.gdp.conv, cst, ab + (size_t) off * lab, lab,
-                                    b.gdp.a_log, b.gdp.dt_bias, st, n, s, w.go + (size_t) off * oc, tc_scr, stream_,
-                                    off >= s.conv - 1);
+            if (use_wy && scan_fork_ < 0 && tc_scr && gdp_wy_scratch_bytes(wy_slice, s.heads) <= tc_bytes) {
+                for (int off = 0; off < seg_rows; off += wy_slice) {
+                    const int r0 = seg_r0 + off;
+                    const int n = std::min(wy_slice, seg_rows - off);
+                    gdp_wy_prefill_bf16(p16 + (size_t) r0 * P, P, b.gdp.conv, cst_s, ab + (size_t) r0 * lab, lab,
+                                        b.gdp.a_log, b.gdp.dt_bias, st_s, n, s, w.go + (size_t) r0 * oc, tc_scr, stream_,
+                                        off >= s.conv - 1);
+                }
+                gdp_conv_commit_bf16(p16 + (size_t) seg_r0 * P, P, cst_s, seg_rows, s, stream_);
+            } else {
+                gdp_conv_prompt_bf16(p16 + (size_t) seg_r0 * P, P, b.gdp.conv, cst_s, seg_rows, s, w.conv,
+                                     ab + (size_t) seg_r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+                if (scan_fork_ >= 0 && segs_.empty()) experts_beside(w, seg_rows);
+                const bool tc_used = gdp_scan_tc_prompt_bf16(p16 + (size_t) seg_r0 * P, P, ab + (size_t) seg_r0 * lab, lab,
+                                                             st_s, st_s, seg_rows, s, w.go + (size_t) seg_r0 * oc, stream_,
+                                                             tc_scr, tc_bytes);
+                prompt_->note_gdp_tc(tc_used);
+                if (!tc_used) throw std::runtime_error("mistral5 gdp: bf16 tensor-core scan rejected");
             }
-            gdp_conv_commit_bf16(p16, P, cst, rows, s, stream_);
+        };
+        if (segs_.empty()) {
+            run_bf16_range(st, cst, 0, rows);
         } else {
-            gdp_conv_prompt_bf16(p16, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            if (scan_fork_ >= 0) experts_beside(w, rows);
-            const bool tc_used = gdp_scan_tc_prompt_bf16(p16, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_bytes);
-            prompt_->note_gdp_tc(tc_used);
-            if (!tc_used) throw std::runtime_error("mistral5 gdp: bf16 tensor-core scan rejected");
+            for (const Seg& sg : segs_)
+                run_bf16_range(sg.s->gs_ + (size_t) b.state * sf, sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc,
+                               sg.row0, sg.rows);
         }
     } else {
-        gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
-        void* tc_scr = prompt_ ? prompt_->gdp_tc_scratch() : nullptr;
-        const size_t tc_bytes = tc_scr ? prompt_->gdp_tc_bytes() : 0;
-        const bool tc_used = tc_scr && gdp_scan_tc_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_bytes);
-        if (prompt_) prompt_->note_gdp_tc(tc_used);
-        if (!tc_used) {
-            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-            gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        const auto run_f32_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
+            const int64_t oc = s.out_cols();
+            float* pr = w.proj + (size_t) seg_r0 * P;
+            float* abr = ab + (size_t) seg_r0 * lab;
+            float* gor = w.go + (size_t) seg_r0 * oc;
+            if (seg_rows < s.conv - 1) {
+                // Short batched segment (< 3 rows): use decode conv_prep + scan on this segment's state.
+                gdp_conv_prep(pr, P, b.gdp.conv, cst_s, seg_rows, s, w.conv, nullptr, abr, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+                gdp_conv_commit(pr, P, 0, cst_s, 1, seg_rows, s, stream_);
+                gdp_scan(w.conv, abr, lab, st_s, st_s, seg_rows, s, gor, stream_);
+                return;
+            }
+            gdp_conv_prompt(pr, P, b.gdp.conv, cst_s, seg_rows, s, w.conv, abr, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            if (scan_fork_ >= 0 && segs_.empty()) experts_beside(w, seg_rows);
+            void* tc_scr = prompt_ ? prompt_->gdp_tc_scratch() : nullptr;
+            const size_t tc_bytes = tc_scr ? prompt_->gdp_tc_bytes() : 0;
+            const bool tc_used = tc_scr && gdp_scan_tc_prompt(pr, P, abr, lab, st_s, st_s, seg_rows, s, gor, stream_, tc_scr, tc_bytes);
+            if (prompt_) prompt_->note_gdp_tc(tc_used);
+            if (!tc_used) {
+                gdp_gram(pr, P, abr, lab, seg_rows, s, stream_);
+                gdp_scan_prompt(pr, P, abr, lab, st_s, st_s, seg_rows, s, gor, stream_);
+            }
+        };
+        if (segs_.empty()) {
+            run_f32_range(st, cst, 0, rows);
+        } else {
+            for (const Seg& sg : segs_)
+                run_f32_range(sg.s->gs_ + (size_t) b.state * sf, sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc,
+                              sg.row0, sg.rows);
         }
     }
     const bool chunk = w.prompt_rows(rows);
@@ -535,6 +568,8 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     };
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
+    } else if (batch_prompt_) {
+        for (const Seg& sg : segs_) attend(seg_cache(sg, state), sg.row0, sg.rows, sg.keys);
     } else {
         // The graph key already includes the ordered sessions, widths and key buckets. Positions remain staged
         // device data, including each step of a batched MTP chain. Only the indexer tiles; attention stays whole.
@@ -937,7 +972,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     float* hn = window && segs_.empty() ? tap_ : w.hn;
     step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
-    if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
+    if (!segs_.empty() && !batch_prompt_) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         copy_rows_to_ptrs(w.hn, m_.batch().tap_row, rows, E, stream_);
         if (head > 0) {
             if (vhead && m_.vproxy() && m_.vhead_scratch() && bk::mx_vhead_supported(E, (int) m_.head().rows, rows)) {
