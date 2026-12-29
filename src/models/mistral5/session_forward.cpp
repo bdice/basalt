@@ -242,13 +242,33 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         }
     } else if (bf16_proj) {
         auto* p16 = reinterpret_cast<uint16_t*>(w.proj);
-        gdp_conv_prompt_bf16(p16, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        if (scan_fork_ >= 0) experts_beside(w, rows);
         void* tc_scr = prompt_->gdp_tc_scratch();
         const size_t tc_bytes = prompt_->gdp_tc_bytes();
-        const bool tc_used = gdp_scan_tc_prompt_bf16(p16, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_bytes);
-        prompt_->note_gdp_tc(tc_used);
-        if (!tc_used) throw std::runtime_error("mistral5 gdp: bf16 tensor-core scan rejected");
+        static const bool use_wy = [] {
+            if (const char* e = std::getenv("MISTRAL5_GDP_WY")) return e[0] != '0';
+            int d = 0, maj = 0, min = 0;
+            return cudaGetDevice(&d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                   maj == 12 && min == 1;
+        }();
+        constexpr int kWySlice = 1024;
+        if (use_wy && scan_fork_ < 0 && tc_scr && gdp_wy_scratch_bytes(kWySlice, s.heads) <= tc_bytes) {
+            const int64_t oc = s.out_cols();
+            for (int off = 0; off < rows; off += kWySlice) {
+                const int n = std::min(kWySlice, rows - off);
+                gdp_wy_prefill_bf16(p16 + (size_t) off * P, P, b.gdp.conv, cst, ab + (size_t) off * lab, lab,
+                                    b.gdp.a_log, b.gdp.dt_bias, st, n, s, w.go + (size_t) off * oc, tc_scr, stream_,
+                                    off >= s.conv - 1);
+            }
+            gdp_conv_commit_bf16(p16, P, cst, rows, s, stream_);
+        } else {
+            gdp_conv_prompt_bf16(p16, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            if (scan_fork_ >= 0) experts_beside(w, rows);
+            const bool tc_used = gdp_scan_tc_prompt_bf16(p16, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_bytes);
+            prompt_->note_gdp_tc(tc_used);
+            if (!tc_used) throw std::runtime_error("mistral5 gdp: bf16 tensor-core scan rejected");
+        }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
