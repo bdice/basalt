@@ -182,7 +182,7 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
-void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
+bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool allow_bf16_upd) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
@@ -213,6 +213,23 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
                              (int64_t) b.state * (int64_t) sf};
             const int nseg = (int) segs_.size();
+            static const bool batch_mega_on = [] {
+                if (const char* e = std::getenv("MISTRAL5_BATCH_GDP_MEGA")) return e[0] != '0';
+                int d = 0, maj = 0, min = 0;
+                return cudaGetDevice(&d) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                       maj == 12 && min == 1;
+            }();
+            if (batch_mega_on && rows == nseg && s.n == 3 && s.conv == 4 && !touched(w, At::Out)) {
+                // Force non-PDL barrier so gdp.in finishes before gdp_decode_mega_segs reads w.proj and overwrites w.xq.
+                if (bk::pdl_state().on) bk::pdl_state().plain = 1;
+                gdp_decode_mega_segs(w.proj, P, b.gdp.conv, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, b.gdp.norm,
+                                     g_.rms_eps, s, nullptr, w.xq, m_.batch().gseg, nseg, off, stream_);
+                mx8(w, b.gdp.out, nullptr, rows, w.upd);
+                adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
+                return false;
+            }
             gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
                                stream_, m_.batch().seg_of);
             gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
@@ -256,6 +273,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         cudaStreamWaitEvent(stream_, join_ev_, 0);
         join_pending_ = false;
     }
+    if (allow_bf16_upd && bf16_proj && !touched(w, At::Out) && !touched(w, At::OutAfter) &&
+        prompt_->mx8_planes_bf16(b.gdp.out, prompt_->input_planes(), rows, reinterpret_cast<uint16_t*>(w.upd), stream_)) {
+        return true;
+    }
     if (bf16_proj && !touched(w, At::Out)) {
         prompt_->mx8_planes(b.gdp.out, prompt_->input_planes(), rows, w.upd, stream_, reinterpret_cast<uint16_t*>(w.go));
     } else {
@@ -263,6 +284,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     }
     adapt(w, {{At::Out, w.upd}}, E, w.go, rows, w.ad_z);
     adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
+    return false;
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -711,7 +733,7 @@ void Session::adapted_mlp(Work& w, const Mx8& up, const Mx8& down, int rows) {
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
-                   int64_t prompt_end, const std::function<void(size_t)>& progress) {
+                   int64_t prompt_end, const std::function<void(size_t)>& progress, bool bf16_streams) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -720,15 +742,24 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !w.prompt_rows(rows);
     struct Write {
-        const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
+        const void* u = nullptr;
+        const float *u2 = nullptr, *write = nullptr, *retain = nullptr;
+        bool u_bf16 = false;
     } pend;
     const auto step = [&](StreamRead a, StreamRead b, int n) {
         const StreamRead rd[2] = {a, b};
-        stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
+        if (bf16_streams) {
+            stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), pend.u, pend.u_bf16, pend.u2, pend.write,
+                             pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
+        } else {
+            stream_step(w.streams, static_cast<const float*>(pend.u), pend.u2, pend.write, pend.retain, g_.max_forget,
+                        rd, n, eps, rows, E, stream_);
+        }
         pend = {};
     };
     // Both dense and shared MLPs consume the read in its product's activation format.
-    const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down, auto&& mid) {
+    const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down, auto&& mid) -> bool {
+        bool upd_bf16 = false;
         if (xq) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             window_mlp(w, up, down, rows, true);
@@ -739,9 +770,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             mid();
-            prompt_->mlp(up, down, rows, w.upd, stream_);
+            if (bf16_streams && !touched(w, At::DownAfter) &&
+                prompt_->mlp_bf16(up, down, rows, reinterpret_cast<uint16_t*>(w.upd), stream_)) {
+                upd_bf16 = true;
+            } else {
+                prompt_->mlp(up, down, rows, w.upd, stream_);
+            }
         }
-        adapt(w, {{At::DownAfter, w.upd}}, E, w.upd, rows, w.ad_z);
+        if (!upd_bf16) adapt(w, {{At::DownAfter, w.upd}}, E, w.upd, rows, w.ad_z);
+        return upd_bf16;
     };
     const auto& blocks = m_.blocks();
     // The residual after a layer whose adapters steer it: the pending write goes in first.
@@ -761,8 +798,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const BlockWeights& b = blocks[bi];
         if (m_.adapters()) layer_ = b.b.mixer;
         if (b.b.kind == Kind::Mlp) {
-            ffn(b, b.up, b.down, [] {});
-            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            const bool u_bf16 = ffn(b, b.up, b.down, [] {});
+            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain, u_bf16};
             steer(bi);
             continue;
         }
@@ -827,15 +864,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         } else {
             step(attn, {}, 1);
         }
-        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
+        bool mixer_bf16 = false;
+        if (b.b.kind == Kind::Gdp) mixer_bf16 = gdp(w, b, rows, window, xq != nullptr, bf16_streams);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end);
-        pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
+        pend = {w.upd, nullptr, b.attn.write, b.attn.retain, mixer_bf16};
         if (b.moe.layer < 0) {
             steer(bi);
             continue;
         }
         // In the prompt path, moe_finish uses act_ (w.upd), which is dead after the ffn step consumes the mixer update.
-        ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
+        const bool ffn_bf16 = ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
             if (scan_beside) finish();
         });
         if (fork) {
@@ -843,7 +881,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
         }
-        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain, ffn_bf16};
         steer(bi);
     }
     if (join_pending_) {

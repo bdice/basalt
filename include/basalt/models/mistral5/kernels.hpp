@@ -34,10 +34,12 @@ constexpr int kGdpMaxN = 4;          ///< its Householder steps a token at most
 
 /// streams[r][s] = bf16 table[tokens[r]] widened, for every stream s (the table may be mapped host memory).
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream);
-/// out[r] = bf16 table[tokens[r]] widened.
+void embed_streams_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, uint16_t* streams, void* stream);
+/// One copy per row (no stream dimension): out [rows][width] = table[tokens[r]].
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
-/// streams[r][s] = x[r] for every stream s.
+/// Copy each row of `x` [rows][width] into all kStreams residual streams: streams [rows][kStreams][width].
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
+void replicate_streams_bf16(const float* x, int rows, int width, uint16_t* streams, void* stream);
 /// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`
 /// its q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of out).
 struct StreamRead {
@@ -54,6 +56,9 @@ struct StreamRead {
 /// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+void stream_step_bf16(uint16_t* streams, const void* update, bool update_bf16, const float* update2, const float* write,
+                      const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
+                      int width, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 

@@ -487,6 +487,51 @@ unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) /
 
 }  // namespace
 
+namespace {
+__global__ void __launch_bounds__(256) embed_streams_bf16_kernel(const uint16_t* __restrict__ table,
+                                                                 const int32_t* __restrict__ tokens, int width,
+                                                                 uint16_t* __restrict__ streams) {
+    const int r = blockIdx.x;
+    const uint16_t* src = table + (size_t) tokens[r] * width;
+    uint16_t* dst = streams + (size_t) r * kStreams * width;
+    const int w4 = width >> 2;
+    const uint2* s4 = reinterpret_cast<const uint2*>(src);
+    for (int i = threadIdx.x; i < w4; i += blockDim.x) {
+        const uint2 v = s4[i];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) reinterpret_cast<uint2*>(dst + (size_t) s * width)[i] = v;
+    }
+}
+
+__global__ void __launch_bounds__(256) replicate_streams_bf16_kernel(const float* __restrict__ x, int width,
+                                                                     uint16_t* __restrict__ streams) {
+    const int r = blockIdx.x;
+    const float4* s4 = reinterpret_cast<const float4*>(x + (size_t) r * width);
+    uint16_t* dst = streams + (size_t) r * kStreams * width;
+    const int w4 = width >> 2;
+    for (int i = threadIdx.x; i < w4; i += blockDim.x) {
+        const float4 f = s4[i];
+        const __nv_bfloat162 h0 = __floats2bfloat162_rn(f.x, f.y);
+        const __nv_bfloat162 h1 = __floats2bfloat162_rn(f.z, f.w);
+        const uint2 v = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) reinterpret_cast<uint2*>(dst + (size_t) s * width)[i] = v;
+    }
+}
+}  // namespace
+
+void embed_streams_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, uint16_t* streams, void* stream) {
+    if (rows <= 0) return;
+    embed_streams_bf16_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(table, tokens, width, streams);
+    check("embed_streams_bf16");
+}
+
+void replicate_streams_bf16(const float* x, int rows, int width, uint16_t* streams, void* stream) {
+    if (rows <= 0) return;
+    replicate_streams_bf16_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(x, width, streams);
+    check("replicate_streams_bf16");
+}
+
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream) {
     if (rows <= 0) return;
     embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, kStreams, streams);

@@ -103,6 +103,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (grouped) return text_stream(s) ? text->tokens : nullptr;
         return tokens ? tokens + (size_t) s * R : nullptr;
     };
+    bool bf16_streams = m_.prefill_lt() && E == 3072 && !m_.adapters();
+    for (int s = 0; s < S && bf16_streams; ++s)
+        if (n_of(s) < 128) bf16_streams = false;
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
@@ -112,9 +115,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             if (source) {
                 if (cudaMemcpyAsync(w.hn, source, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
                     throw std::runtime_error("cannot copy the picture's rows");
-                replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
+                if (bf16_streams) replicate_streams_bf16(w.hn, n_of(s), E, reinterpret_cast<uint16_t*>(w.streams), stream_);
+                else replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
-                embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                if (bf16_streams) embed_streams_bf16(m_.embedding(), w.io, n_of(s), E, reinterpret_cast<uint16_t*>(w.streams), stream_);
+                else embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
             }
         }
         prompt_->start(stream_);
@@ -137,7 +142,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (!grouped) prompt_->set_kv_pass(pos0 + rows);
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
-            body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
+            body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress, bf16_streams);
         }
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
@@ -157,7 +162,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 prompt_->hold(s + 1 < S);
                 if (grouped) prompt_->set_kv_pass(at(s) + n_of(s));
                 prompt_->set_kv_chunk(at(s) + n_of(s));
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s));
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s), {}, bf16_streams);
             }
         }
         prompt_->hold(false);
@@ -173,7 +178,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             const int32_t* tk = tokens_of(s);
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
-                stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+                if (bf16_streams)
+                    stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), nullptr, false, nullptr, nullptr, nullptr,
+                                     g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+                else
+                    stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
             if (lp_targets && lp_out && !score_prompt_logprobs(w, w.hn, lp_targets + (size_t) s * R, n, lp_out + (size_t) s * R, err))
                 return false;

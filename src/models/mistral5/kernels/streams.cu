@@ -280,7 +280,20 @@ __device__ __forceinline__ void put_block_v4(float4 y, void* planes, int r, int 
 // mirrors original XOR 16,8,4 via XOR 4,2,1 and XOR 2,1 via (x+z)+(y+w), then sums lanes 0,8,16,24 in order.
 // Bit-exact against step_kernel / step_rows_kernel while using float4/uint2/uint32_t coalesced memory ops, hoisted
 // gate sigmoids, and a single CTA barrier for the norm reduction.
-template <int Per, bool MX>
+__device__ __forceinline__ float4 load_bf16x4(const uint16_t* p, int iv) {
+    const uint2 v = reinterpret_cast<const uint2*>(p)[iv];
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+__device__ __forceinline__ void store_bf16x4(uint16_t* p, int iv, float4 f) {
+    const __nv_bfloat162 h0 = __floats2bfloat162_rn(f.x, f.y);
+    const __nv_bfloat162 h1 = __floats2bfloat162_rn(f.z, f.w);
+    reinterpret_cast<uint2*>(p)[iv] =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
+template <int Per, bool MX, bool BF16Streams = false, bool BF16Upd = false>
 __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArgs a) {
     constexpr int W = kSplit * 128 * Per;
     constexpr int kSliceVecs = 32 * Per;
@@ -302,6 +315,7 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
     const int r = blockIdx.x, sl = tid >> 5, lane = tid & 31;
     const int base_v = sl * kSliceVecs;
     float* x = a.streams + (size_t) r * kStreams * W;
+    uint16_t* x16 = reinterpret_cast<uint16_t*>(a.streams) + (size_t) r * kStreams * W;
     float4 o[MX ? 1 : 2][Per];
     float4 ss = make_float4(0.f, 0.f, 0.f, 0.f);
     const bool has_w = a.write != nullptr;
@@ -313,7 +327,8 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
         const int iv = base_v + k * 32 + lane;
         float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
         if (has_w) {
-            u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[iv];
+            if constexpr (BF16Upd) u = load_bf16x4(reinterpret_cast<const uint16_t*>(a.update) + (size_t) r * W, iv);
+            else u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[iv];
             if (has_u2) {
                 const float4 u2 = reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[iv];
                 u.x += u2.x;
@@ -326,15 +341,17 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
         float4 t1 = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-            float4* xp = reinterpret_cast<float4*>(x + (size_t) s * W) + iv;
-            float4 xs = *xp;
+            float4 xs;
+            if constexpr (BF16Streams) xs = load_bf16x4(x16 + (size_t) s * W, iv);
+            else xs = reinterpret_cast<const float4*>(x + (size_t) s * W)[iv];
             if (has_w) {
                 const float rs = s_ret[s], ws = s_wr[s];
                 xs.x = xs.x * rs + u.x * ws;
                 xs.y = xs.y * rs + u.y * ws;
                 xs.z = xs.z * rs + u.z * ws;
                 xs.w = xs.w * rs + u.w * ws;
-                *xp = xs;
+                if constexpr (BF16Streams) store_bf16x4(x16 + (size_t) s * W, iv, xs);
+                else reinterpret_cast<float4*>(x + (size_t) s * W)[iv] = xs;
             }
             if (r0_live) {
                 const float f0 = s_f[0][s];
@@ -541,6 +558,29 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         basalt::throw_runtime("mistral5 stream_step: %s", cudaGetErrorString(e));
+}
+
+void stream_step_bf16(uint16_t* streams, const void* update, bool update_bf16, const float* update2, const float* write,
+                      const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
+                      int width, void* stream) {
+    if (rows <= 0) return;
+    if (width != 3072 || n_reads < 0 || n_reads > 2 || (write && !update))
+        basalt::throw_runtime("mistral5 stream_step_bf16: invalid args");
+    StepArgs a{reinterpret_cast<float*>(streams), static_cast<const float*>(update), update2, write, retain, max_forget,
+               eps, width, n_reads, {}};
+    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
+    const bool mx_only = n_reads == 1 && reads[0].out_mx && !reads[0].out_bf16 && !reads[0].out_bf16_lo && !reads[0].out &&
+                         !reads[0].out_q;
+    const auto st = (cudaStream_t) stream;
+    if (mx_only) {
+        if (update_bf16) bk::launch_pdl(step_rows_v4_kernel<3, true, true, true>, dim3((unsigned) rows), dim3(kSplit * 32), 0, st, a);
+        else bk::launch_pdl(step_rows_v4_kernel<3, true, true, false>, dim3((unsigned) rows), dim3(kSplit * 32), 0, st, a);
+    } else {
+        if (update_bf16) bk::launch_pdl(step_rows_v4_kernel<3, false, true, true>, dim3((unsigned) rows), dim3(kSplit * 32), 0, st, a);
+        else bk::launch_pdl(step_rows_v4_kernel<3, false, true, false>, dim3((unsigned) rows), dim3(kSplit * 32), 0, st, a);
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        basalt::throw_runtime("mistral5 stream_step_bf16: %s", cudaGetErrorString(e));
 }
 
 namespace {

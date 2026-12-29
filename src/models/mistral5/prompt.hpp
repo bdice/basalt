@@ -149,12 +149,14 @@ public:
     bool bf16_proj_ready(const GdpWeights& g, int rows) const;
     void gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int rows, uint16_t* proj, float* ab, int64_t ld, cudaStream_t st);
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st, uint16_t* bf16_tmp = nullptr);
+    bool mx8_planes_bf16(const Mx8& m, const void* planes, int rows, uint16_t* y_bf16, cudaStream_t st);
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return out_act_; }
     void* hidden_planes() { return eb_.xq_h; }   ///< an MLP's or the experts' hidden rows; free before the up product
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
+    bool mlp_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y_bf16, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
     /// The router and the latent projection of the rows' normed inputs split into BF16 hi + lo planes (`x_hi`, `x_lo`

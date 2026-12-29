@@ -209,6 +209,37 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
     mx::run(p, st);
 }
 
+bool PromptPath::mx8_planes_bf16(const Mx8& m, const void* planes, int rows, uint16_t* y_bf16, cudaStream_t st) {
+    if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !lt_sc_ || rows < 128 || m.K % 128 != 0 || m.rows % 128 != 0)
+        return false;
+    const size_t asc_off = ((size_t) rows * (size_t) m.K + 15) & ~(size_t) 15;
+    swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (m.K >> 5), st);
+    const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
+    lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, planes, lt_sc_, (int) m.rows, rows, (int) m.K, 1.0f, y_bf16, true, st);
+    return true;
+}
+
+bool PromptPath::mlp_bf16(const Mx8& up, const Mx8& down, int rows, uint16_t* y_bf16, cudaStream_t st) {
+    if (!m_.prefill_lt() || !lt_ || !up.mx8_lt || !down.mx8_lt || !lt_sc_ || rows < 128 ||
+        up.K % 128 != 0 || up.rows % 128 != 0 || down.K != up.rows || down.rows % 128 != 0)
+        return false;
+    const void* planes = input_planes();
+    const size_t asc_off = ((size_t) rows * (size_t) up.K + 15) & ~(size_t) 15;
+    swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (up.K >> 5), st);
+    const size_t u_wsc = ((size_t) up.rows * (size_t) up.K + 15) & ~(size_t) 15;
+    auto* base = reinterpret_cast<uint8_t*>(w_->proj);
+    auto* h_bf16 = reinterpret_cast<uint16_t*>(base);
+    const size_t h_bf16_b = (((size_t) rows * (size_t) up.rows * 2u) + 255u) & ~(size_t) 255u;
+    uint8_t* hc = base + h_bf16_b;
+    const size_t hc_b = (((size_t) rows * (size_t) up.rows) + 15u) & ~(size_t) 15u;
+    uint8_t* hs = hc + hc_b;
+    lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, planes, lt_sc_, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
+    relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
+    const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
+    lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y_bf16, true, st);
+    return true;
+}
+
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
     if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt && lt_sc_ &&
         rows >= 128 && up.K % 128 == 0 && up.rows % 128 == 0 && down.K == up.rows && down.rows % 128 == 0) {
