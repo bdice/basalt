@@ -305,7 +305,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     // picture's rows are passes of their own)
     const int64_t whole = r.n_tokens - lead + (gridded && !r.others ? r.next_n : 0);
     // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
-    const int last = (int) (whole % PromptPath::kMaxChunk);
+    const int last = (int) (whole % PromptPath::max_chunk());
     const int rides = whole > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0;
     const int64_t in_chunks = last <= chunk_from() ? whole - last : whole;   // a shorter last piece runs in windows
     for (int t0 = 0; t0 < r.n_tokens;) {

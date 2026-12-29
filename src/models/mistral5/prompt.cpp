@@ -72,7 +72,22 @@ struct CudaPeerPingOps {
 
 }  // namespace
 
-static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
+static_assert(PromptPath::kMaxChunk >= kGridRows && PromptPath::kMaxChunk % kGridRows == 0,
+              "kMaxChunk must be a multiple of kGridRows");
+
+int PromptPath::max_chunk() {
+    static const int cap = [] {
+        if (const char* e = std::getenv("MISTRAL5_CHUNK_32K")) return e[0] != '0' ? PromptPath::kMaxChunk : kGridRows;
+        int d = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            maj == 12 && min == 1)
+            return PromptPath::kMaxChunk;
+        return kGridRows;
+    }();
+    return cap;
+}
 
 PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
@@ -328,7 +343,7 @@ void PromptPath::free_all() {
     own_scan_bufs_ = false;
 }
 
-int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? kMaxChunk : room_rows_; }
+int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? max_chunk() : room_rows_; }
 
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
@@ -353,7 +368,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     last_peer_ping_ = std::chrono::steady_clock::now();
     rows = std::max(rows, expect_);
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+    if (!began_) fit_ = max_chunk();   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
     if (began_ && !aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
@@ -405,7 +420,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (!restore_tier(st, err, boundary_)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
-        room_rows_ = kMaxChunk;
+        room_rows_ = max_chunk();
         return true;
     };
     const auto most_off = [&] {
@@ -428,7 +443,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
-    routed_ = most > 0 && rows <= rows_ && routed_pays(rows);
+    routed_ = most > 0 && rows <= kRoutedRows && rows <= rows_ && routed_pays(rows);
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
@@ -677,7 +692,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
     }
     uint64_t untouched = 0;
-    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
+    const char* sfe = std::getenv("MISTRAL5_SCAN_FORK");
+    const bool allow_scan_fork = sfe ? (sfe[0] != '0') : !(m_.prefill_lt() && m_.experts()->all_on_card());
+    if (allow_scan_fork && !alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
     if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
     int reused = 0, ready = 0, files = 0;
     ram_.assign((size_t) NL, {});

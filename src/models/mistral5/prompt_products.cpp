@@ -44,6 +44,14 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
+bool PromptPath::mx8_bf16(const Mx8& m, const float* x, int rows, uint16_t* y_bf16, cudaStream_t st) {
+    if (!m_.prefill_lt() || !lt_ || !m.mx8_lt || !lt_sc_ || rows < 128 || m.K % 128 != 0 || m.rows % 128 != 0)
+        return false;
+    void* planes = out_act_;
+    if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
+    return mx8_planes_bf16(m, planes, rows, y_bf16, st);
+}
+
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes) {
     if (!planes) planes = y == w_->upd ? out_act_ : act_;
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);

@@ -68,8 +68,9 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 class PromptPath {
 public:
-    static constexpr int kMaxChunk = 16384;
-    static_assert(kMaxChunk == kRoutedRows, "a routed read's host room is sized for a whole chunk");
+    static constexpr int kMaxChunk = 32768;
+    static_assert(kMaxChunk >= kRoutedRows && kMaxChunk % kRoutedRows == 0, "kMaxChunk must be a multiple of kRoutedRows");
+    static int max_chunk();
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
@@ -144,6 +145,7 @@ public:
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes(); `planes`: where x is
     /// rounded to, in place of the path's own choice.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes = nullptr);
+    bool mx8_bf16(const Mx8& m, const float* x, int rows, uint16_t* y_bf16, cudaStream_t st);
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
     bool bf16_proj_ready(const GdpWeights& g, int rows) const;

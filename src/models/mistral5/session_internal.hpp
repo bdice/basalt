@@ -406,8 +406,8 @@ private:
               int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {}, bool bf16_streams = false);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     bool gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool allow_bf16_upd = false);
-    void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out, bool xq = false, int state = -1, int64_t prompt_end = 0);
+    bool sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
+              float* out, bool xq = false, int state = -1, int64_t prompt_end = 0, bool allow_bf16_upd = false);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
