@@ -53,17 +53,23 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
                            cudaStream_t st) {
     // The decay records can reuse the MXFP8 planes once the input projection has read them.
-    if (m_.prefill_lt() && lt_ && g.in.nv4 && act_ && rows >= 128 && g.in.K % 128 == 0 && g.in.rows % 128 == 0) {
-        auto* nv_codes = reinterpret_cast<uint8_t*>(act_);
-        const size_t asc_off = ((size_t) rows * (size_t) (g.in.K >> 1) + 15) & ~(size_t) 15;
-        uint8_t* nv_scales = nv_codes + asc_off;
-        quantize_bf16_to_nvfp4_lt(xa, rows, (int) g.in.K, nv_codes, nv_scales, st);
-        const size_t wsc_off = ((size_t) g.in.rows * (size_t) (g.in.K >> 1) + 15) & ~(size_t) 15;
-        lt_gemm(true, g.in.nv4, g.in.nv4 + wsc_off, nv_codes, nv_scales, (int) g.in.rows, rows, (int) g.in.K,
-                1.0f / 512.0f, proj, false, st);
-    } else {
-        mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
-    }
+    mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
+    gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
+}
+
+bool PromptPath::bf16_proj_ready(const GdpWeights& g, int rows) const {
+    return m_.prefill_lt() && lt_ && g.in.mx8_lt && lt_sc_ && rows >= 128 &&
+           g.in.K % 128 == 0 && g.in.rows % 128 == 0 && gdp_tc_scr_ != nullptr;
+}
+
+void PromptPath::gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int rows, uint16_t* proj, float* ab, int64_t ld,
+                                cudaStream_t st) {
+    const void* planes = xa + (size_t) rows * g.in.K;
+    const size_t asc_off = ((size_t) rows * (size_t) g.in.K + 15) & ~(size_t) 15;
+    swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (g.in.K >> 5), st);
+    const size_t wsc_off = ((size_t) g.in.rows * (size_t) g.in.K + 15) & ~(size_t) 15;
+    lt_gemm(false, g.in.mx8_lt, g.in.mx8_lt + wsc_off, planes, lt_sc_, (int) g.in.rows, rows, (int) g.in.K,
+            1.0f, proj, true, st);
     gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
 }
 
@@ -171,13 +177,18 @@ void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, co
         throw std::runtime_error("mistral5 prompt lt_gemm: matmul failed (" + std::to_string((int) ms) + ")");
 }
 
-void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st) {
-    if (m_.prefill_lt() && lt_ && m.mx8_lt && lt_sc_ && !m.paired && rows >= 128 &&
+void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st, uint16_t* bf16_tmp) {
+    if (m_.prefill_lt() && lt_ && m.mx8_lt && lt_sc_ && rows >= 128 &&
         m.K % 128 == 0 && m.rows % 128 == 0) {
         const size_t asc_off = ((size_t) rows * (size_t) m.K + 15) & ~(size_t) 15;
         swizzle_ue8m0_128x4(static_cast<const uint8_t*>(planes) + asc_off, lt_sc_, rows, (int) (m.K >> 5), st);
         const size_t wsc_off = ((size_t) m.rows * (size_t) m.K + 15) & ~(size_t) 15;
-        lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, planes, lt_sc_, (int) m.rows, rows, (int) m.K, 1.0f, y, false, st);
+        if (bf16_tmp) {
+            lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, planes, lt_sc_, (int) m.rows, rows, (int) m.K, 1.0f, bf16_tmp, true, st);
+            bf16_to_f32(bf16_tmp, y, (int64_t) rows * m.rows, st);
+        } else {
+            lt_gemm(false, m.mx8_lt, m.mx8_lt + wsc_off, planes, lt_sc_, (int) m.rows, rows, (int) m.K, 1.0f, y, false, st);
+        }
         return;
     }
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
@@ -199,7 +210,7 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
-    if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt && lt_sc_ && !up.paired && !down.paired &&
+    if (m_.prefill_lt() && lt_ && up.mx8_lt && down.mx8_lt && lt_sc_ &&
         rows >= 128 && up.K % 128 == 0 && up.rows % 128 == 0 && down.K == up.rows && down.rows % 128 == 0) {
         // Place h_bf16 and MXFP8 H (codes + 128x4 scales) side by side inside w_->proj (45 KiB/row > 37.3 KiB/row).
         const void* planes = input_planes();
@@ -215,7 +226,8 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
         lt_gemm(false, up.mx8_lt, up.mx8_lt + u_wsc, planes, lt_sc_, (int) up.rows, rows, (int) up.K, 1.0f, h_bf16, true, st);
         relu2_bf16_to_mxfp8_lt(h_bf16, rows, (int) up.rows, m_.geo().clamp, hc, hs, st);
         const size_t d_wsc = ((size_t) down.rows * (size_t) down.K + 15) & ~(size_t) 15;
-        lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, y, false, st);
+        lt_gemm(false, down.mx8_lt, down.mx8_lt + d_wsc, hc, hs, (int) down.rows, rows, (int) down.K, 1.0f, h_bf16, true, st);
+        bf16_to_f32(h_bf16, y, (int64_t) rows * down.rows, st);
         return;
     }
     if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {

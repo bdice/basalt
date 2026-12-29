@@ -297,13 +297,25 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __res
 
 // Before the projection is overwritten, save each tile's incoming taps and advance the layer's state.
 // Only tile zero reads or writes state. Every other tile reads the ends of the preceding projection rows.
-__global__ void gdp_history_kernel(const float* __restrict__ proj, int64_t ld, float* __restrict__ state,
+template <typename ProjT>
+__device__ __forceinline__ float proj_load_f32(const ProjT* p) {
+    if constexpr (std::is_same_v<ProjT, uint16_t>) return __bfloat162float(__ushort_as_bfloat16(*p));
+    else return *p;
+}
+template <typename ProjT>
+__device__ __forceinline__ void proj_store_f32(ProjT* p, float v) {
+    if constexpr (std::is_same_v<ProjT, uint16_t>) *p = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+    else *p = v;
+}
+
+template <typename ProjT = float>
+__global__ void gdp_history_kernel(const ProjT* __restrict__ proj, int64_t ld, float* __restrict__ state,
                                    float* __restrict__ history, int cols, int n, int rows) {
     bk::pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * cols) return;
     const int tile = blockIdx.y, r = (tile ? tile * GdpShape::kConvRows : rows) - n + i / cols;
-    const float x = proj[(size_t) r * ld + i % cols];
+    const float x = proj_load_f32(proj + (size_t) r * ld + i % cols);
     if (tile == 0) {
         history[i] = state[i];
         state[i] = x;
@@ -368,7 +380,8 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(float* __rest
     }
 }
 
-__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __restrict__ proj, int64_t ld,
+template <typename ProjT = float>
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(ProjT* __restrict__ proj, int64_t ld,
                                                                     const float* __restrict__ w,
                                                                     const float* __restrict__ history, int cols,
                                                                     float* __restrict__ ab, int64_t ld_ab,
@@ -406,12 +419,12 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __res
     }
     const bool norm = vec < heads * (1 + n);
     for (int r = r0; r < r1; ++r) {
-        float* pr = proj + (size_t) r * ld;
+        ProjT* pr = proj + (size_t) r * ld;
         float y[4];
         float ss = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float cur = pr[c0 + 32 * i];
+            const float cur = proj_load_f32(pr + c0 + 32 * i);
             float acc = 0.f;
             acc += wt[i].x * xs[i][0];
             acc += wt[i].y * xs[i][1];
@@ -431,14 +444,14 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __res
             for (int i = 0; i < 4; ++i) y[i] *= inv_s;
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) pr[c0 + 32 * i] = y[i];
+        for (int i = 0; i < 4; ++i) proj_store_f32(pr + c0 + 32 * i, y[i]);
     }
 }
 
 #include "gdp_scan.cuh"
 // A warp per (row, head): kGdpV values, 2 a lane.
-template <bool MX>
-__global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
+template <bool MX, typename GateT = float>
+__global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const GateT* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
                                      void* __restrict__ codes) {
     const int lane = threadIdx.x & 31;
@@ -451,11 +464,11 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
     if constexpr (!MX) bk::pdl_launch_dependents();   // a window's output projection may launch while the norm runs
     if (h >= heads) return;
     const float* xr = x + ((size_t) r * heads + h) * kGdpV;
-    const float* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
+    const GateT* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
     float t[2], ss = 0.f;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const float g = gr[lane + 32 * i];
+        const float g = proj_load_f32(gr + lane + 32 * i);
         t[i] = xr[lane + 32 * i] * (g / (1.0f + expf(-g)));
         ss += t[i] * t[i];
     }
@@ -598,7 +611,7 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
     if (n < 1 || n > 8 || rows < n || ld < cols) basalt::throw_runtime("mistral5 gdp_conv_prompt: taps, rows or stride");
     const auto st = (cudaStream_t) stream;
     const unsigned tiles = (unsigned) s.tiles(rows);
-    bk::launch_pdl(gdp_history_kernel, dim3((unsigned) ((cols * n + 255) / 256), tiles), dim3(256), 0, st,
+    bk::launch_pdl(gdp_history_kernel<float>, dim3((unsigned) ((cols * n + 255) / 256), tiles), dim3(256), 0, st,
                    proj, ld, state, history, cols, n, rows);
     const dim3 grid((unsigned) (cols / kGdpK + 1), tiles);
     const auto go = [&](auto kernel) {
@@ -610,7 +623,7 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
     case 4:
         if ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) {
             const dim3 grid4((unsigned) (((cols / kGdpK) + 3) / 4 + 1), tiles);
-            bk::launch_pdl(gdp_conv_prep_rows4_kernel, grid4, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab,
+            bk::launch_pdl(gdp_conv_prep_rows4_kernel<float>, grid4, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab,
                            a_log, dt_bias, s.heads, s.n, rows);
         } else {
             go(gdp_conv_prep_rows_kernel<4>);
@@ -740,6 +753,50 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
     if (wide) go.template operator()<8>();
     else go.template operator()<4>();
     check("gdp_scan_prompt");
+}
+
+void gdp_conv_prompt_bf16(uint16_t* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
+                          float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                          void* stream) {
+    const int cols = s.conv_cols(), n = s.conv - 1;
+    if (s.conv != 4 || rows < n || ld < cols)
+        basalt::throw_runtime("mistral5 gdp_conv_prompt_bf16: requires conv=4");
+    const auto st = (cudaStream_t) stream;
+    const unsigned tiles = (unsigned) s.tiles(rows);
+    bk::launch_pdl(gdp_history_kernel<uint16_t>, dim3((unsigned) ((cols * n + 255) / 256), tiles), dim3(256), 0, st,
+                   proj, ld, state, history, cols, n, rows);
+    const unsigned vec_blocks = (unsigned) (((cols / kGdpK) + 3) >> 2);
+    bk::launch_pdl(gdp_conv_prep_rows4_kernel<uint16_t>, dim3(vec_blocks + 1, tiles), dim3(kGdpK), 0, st,
+                   proj, ld, w, history, cols, ab, ld_ab, a_log, dt_bias, s.heads, s.n, rows);
+    check("gdp_conv_prompt_bf16");
+}
+
+void gdp_gate_norm_bf16_gate(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows,
+                             const GdpShape& s, float* y, void* codes, GdpCodes format, void* stream) {
+    if (rows <= 0) return;
+    const auto kernel = format == GdpCodes::MXFP8 ? gdp_gate_norm_kernel<true, uint16_t> : gdp_gate_norm_kernel<false, uint16_t>;
+    bk::launch_pdl(kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+                   (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, codes);
+    check("gdp_gate_norm_bf16_gate");
+}
+
+namespace {
+__global__ void bf16_to_f32_vec4_kernel(const uint2* __restrict__ src, float4* __restrict__ dst, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint2 v = src[i];
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    dst[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+}  // namespace
+
+void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int64_t n4 = n >> 2;
+    bf16_to_f32_vec4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const uint2*>(src), reinterpret_cast<float4*>(dst), n4);
+    check("bf16_to_f32");
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,

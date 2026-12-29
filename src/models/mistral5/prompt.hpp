@@ -146,6 +146,9 @@ public:
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes = nullptr);
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
+    bool bf16_proj_ready(const GdpWeights& g, int rows) const;
+    void gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int rows, uint16_t* proj, float* ab, int64_t ld, cudaStream_t st);
+    void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st, uint16_t* bf16_tmp = nullptr);
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return out_act_; }
     void* hidden_planes() { return eb_.xq_h; }   ///< an MLP's or the experts' hidden rows; free before the up product
@@ -211,7 +214,6 @@ private:
     static constexpr uint64_t kBlasWorkspace = 32ull << 20;
     bool alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void log_gdp_tc_summary();
-    void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);

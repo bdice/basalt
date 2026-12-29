@@ -140,9 +140,9 @@ struct StageASmem {
     float g_end;                               // 4 B
 };                                             // Total: ~25.5 KiB (3 CTAs/SM!)
 
-template <bool DirectAb>
+template <bool DirectAb, typename ConvT = float>
 __global__ void __launch_bounds__(256)
-gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, int64_t ld, const float* __restrict__ ab, int64_t ld_ab,
+gdp_scan_tc_stage_a_kernel(const ConvT* __restrict__ conv, int64_t ld, const float* __restrict__ ab, int64_t ld_ab,
                            int rows, int heads, int n_chunks, PackedPre* __restrict__ pre) {
     __shared__ StageASmem sm;
     bk::pdl_wait();
@@ -161,11 +161,15 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, int64_t ld, const flo
         const int rr = tid >> 4, cc = (tid & 15) << 3;
         uint4 qv = make_uint4(0, 0, 0, 0);
         if (rr < bn) {
-            const float* src = conv + (size_t) (r0 + rr) * ld + (size_t) h * kGdpK + cc;
-            const float4 f0 = *reinterpret_cast<const float4*>(src);
-            const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
-            qv = make_uint4(pack_bf16x2(f0.x, f0.y), pack_bf16x2(f0.z, f0.w),
-                            pack_bf16x2(f1.x, f1.y), pack_bf16x2(f1.z, f1.w));
+            const ConvT* src = conv + (size_t) (r0 + rr) * ld + (size_t) h * kGdpK + cc;
+            if constexpr (std::is_same_v<ConvT, uint16_t>) {
+                qv = *reinterpret_cast<const uint4*>(src);
+            } else {
+                const float4 f0 = *reinterpret_cast<const float4*>(src);
+                const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
+                qv = make_uint4(pack_bf16x2(f0.x, f0.y), pack_bf16x2(f0.z, f0.w),
+                                pack_bf16x2(f1.x, f1.y), pack_bf16x2(f1.z, f1.w));
+            }
         }
         *reinterpret_cast<uint4*>(&sm.Q[rr][swz_bf16(rr, cc)]) = qv;
 #pragma unroll
@@ -174,11 +178,15 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, int64_t ld, const flo
             const int tok = p / kTcN, j = p % kTcN;
             uint4 kv = make_uint4(0, 0, 0, 0);
             if (tok < bn) {
-                const float* src = conv + (size_t) (r0 + tok) * ld + qc + ((size_t) h * kTcN + j) * kGdpK + cc;
-                const float4 f0 = *reinterpret_cast<const float4*>(src);
-                const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
-                kv = make_uint4(pack_bf16x2(f0.x, f0.y), pack_bf16x2(f0.z, f0.w),
-                                pack_bf16x2(f1.x, f1.y), pack_bf16x2(f1.z, f1.w));
+                const ConvT* src = conv + (size_t) (r0 + tok) * ld + qc + ((size_t) h * kTcN + j) * kGdpK + cc;
+                if constexpr (std::is_same_v<ConvT, uint16_t>) {
+                    kv = *reinterpret_cast<const uint4*>(src);
+                } else {
+                    const float4 f0 = *reinterpret_cast<const float4*>(src);
+                    const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
+                    kv = make_uint4(pack_bf16x2(f0.x, f0.y), pack_bf16x2(f0.z, f0.w),
+                                    pack_bf16x2(f1.x, f1.y), pack_bf16x2(f1.z, f1.w));
+                }
             }
             *reinterpret_cast<uint4*>(&sm.K[p][swz_bf16(p, cc)]) = kv;
         }
@@ -419,8 +427,9 @@ struct StageBSmem {
     alignas(16) StageBWork wk;              // 28928 B
 };                                          // Total: 77632 B (75.8 KiB <= 101376 B SM120 limit)
 
+template <typename ConvT = float>
 __global__ void __launch_bounds__((kTcCWarps + 1) * 32, 1)
-gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __restrict__ conv, int64_t ld,
+gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const ConvT* __restrict__ conv, int64_t ld,
                            const float* state, float* state_out, int rows, int heads,
                            int n_chunks, float* __restrict__ out) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -464,12 +473,23 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
                 const int vo = (vid % (kTcVTile / 4)) * 4;
                 const int r0 = ci * kTcC;
                 const int bn = min(kTcC, rows - r0);
-                const float* src = conv + (size_t) r0 * ld + qc + kc + ((size_t) h * kTcN + j) * kGdpV + v0 + vo;
-                for (int r = 0; r < bn; ++r) {
-                    cp_async16_cg(&dst.V[r * kTcN + j][vo], src);
-                    src += ld;
+                const ConvT* src = conv + (size_t) r0 * ld + qc + kc + ((size_t) h * kTcN + j) * kGdpV + v0 + vo;
+                if constexpr (std::is_same_v<ConvT, uint16_t>) {
+                    for (int r = 0; r < bn; ++r) {
+                        const uint2 v4 = *reinterpret_cast<const uint2*>(src);
+                        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v4.x));
+                        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v4.y));
+                        *reinterpret_cast<float4*>(&dst.V[r * kTcN + j][vo]) = make_float4(f0.x, f0.y, f1.x, f1.y);
+                        src += ld;
+                    }
+                    mbar_arrive(&sm.full[sl]);
+                } else {
+                    for (int r = 0; r < bn; ++r) {
+                        cp_async16_cg(&dst.V[r * kTcN + j][vo], src);
+                        src += ld;
+                    }
+                    cp_async_mbar_noinc(&sm.full[sl]);
                 }
-                cp_async_mbar_noinc(&sm.full[sl]);
             }
         }
         return;
@@ -662,8 +682,8 @@ bool tc_device_supported() {
     return v > 0;
 }
 
-template <bool DirectAb>
-void launch_stage_ab(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+template <bool DirectAb, typename ConvT = float>
+void launch_stage_ab(const ConvT* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
                      float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
                      size_t scratch_bytes) {
     int dev = -1;
@@ -680,7 +700,7 @@ void launch_stage_ab(const float* conv, int64_t ld, const float* ab, int64_t ld_
 
     for (int r0 = 0; r0 < rows; ) {
         const int sn = DirectAb ? gdp_tc_next_strip_rows(rows, r0, strip_rows) : std::min(strip_rows, rows - r0);
-        const float* conv_s = conv + (size_t) r0 * (size_t) ld;
+        const ConvT* conv_s = conv + (size_t) r0 * (size_t) ld;
         const float* ab_s = ab + (size_t) r0 * (size_t) ld_ab;
         const float* st_in = (r0 == 0) ? state : state_out;
         float* out_s = out ? (out + (size_t) r0 * (size_t) out_cols) : nullptr;
@@ -692,13 +712,13 @@ void launch_stage_ab(const float* conv, int64_t ld, const float* ab, int64_t ld_
             }
         }
         const int n_chunks = (sn + kTcC - 1) / kTcC;
-        bk::launch_pdl(gdp_scan_tc_stage_a_kernel<DirectAb>, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st,
+        bk::launch_pdl(gdp_scan_tc_stage_a_kernel<DirectAb, ConvT>, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st,
                        conv_s, ld, ab_s, ld_ab, sn, s.heads, n_chunks, ws);
         check_tc("gdp_scan_tc_stage_a");
 
         const bool cached = dev >= 0 && dev < 64;
         if (!cached || (int) kStageBSmemBytes > set_smem[dev].load(std::memory_order_acquire)) {
-            if (const cudaError_t e = cudaFuncSetAttribute(gdp_scan_tc_stage_b_kernel,
+            if (const cudaError_t e = cudaFuncSetAttribute(gdp_scan_tc_stage_b_kernel<ConvT>,
                                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                            (int) kStageBSmemBytes);
                 e != cudaSuccess)
@@ -706,7 +726,7 @@ void launch_stage_ab(const float* conv, int64_t ld, const float* ab, int64_t ld_
             if (cached) set_smem[dev].store((int) kStageBSmemBytes, std::memory_order_release);
         }
         const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
-        bk::launch_pdl(gdp_scan_tc_stage_b_kernel, grid, dim3((kTcCWarps + 1) * 32), kStageBSmemBytes, st, ws, conv_s,
+        bk::launch_pdl(gdp_scan_tc_stage_b_kernel<ConvT>, grid, dim3((kTcCWarps + 1) * 32), kStageBSmemBytes, st, ws, conv_s,
                        ld, st_in, state_out, sn, s.heads, n_chunks, out_s);
         check_tc("gdp_scan_tc_stage_b");
         r0 += sn;
@@ -735,7 +755,20 @@ bool gdp_scan_tc_prompt(const float* conv, int64_t ld, const float* ab, int64_t 
                         size_t scratch_bytes) {
     if (!gdp_scan_tc_prompt_usable(conv, ld, ab, ld_ab, state, state_out, rows, s, out, scratch, scratch_bytes))
         return false;
-    launch_stage_ab<true>(conv, ld, ab, ld_ab, state, state_out, rows, s, out, stream, scratch, scratch_bytes);
+    launch_stage_ab<true, float>(conv, ld, ab, ld_ab, state, state_out, rows, s, out, stream, scratch, scratch_bytes);
+    return true;
+}
+
+bool gdp_scan_tc_prompt_bf16(const uint16_t* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                             float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
+                             size_t scratch_bytes) {
+    if (!gdp_tc_usable_args(reinterpret_cast<uintptr_t>(conv), ld, reinterpret_cast<uintptr_t>(ab), ld_ab,
+                            reinterpret_cast<uintptr_t>(state), reinterpret_cast<uintptr_t>(state_out),
+                            reinterpret_cast<uintptr_t>(out), reinterpret_cast<uintptr_t>(scratch), scratch_bytes,
+                            rows, s.n, s.heads, kGdpK, kGdpV) ||
+        !tc_device_supported())
+        return false;
+    launch_stage_ab<true, uint16_t>(conv, ld, ab, ld_ab, state, state_out, rows, s, out, stream, scratch, scratch_bytes);
     return true;
 }
 

@@ -213,6 +213,9 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// Advance the convolution state and use history_floats(rows) scratch floats. At least conv - 1 rows.
 void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
                      float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
+void gdp_conv_prompt_bf16(uint16_t* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
+                          float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                          void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
@@ -266,6 +269,9 @@ void gdp_decode_mega_segs(const float* proj, int64_t ld, const float* conv_w, co
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* codes, GdpCodes format, void* stream);
+void gdp_gate_norm_bf16_gate(const float* x, const uint16_t* gate, int64_t ld, const float* w, float eps, int rows,
+                             const GdpShape& s, float* y, void* codes, GdpCodes format, void* stream);
+void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
@@ -533,6 +539,9 @@ bool gdp_scan_tc_prompt_usable(const float* conv, int64_t ld, const float* ab, i
 bool gdp_scan_tc_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
                         float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
                         size_t scratch_bytes);
+bool gdp_scan_tc_prompt_bf16(const uint16_t* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                             float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
+                             size_t scratch_bytes);
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);
