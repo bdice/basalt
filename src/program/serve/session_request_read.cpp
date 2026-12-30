@@ -714,7 +714,8 @@ Flow SessionRequest::read_to(int64_t to) {
          (after_image && !runtime_.halted() && admission_yieldable() && n - 1 - at > kWindowReadMax)) &&
         !mid_image && yield_admission())
         return Flow::quit;
-    if (stride && between) {
+    const bool media_pause = to == media_at && rt_.batch_running() && at < n - 1 && chunk_start != Clock::time_point{};
+    if ((stride && between) || media_pause) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_decode_windows(chunk_start, [&] { return rt_.read_window_ready(); },
                                    [&] { return rt_.next_batch_window(); })) return Flow::error;

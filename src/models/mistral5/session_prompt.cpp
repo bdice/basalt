@@ -66,18 +66,34 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                            const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text,
                            const int32_t* lp_targets, float* lp_out) {
     const int E = g_.n_embd;
-    const bool grouped = images && n_images > 0;
+    const bool grouped = tokens == nullptr && images && n_images > 0;
+    const bool mixed_imgs = tokens != nullptr && images && n_images > 0;
     const bool tail = !grouped && rows <= chunk_from();
     if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
         if (prompt_->began() && m_.tier()->ext_lent_bytes() > 0 && !prompt_end(err)) return false;
         rows = std::min(kRows, rows);
-        if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        const float* win_embeds = embeds;
+        if (mixed_imgs && !win_embeds) {
+            for (int ii = 0; ii < n_images; ++ii) {
+                const model::PrefillImageSpan& im = images[ii];
+                const int64_t im_end = im.pos + im.n_rows;
+                if (im_end <= pos0) continue;
+                if (im.pos > pos0) {
+                    rows = std::min(rows, (int) (im.pos - pos0));
+                } else {
+                    rows = std::min(rows, (int) (im_end - pos0));
+                    win_embeds = im.rows + (size_t) (pos0 - im.pos) * E;
+                }
+                break;
+            }
+        }
+        if (win_embeds && cudaMemcpyAsync(w_.hn, win_embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
             return false;
         }
-        if (!forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err)) return false;
+        if (!forward(tokens, rows, pos0, 0, win_embeds ? w_.hn : nullptr, err)) return false;
         if (lp_targets && lp_out && !score_prompt_logprobs(w_, tap_, lp_targets, rows, lp_out, err)) return false;
         return true;
     }
@@ -120,6 +136,27 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             } else {
                 if (bf16_streams) embed_streams_bf16(m_.embedding(), w.io, n_of(s), E, reinterpret_cast<uint16_t*>(w.streams), stream_);
                 else embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                if (mixed_imgs) {
+                    const int64_t p0 = at(s);
+                    const int64_t p1 = p0 + n_of(s);
+                    for (int ii = 0; ii < n_images; ++ii) {
+                        const model::PrefillImageSpan& im = images[ii];
+                        const int64_t ov0 = std::max(p0, im.pos);
+                        const int64_t ov1 = std::min(p1, im.pos + im.n_rows);
+                        if (ov0 >= ov1) continue;
+                        const int ov = (int) (ov1 - ov0);
+                        const int64_t dst_row = ov0 - p0;
+                        const float* src = im.rows + (size_t) (ov0 - im.pos) * E;
+                        if (cudaMemcpyAsync(w.hn, src, (size_t) ov * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                            throw std::runtime_error("cannot copy the picture's rows");
+                        if (bf16_streams)
+                            replicate_streams_bf16(w.hn, ov, E,
+                                                   reinterpret_cast<uint16_t*>(w.streams) + (size_t) dst_row * kStreams * E,
+                                                   stream_);
+                        else
+                            replicate_streams(w.hn, ov, E, w.streams + (size_t) dst_row * kStreams * E, stream_);
+                    }
+                }
             }
         }
         prompt_->start(stream_);
@@ -337,7 +374,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             break;
         }
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0, r.images, r.n_images))
+            return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -527,7 +565,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         }
     }
     grid = {};
-    const bool encoded = enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
+    const bool encoded = enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err,
+                                    borrow ? std::function<void()>{} : encode_yield_);
     if (borrow) {
         std::string rerr;
         if (!prompt_->restore_tier(stream_, rerr, boundary)) return {model::Status::Error, "mistral5: " + rerr};

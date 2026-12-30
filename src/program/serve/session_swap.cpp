@@ -379,15 +379,33 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         bool active = true;
         ~ImagesDone() noexcept {
             if (!active) return;
-            try { session.images_done(); }
-            catch (...) { basalt::log::error("basalt serve", "image encoder cleanup failed"); }
+            try {
+                session.set_encode_yield({});
+                session.images_done();
+            } catch (...) { basalt::log::error("basalt serve", "image encoder cleanup failed"); }
         }
         void finish() {
             active = false;
+            session.set_encode_yield({});
             session.images_done();
         }
     } images_done{session()};
     session().images_begin(holds);
+    bool yield_failed = false;
+    auto yield_seg = Clock::now();
+    if (!video && batch_running()) {
+        session().set_encode_yield([&] {
+            basalt::core::progress_beat();
+            if (yield_failed || !batch_running()) return;
+            if (Clock::now() - yield_seg < std::chrono::milliseconds(30)) return;
+            try {
+                if (read_window_ready() && !next_batch_window()) yield_failed = true;
+            } catch (...) {
+                yield_failed = true;
+            }
+            yield_seg = Clock::now();
+        });
+    }
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;

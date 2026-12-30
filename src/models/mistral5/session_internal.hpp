@@ -326,8 +326,10 @@ public:
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    void set_encode_yield(std::function<void()> cb) override { encode_yield_ = std::move(cb); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
+    bool prefill_pictures_as_text() const override { return !m_.tp2() && !m_.adapters(); }
     bool prefill_image_groups() const override;
     model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
                                       const model::PrefillCallbacks& callbacks) override {
@@ -594,6 +596,7 @@ private:
     std::vector<int32_t> hist_;
     bool stale_ = false;
     const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
+    std::function<void()> encode_yield_;            // cooperative decode yield while vision encoder runs
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

@@ -14,10 +14,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <mutex>
 #include <thread>
 
@@ -511,16 +513,22 @@ bool ImageEncoder::prepare(const uint8_t* data, size_t bytes, Picture& pic, std:
 }
 
 bool ImageEncoder::encode(const Picture& pic, const float* brk, const float* end, std::vector<float>& rows, int& n_rows,
-                          int& w, int& h, std::string& err) {
+                          int& w, int& h, std::string& err, const std::function<void()>& on_yield) {
     if (!impl_) {
         err = "no image encoder";
         return false;
     }
     const ImagePlan p = pic.plan;
     std::vector<float> planar;
-    preprocess(pic.img, p, planar);
+    if (on_yield) {
+        auto fut = std::async(std::launch::async, [&] { preprocess(pic.img, p, planar); });
+        while (fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) on_yield();
+        fut.get();
+    } else {
+        preprocess(pic.img, p, planar);
+    }
     std::vector<float> cells;
-    if (!run(planar, p, cells, err)) return false;
+    if (!run(planar, p, cells, err, on_yield)) return false;
     const int E = impl_->E;
     w = p.w();
     h = p.h();
@@ -536,7 +544,8 @@ bool ImageEncoder::encode(const Picture& pic, const float* brk, const float* end
     return true;
 }
 
-bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err) {
+bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err,
+                       const std::function<void()>& on_yield) {
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lock(m.run_mu);
     const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
@@ -628,6 +637,13 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             if (ok) kernels::rms_norm_rows(pl, (const float*) (globals_dev + m.g_ln_pre), r.x, n, W, m.eps, s);
         }
         for (int l = 0; ok && l < m.layers; ++l) {
+            if (resident && on_yield && l > 0 && (l % 5) == 0) {
+                if (!cuda_ok(cudaStreamSynchronize(s), "vision yield sync", err)) {
+                    ok = false;
+                    break;
+                }
+                on_yield();
+            }
             const int b = l & 1;
             if (!resident && !cuda_ok(cudaStreamWaitEvent(s, m.ready[b], 0), "waiting for an encoder layer transfer", err)) {
                 ok = false;
