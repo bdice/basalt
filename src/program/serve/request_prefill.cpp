@@ -86,9 +86,9 @@ Flow Request::read_prompt() {
     }
     // Keep the pinned root and the normal turn checkpoint. The extra stop uses an ordinary slot.
     document_at = -1;
-    if (!from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
+    if (!from_live && !resumed_partial && !resumed_from0 &&
         runtime_.o.prompt_cache >= 4 && runtime_.check_pool >= 4 &&
-        runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
+        runtime_.o.prompt_cache_root > 0 &&
         !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
         runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
         // Recompute the end of an edited document so a later question can reuse the revised text.
@@ -96,8 +96,13 @@ Flow Request::read_prompt() {
         if ((read_from == 0 || edited) && runtime_.o.reply_role_token < 0)
             document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
                                             [this](int32_t id) { return runtime_.token_bytes(id); }, read_from);
-        else if (read_from >= 256 && read_from == system_root(turn_at))
+        else if (read_from >= 256 && read_from == system_root(turn_at)) {
             document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
+            for (const auto& bs : runtime_.bs) {
+                const int64_t cand = repeated_document_boundary(bs.ids, ids32, read_from, turn_at);
+                if (cand > document_at) document_at = cand;
+            }
+        }
     }
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that

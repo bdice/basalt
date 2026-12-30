@@ -234,7 +234,7 @@ public:
     bool prompt_fold_headless() const override { return prompt_fold_window() <= kRows; }
     void between_requests() override;
     void end_prompt() override;
-    bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
+    bool document_checkpoints() const override { return !m_.tp2(); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's

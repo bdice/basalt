@@ -174,11 +174,11 @@ int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t
             if (split <= from || text.back() != '\n' || turn - split < shortest) return -1;
             if (!question) {
                 // A label can span tokens. Include the first byte after its space.
-                constexpr size_t limit = 10;  // "Request: " plus one
+                constexpr size_t limit = 12;  // "Question: " plus extra
                 std::string lead;
                 for (int64_t j = split; j < turn && lead.size() < limit; ++j)
                     lead.append(std::string_view(bytes(ids[(size_t) j])).substr(0, limit - lead.size()));
-                for (std::string_view label : {"Task: ", "Query: ", "Request: "})
+                for (std::string_view label : {"Task: ", "Query: ", "Request: ", "Question: "})
                     if (lead.starts_with(label) && lead.find_first_not_of(" \t\r", label.size()) == label.size())
                         question = true;
                 if (!question) return -1;
