@@ -93,10 +93,25 @@ Flow Request::read_prompt() {
         runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
         // Recompute the end of an edited document so a later question can reuse the revised text.
         const bool edited = runtime_.o.late_edit_checkpoint && resumed_stride && read_from == resume;
-        if ((read_from == 0 || edited) && runtime_.o.reply_role_token < 0)
+        if ((read_from == 0 || edited) && runtime_.o.reply_role_token < 0) {
             document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
                                             [this](int32_t id) { return runtime_.token_bytes(id); }, read_from);
-        else if (read_from >= 256 && read_from == system_root(turn_at)) {
+            // Also split a long document (>= 4096 tok) before a short trailing instruction paragraph after "\n\n".
+            if (document_at < 0 && turn_at >= 4096 && turn_at - read_from >= 4096 &&
+                turn_at < (int64_t) ids32.size()) {
+                bool prev_nl = false;
+                for (int64_t i = turn_at - 1; i >= std::max(read_from + 4096, turn_at - 96); --i) {
+                    const std::string_view text = runtime_.token_bytes(ids32[(size_t) i]);
+                    if (text.empty()) break;
+                    if (text.find("\n\n") != std::string_view::npos || (prev_nl && text.back() == '\n')) {
+                        const int64_t split = i + 1;
+                        if (split > read_from && turn_at - split >= 4) document_at = split;
+                        break;
+                    }
+                    prev_nl = (text.front() == '\n');
+                }
+            }
+        } else if (read_from >= 256 && read_from == system_root(turn_at)) {
             document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
             for (const auto& bs : runtime_.bs) {
                 const int64_t cand = repeated_document_boundary(bs.ids, ids32, read_from, turn_at);
