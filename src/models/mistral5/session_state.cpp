@@ -552,8 +552,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
             if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
                     uma_copy_bytes(p, ptr + at, n, stream_);
                     return true;
-                }) ||
-                cudaStreamSynchronize(stream_) != cudaSuccess)
+                }))
                 return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};
         } else if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
                 return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -569,11 +568,13 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
             if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
         for (uint8_t* idx_p : idx_layers_)
             if (model::Result r = save_one(idx_p, kIdxPackedStride, "indexer cells"); !r.ok()) return r;
-        return {};
+    } else {
+        if (model::Result r = save_one(cells_, cs_, "cells"); !r.ok()) return r;
+        for (uint8_t* idx_p : idx_layers_)
+            if (model::Result r = save_one(idx_p, kIdxPackedStride, "indexer cells"); !r.ok()) return r;
     }
-    if (model::Result r = save_one(cells_, cs_, "cells"); !r.ok()) return r;
-    for (uint8_t* idx_p : idx_layers_)
-        if (model::Result r = save_one(idx_p, kIdxPackedStride, "indexer cells"); !r.ok()) return r;
+    if (use_uma && cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: reading the cells failed"};
     return {};
 }
 
@@ -615,8 +616,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             if (!kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
                     uma_copy_bytes(ptr + at, p, n, stream_);
                     return true;
-                }) ||
-                cudaStreamSynchronize(stream_) != cudaSuccess)
+                }))
                 return {model::Status::Error, std::string("mistral5: writing the ") + what + " back failed"};
             return {};
         }
@@ -638,12 +638,13 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             if (model::Result r = load_one(off++, idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
         for (size_t i = 0; i < idx_layers_.size(); ++i)
             if (model::Result r = load_one(off + i, idx_layers_[i], kIdxPackedStride, "indexer cells"); !r.ok()) return r;
-        cells_valid_ = positions;
-        return {};
+    } else {
+        if (model::Result r = load_one(0, cells_, cs_, "cells"); !r.ok()) return r;
+        for (size_t i = 0; i < idx_layers_.size(); ++i)
+            if (model::Result r = load_one(1 + i, idx_layers_[i], kIdxPackedStride, "indexer cells"); !r.ok()) return r;
     }
-    if (model::Result r = load_one(0, cells_, cs_, "cells"); !r.ok()) return r;
-    for (size_t i = 0; i < idx_layers_.size(); ++i)
-        if (model::Result r = load_one(1 + i, idx_layers_[i], kIdxPackedStride, "indexer cells"); !r.ok()) return r;
+    if (use_uma && cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: writing the cells back failed"};
     cells_valid_ = positions;
     return {};
 }
