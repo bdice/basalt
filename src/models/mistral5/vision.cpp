@@ -138,22 +138,36 @@ void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>
         });
     }
     const Taps ty = taps(sh, H);
+    const float inv_s[3] = {1.f / (255.f * kStd[0]), 1.f / (255.f * kStd[1]), 1.f / (255.f * kStd[2])};
+    const float bias[3] = {-kMean[0] / kStd[0], -kMean[1] / kStd[1], -kMean[2] / kStd[2]};
+    const size_t plane = (size_t) H * W;
     parallel_rows(H, (size_t) H * W * 3, [&](int y0, int y1) {
-        for (int y = y0; y < y1; ++y)
-            for (int x = 0; x < W; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    float v = 0.f;
-                    if (H == sh && W == sw) {
-                        v = rows[((size_t) y * W + x) * 3 + c];
-                    } else {   // cv2 resizes both ways once either side changes
-                        const size_t b = (size_t) y * 4;
-                        for (int k = 0; k < 4; ++k) v += rows[((size_t) ty.at[b + k] * W + x) * 3 + c] * ty.w[b + k];
-                    }
-                    float n = v / 255.f;
-                    n -= kMean[c];
-                    n /= kStd[c];
-                    planar[((size_t) c * H + y) * W + x] = n;
+        for (int y = y0; y < y1; ++y) {
+            float* p0 = planar.data() + (size_t) y * W;
+            float* p1 = p0 + plane;
+            float* p2 = p1 + plane;
+            if (H == sh && W == sw) {
+                const float* r = rows.data() + (size_t) y * W * 3;
+                for (int x = 0; x < W; ++x) {
+                    p0[x] = r[3 * x + 0] * inv_s[0] + bias[0];
+                    p1[x] = r[3 * x + 1] * inv_s[1] + bias[1];
+                    p2[x] = r[3 * x + 2] * inv_s[2] + bias[2];
                 }
+            } else {
+                const size_t b = (size_t) y * 4;
+                const float* r0 = rows.data() + (size_t) ty.at[b + 0] * W * 3;
+                const float* r1 = rows.data() + (size_t) ty.at[b + 1] * W * 3;
+                const float* r2 = rows.data() + (size_t) ty.at[b + 2] * W * 3;
+                const float* r3 = rows.data() + (size_t) ty.at[b + 3] * W * 3;
+                const float w0 = ty.w[b + 0], w1 = ty.w[b + 1], w2 = ty.w[b + 2], w3 = ty.w[b + 3];
+                for (int x = 0; x < W; ++x) {
+                    const size_t o = (size_t) x * 3;
+                    p0[x] = (r0[o + 0] * w0 + r1[o + 0] * w1 + r2[o + 0] * w2 + r3[o + 0] * w3) * inv_s[0] + bias[0];
+                    p1[x] = (r0[o + 1] * w0 + r1[o + 1] * w1 + r2[o + 1] * w2 + r3[o + 1] * w3) * inv_s[1] + bias[1];
+                    p2[x] = (r0[o + 2] * w0 + r1[o + 2] * w1 + r2[o + 2] * w2 + r3[o + 2] * w3) * inv_s[2] + bias[2];
+                }
+            }
+        }
     });
 }
 
@@ -305,11 +319,11 @@ struct ImageEncoder::Impl {
         r.q = (uint16_t*) take((uint64_t) n * W * 2);
         r.k = (uint16_t*) take((uint64_t) n * W * 2);
         r.v = (uint16_t*) take((uint64_t) n * W * 2);
-        r.big_bytes = (uint64_t) n * 3 * W * 4;
-        // Fit the full MLP gate|up + act in one pass for typical screenshots (n <= 8192, e.g. 1736-tok = 6820 patches)
-        // when resident to eliminate 3x weight re-reads per layer; larger or non-resident encodes fall back cleanly.
+        r.big_bytes = (uint64_t) n * 3 * W * 2;
+        // Fit the full MLP gate|up (BF16) + act (BF16) in one pass for typical screenshots (n <= 8192, e.g. 6820 patches)
+        // when resident to eliminate weight re-reads per layer; larger or non-resident encodes fall back cleanly.
         if (dev_weights && n <= 8192)
-            r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (uint64_t) F * 10);
+            r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (uint64_t) F * 6);
         if (!vision_flash_on(hd))
             r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) heads * std::min(n, kQueryBlock) * n * 6);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
@@ -366,16 +380,32 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
     platform::HostMemory hm;
     const bool have_hm = hm_override ? (hm = *hm_override, true) : platform::host_available_memory(hm);
     const bool try_full = have_hm && can_pin_all(g, hm, ram_reserve);
-    if (try_full && cudaHostAlloc((void**) &m->host, full_bytes, cudaHostAllocPortable) == cudaSuccess) {
-        m->pinned_all = true;
-        m->host_bytes = full_bytes;
-    } else {
-        if (try_full) (void) cudaGetLastError();   // clear failed full-pin attempt before ring fallback
-        m->host = nullptr;
-        m->pinned_all = false;
-        m->host_bytes = ring_bytes;
-        if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's staging", err))
-            return false;
+    const char* res_env = std::getenv("MISTRAL5_VISION_RESIDENT");
+    const bool want_resident = try_full && (!res_env || res_env[0] != '0');
+    bool direct_resident = false;
+    if (want_resident) {
+        size_t free_vram = 0, total_vram = 0;
+        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
+            free_vram >= full_bytes + (20ull << 30)) {
+            if (cudaMalloc((void**) &m->dev_weights, full_bytes) == cudaSuccess) {
+                direct_resident = true;
+                m->pinned_all = true;
+                m->host_bytes = full_bytes;
+            }
+        }
+    }
+    if (!direct_resident) {
+        if (try_full && cudaHostAlloc((void**) &m->host, full_bytes, cudaHostAllocPortable) == cudaSuccess) {
+            m->pinned_all = true;
+            m->host_bytes = full_bytes;
+        } else {
+            if (try_full) (void) cudaGetLastError();   // clear failed full-pin attempt before ring fallback
+            m->host = nullptr;
+            m->pinned_all = false;
+            m->host_bytes = ring_bytes;
+            if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's staging", err))
+                return false;
+        }
     }
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
         const TensorRef* t = pack.find(name);
@@ -389,8 +419,11 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
         }
         return true;
     };
+    std::vector<uint8_t> stage_buf;
+    if (direct_resident) stage_buf.resize(std::max<uint64_t>(m->g_bytes, ls.bytes));
+    uint8_t* globals_dst = direct_resident ? stage_buf.data() : m->host;
     for (const Want& w : globals) {
-        uint8_t* dst = m->host + *w.at;
+        uint8_t* dst = globals_dst + *w.at;
         if (!read(w.name, w.type, w.bytes, dst)) return false;
         if (w.name == "v.patch_embd") {   // widen in place, from the end
             const uint64_t n = w.bytes / 2;
@@ -402,9 +435,12 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
             }
         }
     }
+    if (direct_resident && !cuda_ok(cudaMemcpy(m->dev_weights, globals_dst, m->g_bytes, cudaMemcpyHostToDevice),
+                                    "uploading encoder globals", err))
+        return false;
     if (m->pinned_all) {
         for (int l = 0; l < m->layers; ++l) {
-            uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
+            uint8_t* base = direct_resident ? stage_buf.data() : (m->host + m->g_bytes + (uint64_t) l * ls.bytes);
             const std::string b = "v.blk." + std::to_string(l) + ".";
             if (!read(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, base + ls.qkv) ||
                 !read(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, base + ls.out) ||
@@ -412,6 +448,10 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
                 !read(b + "ffn_down", kTypeBF16, (uint64_t) W * F * 2, base + ls.down) ||
                 !read(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm) ||
                 !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm))
+                return false;
+            if (direct_resident &&
+                !cuda_ok(cudaMemcpy(m->dev_weights + m->g_bytes + (uint64_t) l * ls.bytes, base, ls.bytes, cudaMemcpyHostToDevice),
+                         "uploading encoder layer", err))
                 return false;
         }
     } else {
@@ -439,25 +479,6 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
     }
     if (!blas_ok(cublasCreate(&m->blas), "cublasCreate", err)) return false;
     cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
-    // Keep vision weights resident in cudaMalloc device memory when ample free VRAM exists (eliminates 3.11 GiB H2D
-    // streaming per image and drops the pinned host mirror + 275 MiB transient staging buffers for net -275 MiB UMA).
-    const char* res_env = std::getenv("MISTRAL5_VISION_RESIDENT");
-    const bool want_resident = m->pinned_all && (!res_env || res_env[0] != '0');
-    if (want_resident) {
-        size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
-            free_vram >= m->host_bytes + (20ull << 30)) {
-            if (cudaMalloc((void**) &m->dev_weights, m->host_bytes) == cudaSuccess) {
-                if (cudaMemcpy(m->dev_weights, m->host, m->host_bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
-                    cudaFreeHost(m->host);
-                    m->host = nullptr;
-                } else {
-                    cudaFree(m->dev_weights);
-                    m->dev_weights = nullptr;
-                }
-            }
-        }
-    }
     impl_ = std::move(m);
     return true;
 }
@@ -614,10 +635,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             }
             const uint8_t* L = resident ? (m.dev_weights + m.g_bytes + (uint64_t) l * m.ls.bytes) : r.layer[b];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
-            float* qkv = (float*) r.big;
+            uint16_t* qkv = (uint16_t*) r.big;
             v_rms_bf16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
-            if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_32F, false)) break;
-            v_qkv_rope(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
+            if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_16BF, false)) break;
+            v_qkv_rope_bf16(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
             const float scale = 1.f / std::sqrt((float) hd);
             if (vision_flash_on(hd)) {
                 v_flash_attn_bf16(r.q, r.k, r.v, n, H, hd, scale, r.h, s);
@@ -641,14 +662,14 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             }
             if (!linear(r.h, L + m.ls.out, r.x, n, W, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             v_rms_bf16(r.x, (const float*) (L + m.ls.ffn_norm), n, W, m.eps, r.h, s);
-            // the MLP a chunk of rows at a time: gate|up fp32, then the gated product BF16 after it
-            const int chunk = (int) std::max<uint64_t>(1, std::min<uint64_t>(n, r.big_bytes / ((uint64_t) F * 10)));
+            // the MLP a chunk of rows at a time: gate|up BF16, then the gated product BF16 after it
+            const int chunk = (int) std::max<uint64_t>(1, std::min<uint64_t>(n, r.big_bytes / ((uint64_t) F * 6)));
             for (int r0 = 0; ok && r0 < n; r0 += chunk) {
                 const int rc = std::min(chunk, n - r0);
-                float* gu = (float*) r.big;
-                uint16_t* act = (uint16_t*) (r.big + (uint64_t) rc * 2 * F * 4);
-                if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, CUDA_R_16BF, CUDA_R_32F, false)) break;
-                v_swiglu(gu, rc, F, act, s);
+                uint16_t* gu = (uint16_t*) r.big;
+                uint16_t* act = gu + (size_t) rc * 2 * F;
+                if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, CUDA_R_16BF, CUDA_R_16BF, false)) break;
+                v_swiglu_bf16(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }
             if (!resident) {

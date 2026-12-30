@@ -449,12 +449,15 @@ void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint
 /// i < hd / 4, else by x * f(2(i - hd / 4) + 1), f(m) = theta^(-2m / hd).
 void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k, uint16_t* v,
                 void* stream);
+void v_qkv_rope_bf16(const uint16_t* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k,
+                     uint16_t* v, void* stream);
 /// Softmax of each of `rows` rows of n fp32 scores to BF16 probabilities.
 void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream);
 void v_flash_attn_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, int n, int heads, int hd, float scale,
                        uint16_t* out, void* stream);
 /// silu(gu[r][0..f)) * gu[r][f..2f) to BF16 [rows][f].
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
+void v_swiglu_bf16(const uint16_t* gu, int rows, int f, uint16_t* out, void* stream);
 /// The 2x2 merge's input: rows [gy * gx][w] (BF16) to [(gy / 2) * (gx / 2)][w * 4], a merged row holding each channel's
 /// four patches (dy, dx) in order, as F.unfold lays them.
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream);
