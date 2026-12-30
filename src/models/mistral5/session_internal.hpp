@@ -294,7 +294,7 @@ public:
             for (int64_t c : kv_layer_cs_) row += (size_t) c;
             return (size_t) positions * row;
         }
-        return (size_t) positions * (size_t) (cs_ + idx_cs_);
+        return (size_t) positions * ((size_t) cs_ + (size_t) idx_cs_ + idx_layers_.size() * (size_t) kIdxPackedStride);
     }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
@@ -556,8 +556,9 @@ private:
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
     int64_t cs_ = 0;                          // the KV cell stride (single-array path)
     uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
-    int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
+    int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved or per-layer)
     uint8_t* idx_cells_ = nullptr;            // optional split indexer cells' range in VRAM
+    std::vector<uint8_t*> idx_layers_;        // per-layer contiguous 144B indexer arrays in VRAM (SDSA layers + optional MTP)
     std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host NUMA VMM
     std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
     std::vector<SdsaCache> caches_;           // [sparse attention layer]

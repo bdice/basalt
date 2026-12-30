@@ -94,7 +94,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
     z.kv_per_token = vram_row;
     z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
-    z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+    z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (24ull << 20);
     // Admission and the pool still count the whole context. Automatic copies can use the unbacked
     // tail past the default context; Session::ensure returns segments as the cells map. A peer
     // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
@@ -1004,10 +1004,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 shape.plan.slots = slots_;
                 shape.plan.context = ctx_;
                 const uint64_t n_idx = (uint64_t) (g.sdsa_layers() + (mtp_ ? 1 : 0));
-                const uint64_t kv_per_pos = per_pos - n_idx * (uint64_t) kIdxRowBytes;
+                const uint64_t kv_per_pos = per_pos - n_idx * (uint64_t) kIdxPackedStride;
                 shape.plan.conv = [kv_per_pos, n_idx, per_slot_state, gran](int64_t p) {
                     return core::kv_pages(kv_per_pos * (uint64_t) p, gran) +
-                           n_idx * core::kv_pages((uint64_t) kIdxRowBytes * (uint64_t) p, gran) +
+                           n_idx * core::kv_pages((uint64_t) kIdxPackedStride * (uint64_t) p, gran) +
                            core::kv_pages(per_slot_state, gran);
                 };
                 shape.after = 0;

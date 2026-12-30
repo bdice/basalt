@@ -324,6 +324,8 @@ __host__ __device__
 constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16; }
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
+/// Contiguous 16B-aligned per-layer indexer key stride (128 B E4M3 codes + 4 B FP32 scale + 12 B pad).
+constexpr int64_t kIdxPackedStride = 144;
 
 /// One SDSA layer's caches: rows by position.
 struct SdsaCache {

@@ -221,16 +221,19 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
     if ((((uintptr_t) idx | (uintptr_t) cs) & 15u) == 0u) {
+        const bool packed144 = (cs == kIdxPackedStride);
 #pragma unroll
         for (int j = 0; j < kDecScoreKeys / (kDecScoreWarps * 4); ++j) {
             const int kk = j * kDecScoreWarps * 4 + (threadIdx.x >> 3), c = (lane & 7) * 16;
             const int64_t key = key0 + kk;
-            const uint4 u = key < s_n ? *reinterpret_cast<const uint4*>(idx + (size_t) key * cs + c) : make_uint4(0, 0, 0, 0);
+            const size_t off = packed144 ? ((size_t) key * 144u + c) : ((size_t) key * (size_t) cs + c);
+            const uint4 u = key < s_n ? __ldcs(reinterpret_cast<const uint4*>(idx + off)) : make_uint4(0, 0, 0, 0);
             *reinterpret_cast<uint4*>(&sb[kk][c]) = u;
         }
         if (threadIdx.x < kDecScoreKeys) {
             const int64_t key = key0 + threadIdx.x;
-            sks[threadIdx.x] = key < s_n ? *reinterpret_cast<const float*>(idx + (size_t) key * cs + kIdxDim) : 0.f;
+            const size_t off = packed144 ? ((size_t) key * 144u + kIdxDim) : ((size_t) key * (size_t) cs + kIdxDim);
+            sks[threadIdx.x] = key < s_n ? __ldcs(reinterpret_cast<const float*>(idx + off)) : 0.f;
         }
     } else {
         uint32_t kw[kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>];

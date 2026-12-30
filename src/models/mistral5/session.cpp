@@ -147,12 +147,12 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     }
 }
 
-// A session's per-position cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
-// attention layer's key/value row and indexer key, then the MTP block's.
-std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
+// A session's per-position KV cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
+// attention layer's key/value row, then the MTP block's. Indexer keys live in dedicated per-layer contiguous 144B arrays.
+std::vector<uint64_t> kv_cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
     std::vector<uint64_t> per;
-    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
+    for (int i = 0; i < g.sdsa_layers(); ++i) per.push_back((uint64_t) kv_row_bytes(kv));
+    if (mtp) per.push_back((uint64_t) kv_row_bytes(KvFmt::Bf16));
     return per;
 }
 
@@ -244,7 +244,8 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
 
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     uint64_t sum = 0;
-    for (const uint64_t b : cell_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
+    for (const uint64_t b : kv_cell_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
+    sum += (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * (uint64_t) kIdxPackedStride;
     return sum;
 }
 
@@ -486,15 +487,23 @@ bool Session::init(std::string& err) {
                                    KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
     } else {
         std::vector<void*> at;
-        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
+        cs_ = pk_.add_cells(kv_cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
         if (cs_ == 0) return false;
         cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
         idx_cs_ = 0;
         idx_cells_ = nullptr;
+        const size_t n_idx = (size_t) g_.sdsa_layers() + (mtp ? 1u : 0u);
+        idx_layers_.assign(n_idx, nullptr);
+        for (size_t i = 0; i < n_idx; ++i) {
+            void* p = pk_.add((uint64_t) kIdxPackedStride, m_.context(), err, false);
+            if (!p) return false;
+            idx_layers_[i] = (uint8_t*) p;
+        }
         caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
         for (size_t i = 0; i < caches_.size(); ++i)
-            caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_, 0};
-        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_, 0};
+            caches_[i] = SdsaCache{(uint8_t*) at[i], idx_layers_[i], m_.kv_fmt(), cs_, kIdxPackedStride};
+        if (mtp)
+            mtp_cache_ = SdsaCache{(uint8_t*) at[caches_.size()], idx_layers_[caches_.size()], KvFmt::Bf16, cs_, kIdxPackedStride};
     }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
