@@ -486,24 +486,33 @@ bool Session::init(std::string& err) {
             mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], (uint8_t*) idx_at[caches_.size()],
                                    KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
     } else {
-        std::vector<void*> at;
-        cs_ = pk_.add_cells(kv_cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
-        if (cs_ == 0) return false;
-        cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+        const int n_kv = g_.sdsa_layers() + (mtp ? 1 : 0);
+        kv_layers_.clear();
+        kv_layer_cs_.clear();
+        kv_layers_.reserve((size_t) n_kv);
+        kv_layer_cs_.reserve((size_t) n_kv);
+        idx_layers_.assign((size_t) n_kv, nullptr);
+        for (int i = 0; i < n_kv; ++i) {
+            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+            const uint64_t row_b = (uint64_t) kv_row_bytes(fmt);
+            uint8_t* p = (uint8_t*) pk_.add(row_b, m_.context(), err, false);
+            if (!p) return false;
+            kv_layers_.push_back(p);
+            kv_layer_cs_.push_back((int64_t) row_b);
+            void* ip = pk_.add((uint64_t) kIdxPackedStride, m_.context(), err, false);
+            if (!ip) return false;
+            idx_layers_[(size_t) i] = (uint8_t*) ip;
+        }
+        cs_ = kv_layer_cs_[0];
+        cells_ = kv_layers_[0];
         idx_cs_ = 0;
         idx_cells_ = nullptr;
-        const size_t n_idx = (size_t) g_.sdsa_layers() + (mtp ? 1u : 0u);
-        idx_layers_.assign(n_idx, nullptr);
-        for (size_t i = 0; i < n_idx; ++i) {
-            void* p = pk_.add((uint64_t) kIdxPackedStride, m_.context(), err, false);
-            if (!p) return false;
-            idx_layers_[i] = (uint8_t*) p;
-        }
         caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
         for (size_t i = 0; i < caches_.size(); ++i)
-            caches_[i] = SdsaCache{(uint8_t*) at[i], idx_layers_[i], m_.kv_fmt(), cs_, kIdxPackedStride};
+            caches_[i] = SdsaCache{kv_layers_[i], idx_layers_[i], m_.kv_fmt(), kv_layer_cs_[i], kIdxPackedStride};
         if (mtp)
-            mtp_cache_ = SdsaCache{(uint8_t*) at[caches_.size()], idx_layers_[caches_.size()], KvFmt::Bf16, cs_, kIdxPackedStride};
+            mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], idx_layers_[caches_.size()],
+                                   KvFmt::Bf16, kv_layer_cs_[caches_.size()], kIdxPackedStride};
     }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);

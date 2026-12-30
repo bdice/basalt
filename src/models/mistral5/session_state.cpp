@@ -504,6 +504,8 @@ std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
                 core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) stride);
             if (idx_cells_)
                 core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) idx_cs_);
+            for (size_t i = 0; i < idx_layers_.size(); ++i)
+                core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) kIdxPackedStride);
         } else {
             core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) cs_);
             for (size_t i = 0; i < idx_layers_.size(); ++i)
@@ -538,7 +540,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
-    const bool use_uma = !m_.tp2() && kv_layers_.empty() && uma_direct_copy_ok(m_.device());
+    const bool use_uma = !m_.tp2() && !m_.kv_host_vmm() && uma_direct_copy_ok(m_.device());
     auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
         core::ConversationKv k;
         k.format = kCellFormat;
@@ -565,6 +567,8 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
             if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
         if (idx_cells_)
             if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+        for (uint8_t* idx_p : idx_layers_)
+            if (model::Result r = save_one(idx_p, kIdxPackedStride, "indexer cells"); !r.ok()) return r;
         return {};
     }
     if (model::Result r = save_one(cells_, cs_, "cells"); !r.ok()) return r;
@@ -575,7 +579,8 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
-    const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1 + idx_layers_.size();
+    const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) + idx_layers_.size()
+                                              : 1 + idx_layers_.size();
     if (kv.size() != want_n) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     auto check_one = [&](size_t idx, int64_t stride) {
         return kv[idx].format == kCellFormat && kv[idx].cells >= positions && kv[idx].head_dim == stride &&
@@ -584,8 +589,12 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
             if (!check_one(i, kv_layer_cs_[i])) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
-        if (idx_cells_ && !check_one(kv_layers_.size(), idx_cs_))
+        size_t off = kv_layers_.size();
+        if (idx_cells_ && !check_one(off++, idx_cs_))
             return {model::Status::Error, "mistral5: a parked conversation has other indexer cells"};
+        for (size_t i = 0; i < idx_layers_.size(); ++i)
+            if (!check_one(off + i, kIdxPackedStride))
+                return {model::Status::Error, "mistral5: a parked conversation has other indexer cells"};
     } else {
         if (!check_one(0, cs_)) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
         for (size_t i = 0; i < idx_layers_.size(); ++i)
@@ -600,7 +609,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
     }
     cells_valid_ = 0;
-    const bool use_uma = !m_.tp2() && kv_layers_.empty() && uma_direct_copy_ok(m_.device());
+    const bool use_uma = !m_.tp2() && !m_.kv_host_vmm() && uma_direct_copy_ok(m_.device());
     auto load_one = [&](size_t idx, uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
         if (use_uma) {
             if (!kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
@@ -624,8 +633,11 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
             if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
+        size_t off = kv_layers_.size();
         if (idx_cells_)
-            if (model::Result r = load_one(kv_layers_.size(), idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = load_one(off++, idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+        for (size_t i = 0; i < idx_layers_.size(); ++i)
+            if (model::Result r = load_one(off + i, idx_layers_[i], kIdxPackedStride, "indexer cells"); !r.ok()) return r;
         cells_valid_ = positions;
         return {};
     }
@@ -637,14 +649,15 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 }
 
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
-    if (m_.tp2() || !kv_layers_.empty()) return false;
+    if (m_.tp2() || m_.kv_host_vmm()) return false;
     const auto* src = dynamic_cast<const Session*>(&from);
-    if (!src || src == this || &src->m_ != &m_ || !src->kv_layers_.empty() ||
+    if (!src || src == this || &src->m_ != &m_ ||
         positions < 0 || positions > m_.context() ||
         src->stale_ || positions > src->cells_valid_ || positions > src->backed_ ||
-        cs_ == 0 || cs_ != src->cs_ || !cells_ || !src->cells_ ||
+        kv_layers_.size() != src->kv_layers_.size() || kv_layer_cs_ != src->kv_layer_cs_ ||
         idx_layers_.size() != src->idx_layers_.size() || !pk_.usable() || !src->pk_.usable())
         return false;
+    if (kv_layers_.empty() && (cs_ == 0 || cs_ != src->cs_ || !cells_ || !src->cells_)) return false;
     return true;
 }
 
@@ -660,7 +673,13 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
     plan.add_stream(m_.device(), src.stream_);
     plan.add_stream(m_.device(), src.side_);
     if (positions > 0) {
-        plan.contiguous(cells_, src.cells_, (size_t) positions * (size_t) cs_, m_.device(), stream_, src.stream_);
+        if (!kv_layers_.empty()) {
+            for (size_t i = 0; i < kv_layers_.size(); ++i)
+                plan.contiguous(kv_layers_[i], src.kv_layers_[i], (size_t) positions * (size_t) kv_layer_cs_[i], m_.device(),
+                                stream_, src.stream_);
+        } else {
+            plan.contiguous(cells_, src.cells_, (size_t) positions * (size_t) cs_, m_.device(), stream_, src.stream_);
+        }
         for (size_t i = 0; i < idx_layers_.size(); ++i)
             plan.contiguous(idx_layers_[i], src.idx_layers_[i], (size_t) positions * (size_t) kIdxPackedStride, m_.device(),
                             stream_, src.stream_);

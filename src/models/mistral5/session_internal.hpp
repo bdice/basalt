@@ -285,12 +285,12 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    bool copies_cells() const override { return !m_.tp2() && kv_layers_.empty(); }
+    bool copies_cells() const override { return !m_.tp2() && !m_.kv_host_vmm(); }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     size_t cells_bytes(int64_t positions) const override {
         if (!kv_layers_.empty()) {
-            size_t row = (size_t) idx_cs_;
+            size_t row = (size_t) idx_cs_ + idx_layers_.size() * (size_t) kIdxPackedStride;
             for (int64_t c : kv_layer_cs_) row += (size_t) c;
             return (size_t) positions * row;
         }

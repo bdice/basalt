@@ -709,8 +709,9 @@ void sdsa_attend_rows_mxfp8(const float* q, int64_t ld_q, const int32_t* pos, co
         basalt::throw_runtime("mistral5 sdsa_attend_rows_mxfp8: requires FP8 KV and <=16 heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const size_t cs = (size_t) kv_stride(c);
-    bk::launch_pdl(attend_rows_fp8_e4m3_mxfp8_kernel<true>, dim3((unsigned) rows), dim3(256), 0, st, q, ld_q, pos, sel,
-                   heads, top_k, scale, c.kv, cs, mx_codes, mx_scales, row_off);
+    const int num_sms = multiprocessors(st);
+    bk::launch_pdl(attend_rows_fp8_e4m3_mxfp8_kernel<false>, dim3((unsigned) rows), dim3(256), 0, st, q, ld_q, pos, sel,
+                   heads, top_k, scale, c.kv, cs, mx_codes, mx_scales, row_off, rows, num_sms);
     check("sdsa_attend_rows_mxfp8");
 }
 

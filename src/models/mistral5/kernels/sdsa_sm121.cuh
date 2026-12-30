@@ -94,15 +94,23 @@ struct AttnSmemFp8Sm121 {
     float alpha[kSdsaMaxHeads];
 };
 
-template <bool USE_CG = true>
+template <bool USE_CG = false>
 __global__ void __launch_bounds__(256, 3)
 attend_rows_fp8_e4m3_mxfp8_kernel(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                   const uint8_t* __restrict__ cache, size_t rb, uint8_t* __restrict__ mx_codes,
-                                  uint8_t* __restrict__ mx_scales, int row_off) {
+                                  uint8_t* __restrict__ mx_scales, int row_off, int rows, int num_sms) {
     ::basalt::kernels::pdl_wait();
     __shared__ AttnSmemFp8Sm121 sm;
-    const int r = (int) blockIdx.x;
+    int r = (int) blockIdx.x;
+    if (num_sms > 0) {
+        const int wave_sz = num_sms * 3;
+        const int wave_base = (r / wave_sz) * wave_sz;
+        if (rows - wave_base >= wave_sz) {
+            const int in_w = r - wave_base;
+            r = wave_base + (in_w % num_sms) * 3 + (in_w / num_sms);
+        }
+    }
     const int64_t n = (int64_t) pos[r] + 1;
     const int32_t k1 = (int32_t) (n > top_k ? top_k : n);
     const bool direct = n <= top_k;

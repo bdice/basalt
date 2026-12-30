@@ -94,7 +94,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
     z.kv_per_token = vram_row;
     z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
-    z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (24ull << 20);
+    z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (40ull << 20);
     // Admission and the pool still count the whole context. Automatic copies can use the unbacked
     // tail past the default context; Session::ensure returns segments as the cells map. A peer
     // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
@@ -995,7 +995,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             const uint64_t room = free_b > keep ? free_b - keep : 0;
             const uint64_t per_pos = cell_bytes(g, kv_, mtp_);
             const uint64_t per_slot_state = slot_bytes(g, mtp_, verify_rows_);
-            const uint64_t full_cap = (uint64_t) slots_ * (per_pos * (uint64_t) ctx_ + (24ull << 20) + per_slot_state);
+            const uint64_t full_cap = (uint64_t) slots_ * (per_pos * (uint64_t) ctx_ + (40ull << 20) + per_slot_state);
             const uint64_t budget = std::min(full_cap, std::max(kv_min_budget_, room));
             kv_pool_[0].pool.set_budget(budget);
             const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
@@ -1003,10 +1003,13 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 core::KvFloorShape shape;
                 shape.plan.slots = slots_;
                 shape.plan.context = ctx_;
-                const uint64_t n_idx = (uint64_t) (g.sdsa_layers() + (mtp_ ? 1 : 0));
-                const uint64_t kv_per_pos = per_pos - n_idx * (uint64_t) kIdxPackedStride;
-                shape.plan.conv = [kv_per_pos, n_idx, per_slot_state, gran](int64_t p) {
-                    return core::kv_pages(kv_per_pos * (uint64_t) p, gran) +
+                const uint64_t n_sdsa = (uint64_t) g.sdsa_layers();
+                const uint64_t kv_row = (uint64_t) kv_row_bytes(kv_);
+                const uint64_t mtp_row = mtp_ ? (uint64_t) kv_row_bytes(KvFmt::Bf16) : 0;
+                const uint64_t n_idx = n_sdsa + (mtp_ ? 1 : 0);
+                shape.plan.conv = [n_sdsa, kv_row, mtp_row, n_idx, per_slot_state, gran](int64_t p) {
+                    return n_sdsa * core::kv_pages(kv_row * (uint64_t) p, gran) +
+                           (mtp_row ? core::kv_pages(mtp_row * (uint64_t) p, gran) : 0) +
                            n_idx * core::kv_pages((uint64_t) kIdxPackedStride * (uint64_t) p, gran) +
                            core::kv_pages(per_slot_state, gran);
                 };
