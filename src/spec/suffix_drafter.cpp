@@ -344,20 +344,49 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                 value[row] = 10 * value[row] + d;
             }
         }
-        const int64_t step = value[0] - value[1];
-        if (step != value[1] - value[2]) return 0;
-        const int64_t next = value[0] + step * (1 + k / stride);
-        if (next < 0 || next > 999999999) return 0;
-        char digits[9];
-        const auto r = std::to_chars(digits, digits + sizeof digits, next);
-        if (r.ptr - digits != width) return 0;
-        const int count = std::min(cap - k, (int) (last - col));
-        for (int i = 0; i < count; ++i) {
-            const int32_t id = piece({digits + (col - first) + i, 1});
-            if (id < 0) return 0;
-            out[k + i] = id;
+        const int64_t d0 = (int64_t) value[0] - value[1];
+        const int64_t d1 = (int64_t) value[1] - value[2];
+        int64_t dd = 0;
+        if (d0 != d1) {
+            if (first - 3 * stride <= end - n) return 0;
+            const int32_t* r3 = first - 3 * stride;
+            if (digit(r3[-1]) >= 0 || digit(r3[width]) >= 0) return 0;
+            int v3 = 0;
+            for (int i = 0; i < width; ++i) {
+                const int d = digit(r3[i]);
+                if (d < 0 || (i == 0 && d == 0)) return 0;
+                v3 = 10 * v3 + d;
+            }
+            const int64_t d2 = (int64_t) value[2] - v3;
+            dd = d0 - d1;
+            if (dd != d1 - d2 || dd < -32 || dd > 32) return 0;
+            if (!((d0 >= 0 && d1 >= 0 && dd > 0) || (d0 <= 0 && d1 <= 0 && dd < 0))) return 0;
         }
-        return count;
+        const int64_t m = 1 + k / stride;
+        const int64_t next = (int64_t) value[0] + m * d0 + (m * (m + 1) / 2) * dd;
+        if (next < 0 || next > 999999999) return 0;
+        char digits[10];
+        const auto r = std::to_chars(digits, digits + sizeof digits, next);
+        const int len = (int) (r.ptr - digits);
+        if (len == width) {
+            const int count = std::min(cap - k, (int) (last - col));
+            for (int i = 0; i < count; ++i) {
+                const int32_t id = piece({digits + (col - first) + i, 1});
+                if (id < 0) return 0;
+                out[k + i] = id;
+            }
+            return count;
+        }
+        if (len == width + 1 && col == first && m == 1) {
+            const int count = std::min(cap - k, len);
+            for (int i = 0; i < count; ++i) {
+                const int32_t id = piece({digits + i, 1});
+                if (id < 0) return 0;
+                out[k + i] = id;
+            }
+            return -count;   // negative signals width expanded: stop after emitting carry digits
+        }
+        return 0;
     };
     for (int stride = 2; stride <= std::min(n / 3, max_stride); ++stride) {
         int changes = 0;
@@ -378,6 +407,10 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                 k += digits - 1;
                 continue;
             }
+            if (digits < 0) {
+                k += -digits;
+                break;
+            }
             // Require two full repetitions of a cycle (three observations for a constant).
             for (int cycle = 1; cycle <= max_cycle; ++cycle) {
                 const int count = std::max(3, 2 * cycle);
@@ -392,14 +425,27 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
             if (id < 0) {
                 uint32_t a, b, c;
                 if (!number(bytes(col[0]), a) || !number(bytes(col[-stride]), b) || !number(bytes(col[-2 * stride]), c)) break;
-                const int64_t step = (int64_t) a - b;
-                if (step != (int64_t) b - c) {
+                const int64_t d0 = (int64_t) a - b;
+                const int64_t d1 = (int64_t) b - c;
+                int64_t dd = 0;
+                bool quad = false;
+                if (d0 != d1 && col - 3 * stride >= end - n) {
+                    uint32_t d;
+                    if (number(bytes(col[-3 * stride]), d)) {
+                        const int64_t d2 = (int64_t) c - d;
+                        dd = d0 - d1;
+                        quad = dd != 0 && dd == d1 - d2 && dd >= -32 && dd <= 32 &&
+                               ((d0 >= 0 && d1 >= 0 && dd > 0) || (d0 <= 0 && d1 <= 0 && dd < 0));
+                    }
+                }
+                if (d0 != d1 && !quad) {
                     if (!prompt_numbers || generated >= hist_.size() || k >= stride ||
                         stride < LONG_ORDER || stride - changes < 6) break;
                     prompt_numbers = false;
                     id = following(col, stride);
                 } else {
-                    const int64_t next = a + step * (1 + k / stride);
+                    const int64_t m = 1 + k / stride;
+                    const int64_t next = (int64_t) a + m * d0 + (quad ? (m * (m + 1) / 2) * dd : 0);
                     if (next < 0 || next > UINT32_MAX) break;
                     char digits[10];
                     const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
