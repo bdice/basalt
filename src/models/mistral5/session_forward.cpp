@@ -318,10 +318,22 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
             return false;
         }
-        const auto run_bf16_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
-            gdp_conv_prompt_bf16(p16 + (size_t) seg_r0 * P, P, b.gdp.conv, cst_s, seg_rows, s, w.conv,
-                                 ab + (size_t) seg_r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            if (scan_fork_ >= 0 && segs_.empty()) experts_beside(w, seg_rows);
+        // Two-pass over segments: w.conv aliases w.go (w.xa) on PromptPath, so all segments must finish
+        // reading/writing w.conv history before any segment writes its scan output into w.go.
+        const auto run_bf16_conv = [&](float* cst_s, int seg_r0, int seg_rows) {
+            if (seg_rows >= 64) {
+                gdp_conv_prompt_bf16(p16 + (size_t) seg_r0 * P, P, b.gdp.conv, cst_s, seg_rows, s, w.conv,
+                                     ab + (size_t) seg_r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            }
+        };
+        const auto run_bf16_scan = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
+            if (seg_rows < 64) {
+                gdp_wy_prefill_bf16(p16 + (size_t) seg_r0 * P, P, b.gdp.conv, cst_s, ab + (size_t) seg_r0 * lab, lab,
+                                    b.gdp.a_log, b.gdp.dt_bias, st_s, seg_rows, s, w.go + (size_t) seg_r0 * oc, tc_scr,
+                                    stream_, false);
+                gdp_conv_commit_bf16(p16 + (size_t) seg_r0 * P, P, cst_s, seg_rows, s, stream_);
+                return;
+            }
             const bool tc_used = gdp_scan_tc_prompt_bf16(p16 + (size_t) seg_r0 * P, P, ab + (size_t) seg_r0 * lab, lab,
                                                          st_s, st_s, seg_rows, s, w.go + (size_t) seg_r0 * oc, stream_,
                                                          tc_scr, tc_bytes);
@@ -329,27 +341,37 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             if (!tc_used) throw std::runtime_error("mistral5 gdp: bf16 tensor-core scan rejected");
         };
         if (segs_.empty()) {
-            run_bf16_range(st, cst, 0, rows);
+            run_bf16_conv(cst, 0, rows);
+            if (scan_fork_ >= 0) experts_beside(w, rows);
+            run_bf16_scan(st, cst, 0, rows);
         } else {
             for (const Seg& sg : segs_)
-                run_bf16_range(sg.s->gs_ + (size_t) b.state * sf, sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc,
-                               sg.row0, sg.rows);
+                run_bf16_conv(sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc, sg.row0, sg.rows);
+            for (const Seg& sg : segs_)
+                run_bf16_scan(sg.s->gs_ + (size_t) b.state * sf, sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc,
+                              sg.row0, sg.rows);
         }
     } else {
-        const auto run_f32_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
+        // Two-pass over segments: w.conv aliases w.go (w.xa) on PromptPath, so all segments must finish
+        // convolution (using w.conv) before any segment writes its scan output into w.go.
+        const auto run_f32_conv = [&](float* cst_s, int seg_r0, int seg_rows) {
+            float* pr = w.proj + (size_t) seg_r0 * P;
+            float* abr = ab + (size_t) seg_r0 * lab;
+            if (seg_rows < s.conv - 1) {
+                gdp_conv_prep(pr, P, b.gdp.conv, cst_s, seg_rows, s, w.conv, nullptr, abr, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+                gdp_conv_commit(pr, P, 0, cst_s, 1, seg_rows, s, stream_);
+                // Copy convolved rows back into pr (leaving gate columns pr + cc untouched) so w.conv is dead before scan.
+                cudaMemcpy2DAsync(pr, (size_t) P * sizeof(float), w.conv, (size_t) cc * sizeof(float),
+                                  (size_t) cc * sizeof(float), (size_t) seg_rows, cudaMemcpyDeviceToDevice, stream_);
+                return;
+            }
+            gdp_conv_prompt(pr, P, b.gdp.conv, cst_s, seg_rows, s, w.conv, abr, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+        };
+        const auto run_f32_scan = [&](float* st_s, int seg_r0, int seg_rows) {
             const int64_t oc = s.out_cols();
             float* pr = w.proj + (size_t) seg_r0 * P;
             float* abr = ab + (size_t) seg_r0 * lab;
             float* gor = w.go + (size_t) seg_r0 * oc;
-            if (seg_rows < s.conv - 1) {
-                // Short batched segment (< 3 rows): use decode conv_prep + scan on this segment's state.
-                gdp_conv_prep(pr, P, b.gdp.conv, cst_s, seg_rows, s, w.conv, nullptr, abr, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-                gdp_conv_commit(pr, P, 0, cst_s, 1, seg_rows, s, stream_);
-                gdp_scan(w.conv, abr, lab, st_s, st_s, seg_rows, s, gor, stream_);
-                return;
-            }
-            gdp_conv_prompt(pr, P, b.gdp.conv, cst_s, seg_rows, s, w.conv, abr, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            if (scan_fork_ >= 0 && segs_.empty()) experts_beside(w, seg_rows);
             void* tc_scr = prompt_ ? prompt_->gdp_tc_scratch() : nullptr;
             const size_t tc_bytes = tc_scr ? prompt_->gdp_tc_bytes() : 0;
             const bool tc_used = tc_scr && gdp_scan_tc_prompt(pr, P, abr, lab, st_s, st_s, seg_rows, s, gor, stream_, tc_scr, tc_bytes);
@@ -360,11 +382,14 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             }
         };
         if (segs_.empty()) {
-            run_f32_range(st, cst, 0, rows);
+            run_f32_conv(cst, 0, rows);
+            if (scan_fork_ >= 0) experts_beside(w, rows);
+            run_f32_scan(st, 0, rows);
         } else {
             for (const Seg& sg : segs_)
-                run_f32_range(sg.s->gs_ + (size_t) b.state * sf, sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc,
-                              sg.row0, sg.rows);
+                run_f32_conv(sg.s->gconv_ + (size_t) b.state * (s.conv - 1) * cc, sg.row0, sg.rows);
+            for (const Seg& sg : segs_)
+                run_f32_scan(sg.s->gs_ + (size_t) b.state * sf, sg.row0, sg.rows);
         }
     }
     const bool chunk = w.prompt_rows(rows);
@@ -500,14 +525,14 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
                              att + (size_t) g0 * qd, stream_);
     };
-    const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
+    const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb, int64_t seg_backed) {
         const bool use_u8 = sdsa_scores_u8_cfg && !m_.flags().reproducible && !use_q8 && g_.top_k == 2048 && kb > 32768 &&
                             H == 4 && g_.idx_dim == kIdxDim && (idx_stride(sc) & 3) == 0;
         uint32_t* k_panels = nullptr;
         uint32_t* k_panels_hi = nullptr;
         int64_t k_split = 0;
         float* q_panels = nullptr;
-        const int64_t pos_end = std::min(kb, backed_);
+        const int64_t pos_end = std::min(kb, seg_backed);
         float* scores = w.scores;
         bool screen = false;
         const bool panel_ctx = !use_u8 && !use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work();
@@ -693,9 +718,9 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         }
     };
     if (segs_.empty() || state == -1) {
-        attend(c, 0, rows, keys);
+        attend(c, 0, rows, keys, backed_);
     } else if (batch_prompt_) {
-        for (const Seg& sg : segs_) attend(seg_cache(sg, state), sg.row0, sg.rows, sg.keys);
+        for (const Seg& sg : segs_) attend(seg_cache(sg, state), sg.row0, sg.rows, sg.keys, sg.s->backed_);
     } else {
         // The graph key already includes the ordered sessions, widths and key buckets. Positions remain staged
         // device data, including each step of a batched MTP chain. Only the indexer tiles; attention stays whole.
