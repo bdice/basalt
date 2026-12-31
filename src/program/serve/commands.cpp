@@ -47,8 +47,29 @@ bool Runtime::is_request_line(const std::string& line) {
 }
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
+    // 4-lane 64-bit word hash for large buffers (e.g. 15 MB vision embeddings); only used as an in-process content key.
+    constexpr uint64_t kPrime = 1099511628211ull;
     const uint8_t* p = (const uint8_t*) data;
-    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    uint64_t h0 = h, h1 = h ^ 0x9e3779b97f4a7c15ull, h2 = h ^ 0xc2b2ae3d27d4eb4full, h3 = h ^ 0x165667b19e3779f9ull;
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, p + i, 8);
+        std::memcpy(&w1, p + i + 8, 8);
+        std::memcpy(&w2, p + i + 16, 8);
+        std::memcpy(&w3, p + i + 24, 8);
+        h0 = (h0 ^ w0) * kPrime;
+        h1 = (h1 ^ w1) * kPrime;
+        h2 = (h2 ^ w2) * kPrime;
+        h3 = (h3 ^ w3) * kPrime;
+    }
+    h = ((h0 ^ (h1 >> 1) ^ (h1 << 63)) * kPrime) ^ ((h2 ^ (h3 >> 3) ^ (h3 << 61)) * kPrime);
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * kPrime;
+    }
+    for (; i < n; ++i) { h ^= p[i]; h *= kPrime; }
     return h;
 }
 

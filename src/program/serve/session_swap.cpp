@@ -492,7 +492,12 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         if (words.empty() || words.size() % 2 != 0) fail = usage;
         const auto read_image = [&](size_t i, std::vector<uint8_t>& bytes) {
             if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
-                uint8_t buf[16384];
+                if (std::fseek(fi, 0, SEEK_END) == 0) {
+                    const long sz = std::ftell(fi);
+                    if (sz > 0 && std::fseek(fi, 0, SEEK_SET) == 0) bytes.reserve((size_t) sz);
+                    else std::rewind(fi);
+                }
+                uint8_t buf[65536];
                 for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
                     bytes.insert(bytes.end(), buf, buf + got);
                 std::fclose(fi);
