@@ -22,6 +22,7 @@
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -790,6 +791,108 @@ void test_vision() {
     for (void* x : {(void*) d_qkv, (void*) d_q, (void*) d_k, (void*) d_v, (void*) d_s, (void*) d_p, (void*) d_x, (void*) d_u,
                     (void*) d_gu, (void*) d_h})
         cudaFree(x);
+
+    // FP16 vision kernels: v_stage_bf16_to_f16, v_rms_f16_scaled, v_rms_f16_from_f16, v_qkv_rope_f16, v_flash_attn_f16,
+    // v_swiglu_f16, v_gelu_f16.
+    auto f16_to_f = [](uint16_t u) -> float {
+        __half_raw r{u};
+        return __half2float(__half(r));
+    };
+    auto f_to_f16 = [](float v) -> uint16_t { return __half_raw(__float2half_rn(v)).x; };
+    auto f_to_bf16 = [](float v) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    };
+    {
+        auto wf = rnd(1024, -1.5f, 1.5f, 64);
+        std::vector<uint16_t> wb(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) wb[i] = f_to_bf16(wf[i]);
+        uint16_t* dw = dev(wb);
+        float sc = 0.f;
+        expect(v_stage_bf16_to_f16(dw, wb.size(), sc, nullptr) && sc > 0.f, "v_stage_bf16_to_f16 ok");
+        auto w16 = host(dw, wb.size());
+        double werr = 0;
+        for (size_t i = 0; i < wf.size(); ++i)
+            werr = std::max(werr, (double) std::fabs(f16_to_f(w16[i]) * sc - bf16(wb[i])));
+        expect(werr < 1e-4, "v_stage_bf16_to_f16 values");
+        cudaFree(dw);
+    }
+    for (int fhd : {64, 128}) {
+        const int fgx = 11, fgy = 13, fn = fgx * fgy, fh = 2, fw = fh * fhd;   // fn = 143 (partial tiles)
+        auto fqkv_f = rnd((size_t) fn * 3 * fw, -1.5f, 1.5f, 65 + fhd);
+        std::vector<uint16_t> fqkv_h(fqkv_f.size());
+        for (size_t i = 0; i < fqkv_f.size(); ++i) fqkv_h[i] = f_to_f16(fqkv_f[i]);
+        uint16_t *dqkv = dev(fqkv_h), *dq = zeros<uint16_t>((size_t) fn * fw), *dk = zeros<uint16_t>((size_t) fn * fw),
+                 *dv = zeros<uint16_t>((size_t) fn * fw), *dout = zeros<uint16_t>((size_t) fn * fw);
+        v_qkv_rope_f16(dqkv, fn, fgx, fh, fhd, theta, dq, dk, dv, nullptr);
+        const float attn_sc = 1.f / std::sqrt((float) fhd);
+        v_flash_attn_f16(dq, dk, dv, fn, fh, fhd, attn_sc, dout, nullptr);
+        auto hq = host(dq, (size_t) fn * fw), hk = host(dk, (size_t) fn * fw), hv = host(dv, (size_t) fn * fw),
+             ho = host(dout, (size_t) fn * fw);
+        double fa_err = 0;
+        for (int h_i = 0; h_i < fh; ++h_i) {
+            for (int r : {0, 17, 63, 64, 127, 128, fn - 1}) {
+                std::vector<double> scs(fn);
+                double mx = -1e300;
+                for (int k_i = 0; k_i < fn; ++k_i) {
+                    double dot = 0;
+                    for (int d = 0; d < fhd; ++d)
+                        dot += (double) f16_to_f(hq[((size_t) h_i * fn + r) * fhd + d]) *
+                               (double) f16_to_f(hk[((size_t) h_i * fn + k_i) * fhd + d]);
+                    scs[k_i] = dot * attn_sc;
+                    mx = std::max(mx, scs[k_i]);
+                }
+                double sum = 0;
+                for (int k_i = 0; k_i < fn; ++k_i) { scs[k_i] = std::exp(scs[k_i] - mx); sum += scs[k_i]; }
+                for (int d = 0; d < fhd; ++d) {
+                    double ref = 0;
+                    for (int k_i = 0; k_i < fn; ++k_i)
+                        ref += (scs[k_i] / sum) * (double) f16_to_f(hv[((size_t) h_i * fn + k_i) * fhd + d]);
+                    fa_err = std::max(fa_err, std::fabs(f16_to_f(ho[(size_t) r * fw + h_i * fhd + d]) - ref));
+                }
+            }
+        }
+        expect(fa_err < 3e-3, fhd == 128 ? "v_flash_attn_f16 hd128" : "v_flash_attn_f16 hd64");
+        for (void* p_ : {(void*) dqkv, (void*) dq, (void*) dk, (void*) dv, (void*) dout}) cudaFree(p_);
+    }
+    {
+        const int rn = 5, rw = 64;
+        auto rx = rnd((size_t) rn * rw, -3.f, 3.f, 68), rwt = rnd(rw, 0.5f, 1.5f, 69);
+        float *dx = dev(rx), *dwt = dev(rwt);
+        uint16_t *d16 = zeros<uint16_t>(rx.size()), *do16 = zeros<uint16_t>(rx.size());
+        v_rms_f16_scaled(dx, dwt, rn, rw, 1e-5f, 1.f / 16.f, d16, nullptr);
+        v_rms_f16_from_f16(d16, dwt, rn, rw, 1e-5f / 256.f, do16, nullptr);
+        auto h16 = host(d16, rx.size()), ho16 = host(do16, rx.size());
+        double rerr = 0;
+        for (int r = 0; r < rn; ++r) {
+            double ss = 0;
+            for (int c = 0; c < rw; ++c) { double v = f16_to_f(h16[(size_t) r * rw + c]); ss += v * v; }
+            double inv = 1.0 / std::sqrt(ss / rw + 1e-5 / 256.0);
+            for (int c = 0; c < rw; ++c)
+                rerr = std::max(rerr, std::fabs(f16_to_f(ho16[(size_t) r * rw + c]) -
+                                                f16_to_f(h16[(size_t) r * rw + c]) * inv * rwt[c]));
+        }
+        expect(rerr < 4e-3, "v_rms_f16_from_f16");
+        for (void* p_ : {(void*) dx, (void*) dwt, (void*) d16, (void*) do16}) cudaFree(p_);
+    }
+    {
+        auto guf = rnd(4 * 2 * 64, -2.f, 2.f, 70);
+        std::vector<uint16_t> guh(guf.size());
+        for (size_t i = 0; i < guf.size(); ++i) guh[i] = f_to_f16(guf[i] * 0.25f);
+        uint16_t *dgu = dev(guh), *dact = zeros<uint16_t>(4 * 64);
+        v_swiglu_f16(dgu, 4, 64, 4.f, 1.f / 16.f, dact, nullptr);
+        auto hact = host(dact, 4 * 64);
+        double serr = 0;
+        for (int r = 0; r < 4; ++r)
+            for (int i = 0; i < 64; ++i) {
+                double g = f16_to_f(guh[r * 128 + i]) * 4.0, u = f16_to_f(guh[r * 128 + 64 + i]) * 4.0;
+                double ref = (g * sig(g) * u) / 16.0;
+                serr = std::max(serr, std::fabs(f16_to_f(hact[r * 64 + i]) - ref));
+            }
+        expect(serr < 4e-3, "v_swiglu_f16");
+        cudaFree(dgu); cudaFree(dact);
+    }
 }
 
 

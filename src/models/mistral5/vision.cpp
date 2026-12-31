@@ -10,18 +10,23 @@
 #include "models/mistral5/pack.hpp"
 
 #include <cublas_v2.h>
+#include <cublasLt.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <future>
+#include <map>
 #include <mutex>
 #include <thread>
+#include <tuple>
 
 namespace basalt::models::mistral5 {
 
@@ -30,6 +35,10 @@ namespace {
 constexpr int kCell = 28;                 // pixels a merged cell spans (14-pixel patches, 2x2)
 constexpr int kQueryBlock = 256;          // the attention's query rows a pass
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
+constexpr float kResScale = 1.f / 16.f;   // FP16 residual stream scale (range +/- 1,048,064)
+constexpr float kResEpsScale = kResScale * kResScale;
+constexpr float kGuScale = 0.25f;         // FP16 gate|up scale before SwiGLU (range +/- 262,016)
+constexpr float kActScale = 1.f / 16.f;   // FP16 SwiGLU output scale (range +/- 1,048,064)
 // mistral_common's DATASET_MEAN and DATASET_STD
 constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
 constexpr float kStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
@@ -40,6 +49,39 @@ bool vision_flash_on(int hd) {
     if (hd != 64 && hd != 128) return false;
     const char* e = std::getenv("MISTRAL5_VISION_FLASH");
     return !e || e[0] != '0';
+}
+
+bool vision_res_f32_env() {
+    const char* e = std::getenv("MISTRAL5_VISION_RES_F32");
+    return e && e[0] == '1';
+}
+
+// CPU fallback for non-resident streaming weights: exact power-of-two scale + BF16->FP16 in place.
+bool stage_vision_weights_cpu(uint16_t* w, size_t count, float& scale) {
+    uint16_t peak = 0;
+    for (size_t i = 0; i < count; ++i) peak = std::max(peak, (uint16_t) (w[i] & 0x7fff));
+    if (peak >= 0x7f80) return false;
+    const int shift = std::min(24, 15 - ((int) (peak >> 7) - 127));
+    const unsigned bias = (127 - 15 - shift) << 7;
+    scale = std::ldexp(1.f, -shift);
+    const float up = std::ldexp(1.f, shift);
+    constexpr size_t block = 1024;
+    for (size_t b = 0; b < count; b += block) {
+        const size_t end = std::min(b + block, count);
+        uint16_t low = 0x7fff;
+        for (size_t i = b; i < end; ++i) low = std::min(low, (uint16_t) (w[i] & 0x7fff));
+        if (low >= bias + 128) {
+            for (size_t i = b; i < end; ++i)
+                w[i] = (uint16_t) ((w[i] & 0x8000u) | (((w[i] & 0x7fffu) - bias) << 3));
+        } else {
+            for (size_t i = b; i < end; ++i) {
+                const float x = std::bit_cast<float>((uint32_t) w[i] << 16);
+                const __half_raw h = __float2half_rn(x * up);
+                w[i] = h.x;
+            }
+        }
+    }
+    return true;
 }
 
 template<class Fn>
@@ -190,6 +232,8 @@ struct ImageEncoder::Impl {
     int W = 0, F = 0, heads = 0, hd = 0, patch = 0, image = 0, layers = 0, E = 0;
     float theta = 1e4f, eps = 1e-5f, text_eps = 1e-5f;
     LayerSlices ls;
+    float adapter_scale = 1.f;
+    std::vector<float> layer_scale;
     // the global tensors' offsets in `globals`
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
     uint8_t* host = nullptr;   // page-locked: globals plus either all layers (pinned_all) or 2 streaming staging buffers
@@ -201,6 +245,22 @@ struct ImageEncoder::Impl {
     // Opened at staging, before the expert tier fills the card: cublasCreate takes device memory outside the encode's
     // region, which a full card cannot give while a picture is read.
     cublasHandle_t blas = nullptr;
+    cublasLtHandle_t lt = nullptr;
+    struct LtPlan {
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+        bool valid = false;
+        void destroy() {
+            if (la) { cublasLtMatrixLayoutDestroy(la); la = nullptr; }
+            if (lb) { cublasLtMatrixLayoutDestroy(lb); lb = nullptr; }
+            if (lc) { cublasLtMatrixLayoutDestroy(lc); lc = nullptr; }
+            if (desc) { cublasLtMatmulDescDestroy(desc); desc = nullptr; }
+            valid = false;
+        }
+    };
+    using LtKey = std::tuple<int, int, int, int, int>;   // (rows, in, outn, out_t, accumulate)
+    std::map<LtKey, LtPlan> lt_cache;
     mutable std::mutex run_mu;
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
@@ -241,7 +301,10 @@ struct ImageEncoder::Impl {
     }
 
     ~Impl() {
+        for (auto& kv : lt_cache) kv.second.destroy();
+        lt_cache.clear();
         destroy_streams();
+        if (lt) cublasLtDestroy(lt);
         if (blas) cublasDestroy(blas);
         if (dev_weights) cudaFree(dev_weights);
         if (host) cudaFreeHost(host);
@@ -437,10 +500,22 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
             }
         }
     }
-    if (direct_resident && !cuda_ok(cudaMemcpy(m->dev_weights, globals_dst, m->g_bytes, cudaMemcpyHostToDevice),
-                                    "uploading encoder globals", err))
+    if (direct_resident) {
+        if (!cuda_ok(cudaMemcpy(m->dev_weights, globals_dst, m->g_bytes, cudaMemcpyHostToDevice),
+                     "uploading encoder globals", err))
+            return false;
+        if (!v_stage_bf16_to_f16((uint16_t*) (m->dev_weights + m->g_merger), (m->g_bytes - m->g_merger) / 2,
+                                 m->adapter_scale, nullptr)) {
+            err = "non-finite encoder weights";
+            return false;
+        }
+    } else if (!stage_vision_weights_cpu((uint16_t*) (m->host + m->g_merger), (m->g_bytes - m->g_merger) / 2,
+                                         m->adapter_scale)) {
+        err = "non-finite encoder weights";
         return false;
+    }
     if (m->pinned_all) {
+        m->layer_scale.resize((size_t) m->layers, 1.f);
         for (int l = 0; l < m->layers; ++l) {
             uint8_t* base = direct_resident ? stage_buf.data() : (m->host + m->g_bytes + (uint64_t) l * ls.bytes);
             const std::string b = "v.blk." + std::to_string(l) + ".";
@@ -451,10 +526,18 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
                 !read(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm) ||
                 !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm))
                 return false;
-            if (direct_resident &&
-                !cuda_ok(cudaMemcpy(m->dev_weights + m->g_bytes + (uint64_t) l * ls.bytes, base, ls.bytes, cudaMemcpyHostToDevice),
-                         "uploading encoder layer", err))
+            if (direct_resident) {
+                uint8_t* dev_l = m->dev_weights + m->g_bytes + (uint64_t) l * ls.bytes;
+                if (!cuda_ok(cudaMemcpy(dev_l, base, ls.bytes, cudaMemcpyHostToDevice), "uploading encoder layer", err))
+                    return false;
+                if (!v_stage_bf16_to_f16((uint16_t*) dev_l, ls.attn_norm / 2, m->layer_scale[(size_t) l], nullptr)) {
+                    err = "non-finite encoder weights";
+                    return false;
+                }
+            } else if (!stage_vision_weights_cpu((uint16_t*) base, ls.attn_norm / 2, m->layer_scale[(size_t) l])) {
+                err = "non-finite encoder weights";
                 return false;
+            }
         }
     } else {
         m->layer_off.resize((size_t) m->layers);
@@ -480,7 +563,8 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
         }
     }
     if (!blas_ok(cublasCreate(&m->blas), "cublasCreate", err)) return false;
-    cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
+    cublasSetMathMode(m->blas, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
+    if (cublasLtCreate(&m->lt) != CUBLAS_STATUS_SUCCESS) m->lt = nullptr;
     impl_ = std::move(m);
     return true;
 }
@@ -573,13 +657,89 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     }
     const uint8_t* globals_dev = resident ? m.dev_weights : r.globals;
     const float one = 1.f, zero = 0.f;
-    // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
-    auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
-                      cudaDataType out_t, bool accumulate) {
-        return ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
-                                          accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+    // Y[rows][out] (+)= scale * X[rows][in] . Wt[out][in]^T; X, Wt FP16, Y of type `out_t` (FP16 or FP32).
+    // Uses cached cublasLt heuristic selection on sm_121+ so large ViT GEMMs avoid suboptimal Ampere fallback kernels.
+    auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, float scale,
+                      cudaDataType out_t, bool accumulate, void* probe_scratch = nullptr) {
+        if (!ok) return false;
+        const float beta = accumulate ? 1.f : 0.f;
+        if (m.lt) {
+            const Impl::LtKey key{rows_, in, outn, (int) out_t, accumulate ? 1 : 0};
+            auto it = m.lt_cache.find(key);
+            if (it == m.lt_cache.end()) {
+                Impl::LtPlan plan;
+                cublasLtMatmulPreference_t pref = nullptr;
+                const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+                const size_t ws_b = kCublasWorkspace;
+                bool pok = cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+                           cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+                           cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+                           cublasLtMatrixLayoutCreate(&plan.la, CUDA_R_16F, in, outn, in) == CUBLAS_STATUS_SUCCESS &&
+                           cublasLtMatrixLayoutCreate(&plan.lb, CUDA_R_16F, in, rows_, in) == CUBLAS_STATUS_SUCCESS &&
+                           cublasLtMatrixLayoutCreate(&plan.lc, out_t, outn, rows_, outn) == CUBLAS_STATUS_SUCCESS &&
+                           cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+                           cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b)) ==
+                               CUBLAS_STATUS_SUCCESS;
+                cublasLtMatmulHeuristicResult_t hr[16];
+                int got = 0;
+                if (pok && cublasLtMatmulAlgoGetHeuristic(m.lt, plan.desc, plan.la, plan.lb, plan.lc, plan.lc, pref, 16, hr, &got) ==
+                               CUBLAS_STATUS_SUCCESS && got > 0) {
+                    int best_i = -1;
+                    for (int i = 0; i < got; ++i) {
+                        if (hr[i].state == CUBLAS_STATUS_SUCCESS) { best_i = i; break; }
+                    }
+                    // Probe top heuristics once for large ViT GEMMs; never overwrite live Y when accumulate==true.
+                    void* pC = accumulate ? probe_scratch : Y;
+                    if (best_i >= 0 && got > 1 && pC && (int64_t) rows_ * in * outn >= 500000000ll) {
+                        if (accumulate) (void) cudaMemsetAsync(pC, 0, (size_t) rows_ * outn * (out_t == CUDA_R_32F ? 4 : 2), s);
+                        cudaEvent_t ea = nullptr, eb = nullptr;
+                        if (cudaEventCreate(&ea) == cudaSuccess && cudaEventCreate(&eb) == cudaSuccess) {
+                            float best_ms = 1e30f;
+                            for (int i = 0; i < got; ++i) {
+                                if (hr[i].state != CUBLAS_STATUS_SUCCESS) continue;
+                                if (cublasLtMatmul(m.lt, plan.desc, &scale, Wt, plan.la, X, plan.lb, &beta, pC, plan.lc, pC, plan.lc,
+                                                   &hr[i].algo, r.ws, kCublasWorkspace, s) != CUBLAS_STATUS_SUCCESS)
+                                    continue;
+                                if (cudaEventRecord(ea, s) != cudaSuccess) break;
+                                bool run_ok = true;
+                                for (int k = 0; k < 2 && run_ok; ++k)
+                                    run_ok = cublasLtMatmul(m.lt, plan.desc, &scale, Wt, plan.la, X, plan.lb, &beta, pC, plan.lc, pC,
+                                                            plan.lc, &hr[i].algo, r.ws, kCublasWorkspace, s) == CUBLAS_STATUS_SUCCESS;
+                                if (!run_ok || cudaEventRecord(eb, s) != cudaSuccess || cudaEventSynchronize(eb) != cudaSuccess)
+                                    continue;
+                                float ms = 0.f;
+                                if (cudaEventElapsedTime(&ms, ea, eb) == cudaSuccess && ms < best_ms) {
+                                    best_ms = ms;
+                                    best_i = i;
+                                }
+                            }
+                        }
+                        if (ea) cudaEventDestroy(ea);
+                        if (eb) cudaEventDestroy(eb);
+                    }
+                    if (best_i >= 0) {
+                        plan.algo = hr[best_i].algo;
+                        plan.valid = true;
+                    }
+                }
+                if (pref) cublasLtMatmulPreferenceDestroy(pref);
+                if (!plan.valid) plan.destroy();
+                it = m.lt_cache.emplace(key, plan).first;
+            }
+            if (it->second.valid) {
+                const Impl::LtPlan& pl = it->second;
+                ok = blas_ok(cublasLtMatmul(m.lt, pl.desc, &scale, Wt, pl.la, X, pl.lb, &beta, Y, pl.lc, Y, pl.lc,
+                                            &pl.algo, r.ws, kCublasWorkspace, s),
                              "an encoder product", err);
+                return ok;
+            }
+        }
+        ok = blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &scale, Wt, CUDA_R_16F, in, X, CUDA_R_16F,
+                                  in, &beta, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                     "an encoder product", err);
+        return ok;
     };
+    float ring_scale[2]{};
     uint8_t* stage_base = resident ? nullptr : (m.host + m.g_bytes);
     auto fetch = [&](int l) {   // DMA layer l from pinned RAM when pinned_all, else stream through pinned stage[l % 2]
         if (resident || !ok) return;
@@ -615,9 +775,16 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             ok = false;
             return;
         }
+        if (!stage_vision_weights_cpu((uint16_t*) dst, m.ls.attn_norm / 2, ring_scale[b])) {
+            err = "non-finite encoder weights";
+            ok = false;
+            return;
+        }
         ok = cuda_ok(cudaMemcpyAsync(r.layer[b], dst, m.ls.bytes, cudaMemcpyHostToDevice, cs), "streaming a layer", err) &&
              cuda_ok(cudaEventRecord(m.ready[b], cs), "recording an encoder layer transfer", err);
     };
+    const bool use_f16_res = !vision_res_f32_env();
+    uint16_t* x_f16 = (uint16_t*) r.x;
     try {
         if (ok) {
             if (!resident) {
@@ -634,7 +801,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                                             rowsf, CUDA_R_32F, pp, &zero, pl, CUDA_R_32F, W, CUBLAS_COMPUTE_32F,
                                             CUBLAS_GEMM_DEFAULT),
                                "the patch embedding", err);
-            if (ok) kernels::rms_norm_rows(pl, (const float*) (globals_dev + m.g_ln_pre), r.x, n, W, m.eps, s);
+            if (ok) {
+                if (use_f16_res) v_rms_f16_scaled(pl, (const float*) (globals_dev + m.g_ln_pre), n, W, m.eps, kResScale, x_f16, s);
+                else kernels::rms_norm_rows(pl, (const float*) (globals_dev + m.g_ln_pre), r.x, n, W, m.eps, s);
+            }
         }
         for (int l = 0; ok && l < m.layers; ++l) {
             if (resident && on_yield && l > 0 && (l % 5) == 0) {
@@ -650,43 +820,60 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 break;
             }
             const uint8_t* L = resident ? (m.dev_weights + m.g_bytes + (uint64_t) l * m.ls.bytes) : r.layer[b];
+            const float lscale = m.pinned_all ? m.layer_scale[(size_t) l] : ring_scale[b];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
             uint16_t* qkv = (uint16_t*) r.big;
-            v_rms_bf16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
-            if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_16BF, false)) break;
-            v_qkv_rope_bf16(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
+            if (use_f16_res) v_rms_f16_from_f16(x_f16, (const float*) (L + m.ls.attn_norm), n, W, m.eps * kResEpsScale, r.h, s);
+            else v_rms_f16_scaled(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, 1.f, r.h, s);
+            if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, lscale, CUDA_R_16F, false)) break;
+            v_qkv_rope_f16(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
             const float scale = 1.f / std::sqrt((float) hd);
             if (vision_flash_on(hd)) {
-                v_flash_attn_bf16(r.q, r.k, r.v, n, H, hd, scale, r.h, s);
+                v_flash_attn_f16(r.q, r.k, r.v, n, H, hd, scale, r.h, s);
             } else {
-                // fallback: materialize scores [H][qb][n] fp32, then probabilities BF16 after them
+                // fallback: head-major q/k/v [H][n][hd], materialize scores [H][qb][n] fp32
                 for (int q0 = 0; ok && q0 < n; q0 += kQueryBlock) {
                     const int qb = std::min(kQueryBlock, n - q0);
                     float* sc = (float*) r.big;
                     uint16_t* pr = (uint16_t*) (r.big + (uint64_t) H * qb * n * 4);
-                    ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, qb, hd, &scale, r.k, CUDA_R_16BF, W,
-                                                            hd, r.q + (size_t) q0 * W, CUDA_R_16BF, W, hd, &zero, sc, CUDA_R_32F, n,
-                                                            (long long) qb * n, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                    ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, qb, hd, &scale, r.k, CUDA_R_16F, hd,
+                                                            (long long) n * hd, r.q + (size_t) q0 * hd, CUDA_R_16F, hd,
+                                                            (long long) n * hd, &zero, sc, CUDA_R_32F, n, (long long) qb * n, H,
+                                                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                                  "the encoder's scores", err);
                     if (!ok) break;
-                    v_softmax_bf16(sc, (int64_t) H * qb, n, pr, s);
-                    ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, qb, n, &one, r.v, CUDA_R_16BF, W, hd,
-                                                            pr, CUDA_R_16BF, n, (long long) qb * n, &zero, r.h + (size_t) q0 * W,
-                                                            CUDA_R_16BF, W, hd, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                    v_softmax_f16(sc, (int64_t) H * qb, n, pr, s);
+                    ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, qb, n, &one, r.v, CUDA_R_16F, hd,
+                                                            (long long) n * hd, pr, CUDA_R_16F, n, (long long) qb * n, &zero,
+                                                            r.h + (size_t) q0 * W, CUDA_R_16F, W, hd, H, CUBLAS_COMPUTE_32F,
+                                                            CUBLAS_GEMM_DEFAULT),
                                  "the encoder's attention", err);
                 }
             }
-            if (!linear(r.h, L + m.ls.out, r.x, n, W, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
-            v_rms_bf16(r.x, (const float*) (L + m.ls.ffn_norm), n, W, m.eps, r.h, s);
-            // the MLP a chunk of rows at a time: gate|up BF16, then the gated product BF16 after it
+            if (use_f16_res) {
+                if (!linear(r.h, L + m.ls.out, x_f16, n, W, W, lscale * kResScale, CUDA_R_16F, true, r.q)) break;
+                v_rms_f16_from_f16(x_f16, (const float*) (L + m.ls.ffn_norm), n, W, m.eps * kResEpsScale, r.h, s);
+            } else {
+                if (!linear(r.h, L + m.ls.out, r.x, n, W, W, lscale, CUDA_R_32F, true, r.big)) break;
+                v_rms_f16_scaled(r.x, (const float*) (L + m.ls.ffn_norm), n, W, m.eps, 1.f, r.h, s);
+            }
+            // the MLP a chunk of rows at a time: gate|up FP16 (/4), then the gated product FP16 (/16) after it
             const int chunk = (int) std::max<uint64_t>(1, std::min<uint64_t>(n, r.big_bytes / ((uint64_t) F * 6)));
             for (int r0 = 0; ok && r0 < n; r0 += chunk) {
                 const int rc = std::min(chunk, n - r0);
                 uint16_t* gu = (uint16_t*) r.big;
                 uint16_t* act = gu + (size_t) rc * 2 * F;
-                if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, CUDA_R_16BF, CUDA_R_16BF, false)) break;
-                v_swiglu_bf16(gu, rc, F, act, s);
-                if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
+                if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, lscale * kGuScale, CUDA_R_16F, false)) break;
+                v_swiglu_f16(gu, rc, F, 1.f / kGuScale, kActScale, act, s);
+                if (use_f16_res) {
+                    if (!linear(act, L + m.ls.down, x_f16 + (size_t) r0 * W, rc, F, W, lscale * (kResScale / kActScale),
+                                CUDA_R_16F, true, r.q))
+                        break;
+                } else {
+                    if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, lscale / kActScale, CUDA_R_32F, true,
+                                nullptr))
+                        break;
+                }
             }
             if (!resident) {
                 if (ok && !cuda_ok(cudaEventRecord(m.freed[b], s), "recording encoder layer completion", err)) {
@@ -698,17 +885,24 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         }
         if (ok) {
             // the 2x2 merge, then the adapter: gelu(x . in^T) . out^T
-            v_rms_bf16(r.x, (const float*) (globals_dev + m.g_pre_proj), n, W, m.text_eps, r.h, s);
+            if (use_f16_res)
+                v_rms_f16_from_f16(x_f16, (const float*) (globals_dev + m.g_pre_proj), n, W, m.text_eps * kResEpsScale, r.h, s);
+            else
+                v_rms_f16_scaled(r.x, (const float*) (globals_dev + m.g_pre_proj), n, W, m.text_eps, 1.f, r.h, s);
             v_unfold2(r.h, gx, gy, W, r.q, s);
-            linear(r.q, globals_dev + m.g_merger, r.k, nm, 4 * W, W, CUDA_R_16BF, CUDA_R_16BF, false);
+            linear(r.q, globals_dev + m.g_merger, r.k, nm, 4 * W, W, m.adapter_scale, CUDA_R_16F, false);
             float* a = (float*) r.big;
-            linear(r.k, globals_dev + m.g_ad_in, a, nm, W, E, CUDA_R_16BF, CUDA_R_32F, false);
-            if (ok) v_gelu_bf16(a, (int64_t) nm * E, r.v, s);
+            linear(r.k, globals_dev + m.g_ad_in, a, nm, W, E, m.adapter_scale, CUDA_R_32F, false);
+            if (ok) v_gelu_f16(a, (int64_t) nm * E, r.v, s);
             float* y = a + (size_t) nm * E;
-            linear(r.v, globals_dev + m.g_ad_out, y, nm, E, E, CUDA_R_16BF, CUDA_R_32F, false);
+            linear(r.v, globals_dev + m.g_ad_out, y, nm, E, E, m.adapter_scale, CUDA_R_32F, false);
             out.resize((size_t) nm * E);
             ok = ok && cuda_ok(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err) &&
                  cuda_ok(cudaStreamSynchronize(s), "the encoder", err);
+            if (ok && !std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); })) {
+                err = "non-finite encoder output";
+                ok = false;
+            }
         }
     } catch (const std::exception& e) {
         err = e.what();

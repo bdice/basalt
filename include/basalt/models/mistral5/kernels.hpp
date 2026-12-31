@@ -456,6 +456,7 @@ void v_qkv_rope_bf16(const uint16_t* qkv, int rows, int gx, int heads, int hd, f
                      uint16_t* v, void* stream);
 /// Softmax of each of `rows` rows of n fp32 scores to BF16 probabilities.
 void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream);
+void v_softmax_f16(const float* s, int64_t rows, int n, uint16_t* p, void* stream);
 void v_flash_attn_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, int n, int heads, int hd, float scale,
                        uint16_t* out, void* stream);
 /// silu(gu[r][0..f)) * gu[r][f..2f) to BF16 [rows][f].
@@ -466,6 +467,22 @@ void v_swiglu_bf16(const uint16_t* gu, int rows, int f, uint16_t* out, void* str
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream);
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
+/// Stage a device BF16 weight slice [count] into scaled FP16 in place, setting `scale` (power of two). False on non-finite.
+bool v_stage_bf16_to_f16(uint16_t* w, uint64_t count, float& scale, void* stream);
+/// rms(x[r]) * w * scale (eps) rounded to FP16: x [rows][n] fp32, out [rows][n] FP16 (as uint16_t).
+void v_rms_f16_scaled(const float* x, const float* w, int rows, int n, float eps, float scale, uint16_t* out, void* stream);
+/// rms(x[r]) * w (eps) rounded to FP16: x [rows][n] FP16 (as uint16_t), out [rows][n] FP16.
+void v_rms_f16_from_f16(const uint16_t* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream);
+/// Fused q|k|v [rows][3 * heads * hd] FP16 to head-major [heads][rows][hd] FP16 q, k, v with 2D RoPE on q and k.
+void v_qkv_rope_f16(const uint16_t* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k,
+                    uint16_t* v, void* stream);
+/// Bidirectional FlashAttention-2 on head-major FP16 q, k, v [heads][n][hd] -> row-major [n][heads * hd] FP16 out.
+void v_flash_attn_f16(const uint16_t* q, const uint16_t* k, const uint16_t* v, int n, int heads, int hd, float scale,
+                      uint16_t* out, void* stream);
+/// silu(gu[r][0..f) * in_scale) * (gu[r][f..2f) * in_scale) * out_scale to FP16 [rows][f].
+void v_swiglu_f16(const uint16_t* gu, int rows, int f, float in_scale, float out_scale, uint16_t* out, void* stream);
+/// gelu (tanh form) of fp32 rows to FP16.
+void v_gelu_f16(const float* x, int64_t count, uint16_t* out, void* stream);
 
 // ---- 2-GPU tensor parallelism (src/models/mistral5/kernels/tp_ops.cu, prefill_tp2_ops.cu, gdp_scan_tc.cu) -------------
 
