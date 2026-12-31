@@ -150,7 +150,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             all_vhead_safe = all_vhead_safe && safe;
         }
     }
-    batch_capture_ok_ = all_uniform && (rows0 == 1 || rows0 == 2);
+    batch_capture_ok_ = all_uniform && (rows0 >= 1 && rows0 <= 3);
     const bool can_vh = any_head_ && m_.vproxy() && m_.vhead_scratch() &&
                         bk::mx_vhead_supported(g_.n_embd, (int) m_.head().rows, v.w.rows);
     batch_vhead_ = (can_vh && all_vhead_greedy) ? 1 : ((can_vh && all_vhead_safe) ? 2 : 0);

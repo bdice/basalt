@@ -188,7 +188,7 @@ void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, co
         }();
         cublasLtMatmulHeuristicResult_t res[8]{};
         int nres = 0;
-        const int want = sm121_lt_tune && !nv4 && N >= 4096 ? 8 : 1;
+        const int want = sm121_lt_tune && N >= 4096 ? 8 : 1;
         const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, local.desc, local.lA, local.lB, local.lC, local.lC,
                                                                  pref, want, res, &nres);
         cublasLtMatmulPreferenceDestroy(pref);
@@ -200,7 +200,19 @@ void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, co
             throw std::runtime_error("mistral5 prompt lt_gemm: heuristic failed (" + std::to_string((int) hs) + ")");
         }
         int pick = 0;
-        if (sm121_lt_tune && !nv4 && N >= 4096 && nres > 1) {
+        if (sm121_lt_tune && nv4 && N >= 4096 && nres > 1) {
+            // Probed cold-L2 SM121 NVFP4 cuBLASLt heuristic override (0 ULP):
+            // id=70 tile=20 sk=1 swz=1 beats default swz=0 by -0.66 ms on 18432x32768x3072 (-74 ms @ 131K).
+            for (int i = 0; i < nres; ++i) {
+                int id = 0, tile = 0, sk = 1, swz = 0;
+                size_t sz = 0;
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sz);
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swz, sizeof(swz), &sz);
+                if (id == 70 && tile == 20 && sk == 1 && swz == 1) { pick = i; break; }
+            }
+        } else if (sm121_lt_tune && !nv4 && N >= 4096 && nres > 1) {
             // Probed cold-L2 SM121 cuBLASLt heuristic overrides (zero runtime tuning cost):
             // - FP32-output sdsa.qkv (M>=4096, K<=4096, N>=32768): id=67 tile=24 cust=23
             // - BF16-output sh.dn/sdsa.out (M==3072, K==4096, N>=32768): id=67 tile=24 cust=31

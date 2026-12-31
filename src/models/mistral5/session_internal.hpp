@@ -253,7 +253,7 @@ public:
         if (!is_sm121 || slots <= 1) return m_.batch_rows();
         static const int cap5 = [] {
             if (const char* e = std::getenv("MISTRAL5_ROUND_ROWS_5")) return std::atoi(e);
-            return -8;
+            return 2;
         }();
         if (slots >= 5) {
             if (cap5 == -8) return std::min(m_.batch_rows(), std::max(slots, 8));
