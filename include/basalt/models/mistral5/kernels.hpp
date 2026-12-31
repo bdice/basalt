@@ -617,10 +617,18 @@ bool gdp_scan_tc_prompt_bf16(const uint16_t* conv, int64_t ld, const float* ab, 
                              float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
                              size_t scratch_bytes);
 size_t gdp_wy_scratch_bytes(int rows, int heads);
+size_t gdp_wy_ring_scratch_bytes(int heads);
 void gdp_wy_prefill_bf16(const uint16_t* proj, int64_t ld, const float* conv_w, const float* conv_state,
                          const float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                          float* state, int rows, const GdpShape& s, float* out, void* scratch, void* stream,
                          bool state_from_proj);
+/// Persistent 4*heads-CTA L2-ring WY prefill with fused gate+RMSNorm+128x4 MXFP8 output (0 ULP).
+/// Returns false without launching if GPU occupancy/scratch cannot guarantee co-resident ring CTAs.
+bool gdp_wy_prefill_ring_mxfp8_bf16(const uint16_t* proj, int64_t ld, const float* conv_w, const float* conv_state,
+                                    const float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
+                                    const float* norm_w, float eps, float* state, int rows, const GdpShape& s,
+                                    uint8_t* codes, uint8_t* scales, int row_off, void* scratch, size_t scratch_bytes,
+                                    void* stream);
 void gdp_conv_commit_bf16(const uint16_t* in, int64_t ld, float* state, int rows, const GdpShape& s, void* stream);
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,

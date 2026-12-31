@@ -285,14 +285,20 @@ bool Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             auto* xq_c = static_cast<uint8_t*>(prompt_->input_planes());
             uint8_t* lt_sc = prompt_->lt_scales();
             const auto run_l2_range = [&](float* st_s, float* cst_s, int seg_r0, int seg_rows) {
-                for (int off = 0; off < seg_rows; off += gdp_slice_cfg) {
-                    const int r0 = seg_r0 + off;
-                    const int n = std::min(gdp_slice_cfg, seg_rows - off);
-                    gdp_wy_prefill_bf16(p16 + (size_t) r0 * P, P, b.gdp.conv, cst_s, ab + (size_t) r0 * lab, lab,
-                                        b.gdp.a_log, b.gdp.dt_bias, st_s, n, s, w.go, tc_scr, stream_,
-                                        off >= s.conv - 1);
-                    gdp_gate_norm_mxfp8_bf16(w.go, p16 + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
-                                             xq_c + (size_t) r0 * oc, lt_sc, stream_, true, r0);
+                if (!gdp_wy_prefill_ring_mxfp8_bf16(p16 + (size_t) seg_r0 * P, P, b.gdp.conv, cst_s,
+                                                    ab + (size_t) seg_r0 * lab, lab, b.gdp.a_log, b.gdp.dt_bias,
+                                                    b.gdp.norm, g_.rms_eps, st_s, seg_rows, s,
+                                                    xq_c + (size_t) seg_r0 * oc, lt_sc, seg_r0,
+                                                    tc_scr, tc_bytes, stream_)) {
+                    for (int off = 0; off < seg_rows; off += gdp_slice_cfg) {
+                        const int r0 = seg_r0 + off;
+                        const int n = std::min(gdp_slice_cfg, seg_rows - off);
+                        gdp_wy_prefill_bf16(p16 + (size_t) r0 * P, P, b.gdp.conv, cst_s, ab + (size_t) r0 * lab, lab,
+                                            b.gdp.a_log, b.gdp.dt_bias, st_s, n, s, w.go, tc_scr, stream_,
+                                            off >= s.conv - 1);
+                        gdp_gate_norm_mxfp8_bf16(w.go, p16 + (size_t) r0 * P + cc, P, b.gdp.norm, g_.rms_eps, n, s,
+                                                 xq_c + (size_t) r0 * oc, lt_sc, stream_, true, r0);
+                    }
                 }
                 gdp_conv_commit_bf16(p16 + (size_t) seg_r0 * P, P, cst_s, seg_rows, s, stream_);
             };
