@@ -250,7 +250,9 @@ private:
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_[kStageRing] = {};
     int stage_slot_ = 0;
-    int32_t* io_h_ = nullptr;           // pinned [kStageRing][2][kMaxChunk]
+    int32_t* io_h_ = nullptr;           // pinned [kStageRing][2][kMaxChunk] + trailing [kStageRing][2] bounds1_h_
+    int32_t* bounds1_h_ = nullptr;      // pinned [kStageRing][2]: stream-ordered staging for plan_rows()
+    int bounds1_slot_ = 0;
     PromptBuffers bufs_;
     int banks_ = 2;
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan

@@ -338,6 +338,7 @@ BatchScratch::~BatchScratch() {
     if (gseg_h) cudaFreeHost(gseg_h);
     if (seg_of_h) cudaFreeHost(seg_of_h);
     if (tap_row_h) cudaFreeHost(tap_row_h);
+    if (draw_ids_h) cudaFreeHost(draw_ids_h);
     if (picks_h) cudaFreeHost(picks_h);
 }
 
@@ -385,6 +386,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.draw_ids_h, (size_t) 2 * kBatchCap * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess) {
+        b.draw_ids_h = nullptr;
+        err = "cannot pin the batch's draw seeds";
         return false;
     }
     if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {

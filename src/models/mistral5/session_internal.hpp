@@ -146,6 +146,7 @@ struct BatchScratch {
     float** tap_row = nullptr;            // device [kBatchCap]: each row's session tap destination
     float** tap_row_h = nullptr;          // pinned [kStage][kBatchCap]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
+    uint64_t* draw_ids_h = nullptr;       // pinned [2][kBatchCap]: stream-ordered staging for draw_ids
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window

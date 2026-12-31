@@ -187,11 +187,13 @@ bool PromptPath::init(std::string& err) {
             err = "cannot create the prompt's staging events";
             return false;
         }
-    if (cudaHostAlloc((void**) &io_h_, (size_t) kStageRing * 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
+    const size_t io_elems = (size_t) kStageRing * 2 * kMaxChunk;
+    if (cudaHostAlloc((void**) &io_h_, (io_elems + (size_t) kStageRing * 2) * 4, cudaHostAllocDefault) != cudaSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
     }
+    bounds1_h_ = io_h_ + io_elems;
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
         err = "cannot open cuBLAS for the prompt path";
@@ -998,8 +1000,12 @@ void PromptPath::start(cudaStream_t st) {
 // The one-matrix plan of a chunk's `rows` rows (bounds {0, rows} and its GEMM blocks), written when the rows change.
 void PromptPath::plan_rows(int rows, cudaStream_t st) {
     if (rows == plan_rows_) return;
-    const int32_t b[2] = {0, rows};
-    cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
+    const int slot = bounds1_slot_;
+    bounds1_slot_ = (bounds1_slot_ + 1) % kStageRing;
+    int32_t* b = bounds1_h_ + (size_t) slot * 2;
+    b[0] = 0;
+    b[1] = rows;
+    cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);
     mx::plan_blocks(bounds1_, 1, blk1_, st);
     plan_rows_ = rows;
 }

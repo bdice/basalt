@@ -165,7 +165,6 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     adapted_ = adapter_ >= 0;   // (a batch's rows are all the base model's or all adapters')
     for (const Seg& sg : segs_)
         if (adapted_) std::fill_n(io + 2 * b.w.R + sg.row0, sg.rows, sg.s->adapter_);
-    cudaMemcpyAsync(b.w.io, io, (size_t) (adapted_ ? 3 : 2) * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
     stage_row_kv(slot, false);
     cudaEventRecord(b.stage_ev[slot], stream_);
     return check(err);
@@ -184,8 +183,10 @@ void Session::stage_row_kv(int slot, bool mtp) {
                 for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
-    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
-    if (mtp) return;
+    if (mtp) {
+        cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+        return;
+    }
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     uint8_t* seg_of = b.seg_of_h + (size_t) slot * kBatchCap;
     float** tap_row = b.tap_row_h + (size_t) slot * kBatchCap;
@@ -202,11 +203,26 @@ void Session::stage_row_kv(int slot, bool mtp) {
         }
         end = std::max(end, segs_[i].row0 + segs_[i].rows);
     }
+    int32_t* io = b.io_h + batch_io_slot_offset(slot, b.w.R);
+    const size_t io_bytes = (size_t) (adapted_ ? 3 : 2) * b.w.R * 4;
+#if CUDART_VERSION >= 13000
+    void* dsts[5] = {b.w.io, b.row_kv + first, b.gseg, b.seg_of, b.tap_row};
+    const void* srcs[5] = {io, h + first, gs, seg_of, tap_row};
+    size_t sizes[5] = {io_bytes, n * sizeof(void*), segs_.size() * sizeof(GdpSeg), (size_t) end, (size_t) end * sizeof(float*)};
+    const size_t count = end > 0 ? 5 : 3;
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t attr_idx = 0;
+    cudaMemcpyBatchAsync(dsts, srcs, sizes, count, &attr, &attr_idx, 1, stream_);
+#else
+    cudaMemcpyAsync(b.w.io, io, io_bytes, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
     if (end > 0) {
         cudaMemcpyAsync(b.seg_of, seg_of, (size_t) end, cudaMemcpyHostToDevice, stream_);
         cudaMemcpyAsync(b.tap_row, tap_row, (size_t) end * sizeof(float*), cudaMemcpyHostToDevice, stream_);
     }
+#endif
 }
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
@@ -425,7 +441,8 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     bk::SamplerParams shared = own[0];
     shared.row_seeds = bs.draw_ids;
     shared.row_counters = bs.draw_ids + kBatchCap;
-    if (cudaMemcpyAsync(bs.draw_ids, ids, sizeof(ids), cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
+    std::memcpy(bs.draw_ids_h, ids, sizeof(ids));
+    if (cudaMemcpyAsync(bs.draw_ids, bs.draw_ids_h, sizeof(ids), cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
         err = "the pick failed";
         return false;
     }
