@@ -384,6 +384,296 @@ __global__ void native_q40_tma_fullk_slab_exact_kernel(const Q40Block* __restric
 #endif
 }
 
+// SM89+/SM121 INT8 Tensor Core (mma.m16n8k32.s32.s8.s8.s32) Q4_0 x Q8_1 GEMM for ncols in 9..32 (n_in > 4096).
+// 128 threads (4 warps: 2 on M=32 rows x 2 on K), 2-stage cp.async (K_TILE=8 blocks = 256 elems, 4608B W/stage).
+// Exact integer dot product per Q4_0 block (no weight re-packing, 0 extra VRAM, ~2x faster than scalar dp4a slabs).
+template <int NSLABS>
+__launch_bounds__(128, 4)
+__global__ void native_q40_imma_kernel(const Q40Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                       float* __restrict__ y, int n_in, int n_out, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    constexpr int kTileBlocks = 8;                    // 256 elements per stage
+    constexpr int kTileRows = 32;                     // 2 M-warps x 16 rows
+    constexpr int kWBytes = kTileRows * kTileBlocks * 18;      // 4608 B (multiple of 16)
+    constexpr int kXCols = NSLABS * 8;
+    constexpr int kXBytes = kXCols * kTileBlocks * 36;         // 2304 * NSLABS B (multiple of 16)
+    constexpr int kStageBytes = kWBytes + kXBytes;
+    extern __shared__ uint8_t smem_raw[];
+
+    const int tid = int(threadIdx.y) * 32 + int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int lane = int(threadIdx.x);
+    const int wm = warp & 1;                          // 0..1 (16 rows each)
+    const int wk = warp >> 1;                         // 0..1 (4 blocks each per 8-block tile)
+    const int gid = lane >> 2;                        // 0..7
+    const int tid4 = lane & 3;                        // 0..3
+    const int row0 = int(blockIdx.x) * kTileRows;
+    const int blocks_per_row = n_in >> 5;
+    const int n_tiles = blocks_per_row / kTileBlocks;
+
+    auto stage_w = [&](int stg) -> uint8_t* { return smem_raw + stg * kStageBytes; };
+    auto stage_x = [&](int stg) -> uint8_t* { return smem_raw + stg * kStageBytes + kWBytes; };
+
+    auto issue_tile = [&](int stg, int t) {
+        const int b0 = t * kTileBlocks;
+        uint8_t* sw = stage_w(stg);
+        // 32 rows * 144 B = 4608 B = 288 x 16B vectors; row r has 9 x 16B vectors.
+        const uint8_t* w_base = reinterpret_cast<const uint8_t*>(w + std::size_t(row0) * blocks_per_row + b0);
+        const std::size_t w_stride = std::size_t(blocks_per_row) * 18u;
+        for (int v = tid; v < 288; v += 128) {
+            const int rr = v / 9;
+            const int cc = v - rr * 9;
+            const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(sw + v * 16));
+            const uint8_t* src = w_base + std::size_t(rr) * w_stride + cc * 16;
+            asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(dst), "l"(src) : "memory");
+        }
+        uint8_t* sx = stage_x(stg);
+        // kXCols * 288 B = kXCols * 18 x 16B vectors.
+        const int x_vecs = kXCols * 18;
+        for (int v = tid; v < x_vecs; v += 128) {
+            const int col = v / 18;
+            const int cc = v - col * 18;
+            const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(sx + v * 16));
+            const bool valid = col < ncols;
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(x + std::size_t(valid ? col : 0) * blocks_per_row + b0) + cc * 16;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(valid ? 16 : 0) : "memory");
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    pdl_launch_dependents();
+    pdl_wait();
+
+    issue_tile(0, 0);
+    float acc[NSLABS][4];
+#pragma unroll
+    for (int s = 0; s < NSLABS; ++s) acc[s][0] = acc[s][1] = acc[s][2] = acc[s][3] = 0.0f;
+
+    for (int t = 0; t < n_tiles; ++t) {
+        const int cur = t & 1;
+        if (t + 1 < n_tiles) {
+            issue_tile(cur ^ 1, t + 1);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+        const uint8_t* sw = stage_w(cur);
+        const uint8_t* sx = stage_x(cur);
+        const int r_lo = wm * 16 + gid;
+        const int r_hi = r_lo + 8;
+        const Q40Block* wb_lo = reinterpret_cast<const Q40Block*>(sw + r_lo * (kTileBlocks * 18));
+        const Q40Block* wb_hi = reinterpret_cast<const Q40Block*>(sw + r_hi * (kTileBlocks * 18));
+
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int b = wk * 4 + kb;
+            const float d_lo = __half2float(wb_lo[b].d);
+            const float d_hi = __half2float(wb_hi[b].d);
+            const uint32_t va = static_cast<uint32_t>(load_int_b2(wb_lo[b].qs, tid4));
+            const uint32_t vb = static_cast<uint32_t>(load_int_b2(wb_hi[b].qs, tid4));
+            const uint32_t a0 = va & 0x0f0f0f0fu;
+            const uint32_t a2 = (va >> 4) & 0x0f0f0f0fu;
+            const uint32_t a1 = vb & 0x0f0f0f0fu;
+            const uint32_t a3 = (vb >> 4) & 0x0f0f0f0fu;
+
+#pragma unroll
+            for (int s = 0; s < NSLABS; ++s) {
+                const Q81Block* xb = reinterpret_cast<const Q81Block*>(sx + (s * 8 + gid) * (kTileBlocks * 36)) + b;
+                const int* q8 = reinterpret_cast<const int*>(xb->qs);
+                const uint32_t b0 = static_cast<uint32_t>(q8[tid4]);
+                const uint32_t b1 = static_cast<uint32_t>(q8[4 + tid4]);
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                const Q81Block* x0 = reinterpret_cast<const Q81Block*>(sx + (s * 8 + 2 * tid4) * (kTileBlocks * 36)) + b;
+                const Q81Block* x1 = reinterpret_cast<const Q81Block*>(sx + (s * 8 + 2 * tid4 + 1) * (kTileBlocks * 36)) + b;
+                const float2 ds0 = __half22float2(x0->ds);
+                const float2 ds1 = __half22float2(x1->ds);
+                acc[s][0] = fmaf(d_lo, fmaf(float(d0), ds0.x, -8.0f * ds0.y), acc[s][0]);
+                acc[s][1] = fmaf(d_lo, fmaf(float(d1), ds1.x, -8.0f * ds1.y), acc[s][1]);
+                acc[s][2] = fmaf(d_hi, fmaf(float(d2), ds0.x, -8.0f * ds0.y), acc[s][2]);
+                acc[s][3] = fmaf(d_hi, fmaf(float(d3), ds1.x, -8.0f * ds1.y), acc[s][3]);
+            }
+        }
+        if (t + 1 < n_tiles) __syncthreads();
+    }
+
+    __syncthreads();
+    float* red = reinterpret_cast<float*>(smem_raw);
+    const int r_lo = wm * 16 + gid;
+    const int r_hi = r_lo + 8;
+    if (wk == 1) {
+#pragma unroll
+        for (int s = 0; s < NSLABS; ++s) {
+            const int c0 = s * 8 + 2 * tid4;
+            red[r_lo * kXCols + c0] = acc[s][0];
+            red[r_lo * kXCols + c0 + 1] = acc[s][1];
+            red[r_hi * kXCols + c0] = acc[s][2];
+            red[r_hi * kXCols + c0 + 1] = acc[s][3];
+        }
+    }
+    __syncthreads();
+    if (wk == 0) {
+#pragma unroll
+        for (int s = 0; s < NSLABS; ++s) {
+            const int c0 = s * 8 + 2 * tid4;
+            if (c0 < ncols) {
+                y[std::size_t(c0) * n_out + row0 + r_lo] = acc[s][0] + red[r_lo * kXCols + c0];
+                y[std::size_t(c0) * n_out + row0 + r_hi] = acc[s][2] + red[r_hi * kXCols + c0];
+            }
+            if (c0 + 1 < ncols) {
+                y[std::size_t(c0 + 1) * n_out + row0 + r_lo] = acc[s][1] + red[r_lo * kXCols + c0 + 1];
+                y[std::size_t(c0 + 1) * n_out + row0 + r_hi] = acc[s][3] + red[r_hi * kXCols + c0 + 1];
+            }
+        }
+    }
+#else
+    (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) ncols;
+    __trap();
+#endif
+}
+
+// SM90+/SM121 single-TMA-bulk full-K + INT8 Tensor Core (mma.m16n8k32.s32.s8.s8.s32) Q4_0 x Q8_1 GEMM for
+// n_in <= 4096 and ncols in 9..64: one hardware TMA bulk transfer (L2::evict_first) loads 16 full rows into SMEM,
+// 4 warps split K with zero X-staging overhead (X stays L2-resident). Loops in <=16-col chunks (STACK:0).
+template <int NSLABS>
+__launch_bounds__(128, 4)
+__global__ void native_q40_tma_imma_kernel(const Q40Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                           float* __restrict__ y, int n_in, int n_out, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr int kTileRows = 16;
+    constexpr int kChunkCols = NSLABS * 8;
+    extern __shared__ uint4 smem_u4[];
+    uint8_t* sw = reinterpret_cast<uint8_t*>(smem_u4);
+    __shared__ alignas(8) uint64_t mbar;
+
+    const int warp = int(threadIdx.y);
+    const int lane = int(threadIdx.x);
+    const int tid = warp * 32 + lane;
+    const int gid = lane >> 2;      // 0..7
+    const int tid4 = lane & 3;      // 0..3
+    const int row0 = int(blockIdx.x) * kTileRows;
+    const int blocks_per_row = n_in >> 5;
+    const int row_bytes = blocks_per_row * 18;
+    const int tx_bytes = kTileRows * row_bytes;
+
+    pdl_launch_dependents();
+    if (tid == 0) {
+        const unsigned mb = static_cast<unsigned>(__cvta_generic_to_shared(&mbar));
+        const unsigned sw_a = static_cast<unsigned>(__cvta_generic_to_shared(sw));
+        const uint8_t* w_src = reinterpret_cast<const uint8_t*>(w + std::size_t(row0) * blocks_per_row);
+        uint64_t pol;
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(mb) : "memory");
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+        asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" :: "r"(mb), "r"(tx_bytes) : "memory");
+        asm volatile(
+            "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+            :: "r"(sw_a), "l"(w_src), "r"(tx_bytes), "r"(mb), "l"(pol) : "memory");
+        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(mb) : "memory");
+    }
+    pdl_wait();
+    if (tid == 0) {
+        const unsigned mb = static_cast<unsigned>(__cvta_generic_to_shared(&mbar));
+        asm volatile("{\n.reg .pred done;\nwait_%=:\n"
+                     "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], 0, %1;\n"
+                     "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n"
+                     :: "r"(mb), "r"(0x989680u) : "memory");
+    }
+    __syncthreads();
+
+    const Q40Block* wb_lo = reinterpret_cast<const Q40Block*>(sw + gid * row_bytes);
+    const Q40Block* wb_hi = reinterpret_cast<const Q40Block*>(sw + (gid + 8) * row_bytes);
+    constexpr int kWarpPlane = kTileRows * kChunkCols;
+    __shared__ float red[3 * kWarpPlane];
+
+#pragma unroll 1
+    for (int c_base = 0; c_base < ncols; c_base += kChunkCols) {
+        const int rem = ncols - c_base < kChunkCols ? ncols - c_base : kChunkCols;
+        const Q81Block* x_base = x + std::size_t(c_base) * blocks_per_row;
+        float* y_base = y + std::size_t(c_base) * n_out;
+        float acc[NSLABS][4];
+#pragma unroll
+        for (int s = 0; s < NSLABS; ++s) acc[s][0] = acc[s][1] = acc[s][2] = acc[s][3] = 0.0f;
+
+        for (int b = warp; b < blocks_per_row; b += 4) {
+            const float d_lo = __half2float(wb_lo[b].d);
+            const float d_hi = __half2float(wb_hi[b].d);
+            const uint32_t va = static_cast<uint32_t>(load_int_b2(wb_lo[b].qs, tid4));
+            const uint32_t vb = static_cast<uint32_t>(load_int_b2(wb_hi[b].qs, tid4));
+            const uint32_t a0 = va & 0x0f0f0f0fu;
+            const uint32_t a2 = (va >> 4) & 0x0f0f0f0fu;
+            const uint32_t a1 = vb & 0x0f0f0f0fu;
+            const uint32_t a3 = (vb >> 4) & 0x0f0f0f0fu;
+#pragma unroll
+            for (int s = 0; s < NSLABS; ++s) {
+                const int cb = s * 8 + gid;
+                const Q81Block* xb = x_base + std::size_t(cb < rem ? cb : 0) * blocks_per_row + b;
+                const int* q8 = reinterpret_cast<const int*>(xb->qs);
+                const uint32_t b0 = cb < rem ? static_cast<uint32_t>(__ldg(q8 + tid4)) : 0u;
+                const uint32_t b1 = cb < rem ? static_cast<uint32_t>(__ldg(q8 + 4 + tid4)) : 0u;
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                const int c0 = s * 8 + 2 * tid4;
+                const int c1 = c0 + 1;
+                const float2 ds0 = c0 < rem ? __half22float2(__ldg(&x_base[std::size_t(c0) * blocks_per_row + b].ds)) : make_float2(0.f, 0.f);
+                const float2 ds1 = c1 < rem ? __half22float2(__ldg(&x_base[std::size_t(c1) * blocks_per_row + b].ds)) : make_float2(0.f, 0.f);
+                acc[s][0] = fmaf(d_lo, fmaf(float(d0), ds0.x, -8.0f * ds0.y), acc[s][0]);
+                acc[s][1] = fmaf(d_lo, fmaf(float(d1), ds1.x, -8.0f * ds1.y), acc[s][1]);
+                acc[s][2] = fmaf(d_hi, fmaf(float(d2), ds0.x, -8.0f * ds0.y), acc[s][2]);
+                acc[s][3] = fmaf(d_hi, fmaf(float(d3), ds1.x, -8.0f * ds1.y), acc[s][3]);
+            }
+        }
+
+        if (c_base > 0) __syncthreads();
+        if (warp > 0) {
+            float* wp = red + (warp - 1) * kWarpPlane;
+#pragma unroll
+            for (int s = 0; s < NSLABS; ++s) {
+                const int c0 = s * 8 + 2 * tid4;
+                wp[gid * kChunkCols + c0] = acc[s][0];
+                wp[gid * kChunkCols + c0 + 1] = acc[s][1];
+                wp[(gid + 8) * kChunkCols + c0] = acc[s][2];
+                wp[(gid + 8) * kChunkCols + c0 + 1] = acc[s][3];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+#pragma unroll
+            for (int s = 0; s < NSLABS; ++s) {
+                const int c0 = s * 8 + 2 * tid4;
+                const int o_lo = gid * kChunkCols + c0;
+                const int o_hi = (gid + 8) * kChunkCols + c0;
+                if (c0 < rem) {
+                    y_base[std::size_t(c0) * n_out + row0 + gid] =
+                        acc[s][0] + red[o_lo] + red[kWarpPlane + o_lo] + red[2 * kWarpPlane + o_lo];
+                    y_base[std::size_t(c0) * n_out + row0 + gid + 8] =
+                        acc[s][2] + red[o_hi] + red[kWarpPlane + o_hi] + red[2 * kWarpPlane + o_hi];
+                }
+                if (c0 + 1 < rem) {
+                    y_base[std::size_t(c0 + 1) * n_out + row0 + gid] =
+                        acc[s][1] + red[o_lo + 1] + red[kWarpPlane + o_lo + 1] + red[2 * kWarpPlane + o_lo + 1];
+                    y_base[std::size_t(c0 + 1) * n_out + row0 + gid + 8] =
+                        acc[s][3] + red[o_hi + 1] + red[kWarpPlane + o_hi + 1] + red[2 * kWarpPlane + o_hi + 1];
+                }
+            }
+        }
+    }
+#else
+    (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) ncols;
+    __trap();
+#endif
+}
+
 // Bit-exact 1-warp-per-row Q4_0 kernel with double-buffered 32-block (1,024-elem) 16B coalesced cp.async (or TMA 1D
 // bulk L2::evict_first when USE_TMA=true) weight + shared Q8_1 activation staging on SM121. Preserves the exact 4-chain
 // (stride-64 block) FP32 accumulation order of native_mmvq_multi_kernel (bitdiff=0 across T=1..8) for K % 1024 == 0

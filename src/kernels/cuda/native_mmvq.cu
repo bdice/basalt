@@ -420,6 +420,54 @@ void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
         const char* e = std::getenv("BASALT_TRUNK_TMA");
         return !e || e[0] != '0';
     }();
+    static const bool q40_imma_on = [] {
+        if (const char* e = std::getenv("BASALT_Q40_IMMA")) return e[0] != '0';
+        return sm121_q40_fast_enabled();
+    }();
+    if (q40_imma_on && ncols >= 9 && ncols <= 64 && n_in <= 4096 && n_in % 256 == 0 && n_out >= 1024 &&
+        (n_out & 15) == 0 && (reinterpret_cast<uintptr_t>(weights) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 15u) == 0) {
+        validate_shape(n_in, 8, 32);
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        begin_launch(stream);
+        const dim3 grid(unsigned(n_out / 16)), threads(32, 4);
+        const size_t smem = 16u * size_t(n_in / 32) * 18u;
+        const auto* w = static_cast<const Q40Block*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        launch_pdl(native_q40_tma_imma_kernel<2>, grid, threads, smem, s, w, x, y, n_in, n_out, ncols);
+        launch_check();
+        return;
+    }
+    if (q40_imma_on && ncols >= 9 && ncols <= 32 && n_in % 256 == 0 && n_out >= 1024 && (n_out & 31) == 0 &&
+        (reinterpret_cast<uintptr_t>(weights) & 15u) == 0 && (reinterpret_cast<uintptr_t>(x_q8_1) & 15u) == 0) {
+        validate_shape(n_in, std::min(ncols, 8), 32);
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        begin_launch(stream);
+        const dim3 grid(unsigned(n_out / 32)), threads(32, 4);
+        const auto* w = static_cast<const Q40Block*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        if (ncols <= 8) {
+            constexpr size_t smem = 2u * (32u * 8u * 18u + 8u * 8u * 36u);
+            launch_pdl(native_q40_imma_kernel<1>, grid, threads, smem, s, w, x, y, n_in, n_out, ncols);
+        } else if (ncols <= 16) {
+            constexpr size_t smem = 2u * (32u * 8u * 18u + 16u * 8u * 36u);
+            launch_pdl(native_q40_imma_kernel<2>, grid, threads, smem, s, w, x, y, n_in, n_out, ncols);
+        } else if (ncols <= 24) {
+            constexpr size_t smem = 2u * (32u * 8u * 18u + 24u * 8u * 36u);
+            launch_pdl(native_q40_imma_kernel<3>, grid, threads, smem, s, w, x, y, n_in, n_out, ncols);
+        } else {
+            constexpr size_t smem = 2u * (32u * 8u * 18u + 32u * 8u * 36u);
+            launch_pdl(native_q40_imma_kernel<4>, grid, threads, smem, s, w, x, y, n_in, n_out, ncols);
+        }
+        launch_check();
+        return;
+    }
     if (q40_stage_on && trunk_tma_on && sm121_q40_fast_enabled() &&
         (ncols == 1 || ncols >= 6) &&
         n_in <= 4096 && n_in % 512 == 0 && n_out >= 1024 && (n_out & 3) == 0 &&
