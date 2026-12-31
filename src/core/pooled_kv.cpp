@@ -133,7 +133,8 @@ uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64
 }
 }  // namespace
 
-bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free) {
+bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free,
+                    bool sync) {
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
@@ -150,15 +151,25 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     }
     uint64_t got = 0;
     bool ok = true;
+    bool any_grew = false;
     size_t done = 0;   // the caches this call grew whole
     for (; done < arrays_.size(); ++done) {
         const uint64_t before = arrays_[done]->backed();
-        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
-        if (!arrays_[done]->host_vmm()) got += arrays_[done]->backed() - before;
+        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir, /*sync=*/false);
+        const uint64_t delta = arrays_[done]->backed() - before;
+        if (delta > 0) any_grew = true;
+        if (!arrays_[done]->host_vmm()) got += delta;
         if (!ok) break;
+    }
+    if (ok && any_grew && (sync || stream == nullptr)) {
+        if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) {
+            ok = false;
+            err = "cannot synchronize the new KV backing";
+        }
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
+        if (any_grew) (void) cudaStreamSynchronize((cudaStream_t) stream);
         // the caches this call grew give their new pages back, so every cache backs `backed_` positions again (a failed
         // first back keeps nothing a trim would not reach)
         uint64_t undone = 0;

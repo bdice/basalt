@@ -33,7 +33,8 @@ public:
     /// With an active `reservoir` (a held KV floor) the new bytes are backed by its pages, one granule each: the floor's free
     /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free). An array that
     /// has backing keeps the source of its first bytes (the reservoir, or its own mappings) until a trim leaves it none.
-    bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
+    bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr,
+                bool sync = true);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
     /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain
@@ -82,7 +83,7 @@ public:
 
 private:
     struct Page;
-    bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir);
+    bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir, bool sync);
     std::shared_ptr<Page> alloc_page(KvReservoir* reservoir, uint64_t bytes, bool* oom);
     void recompute_read_only_end();
     struct Extent {

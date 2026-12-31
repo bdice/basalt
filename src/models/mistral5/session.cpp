@@ -11,6 +11,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/idle_kv_recycle.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
@@ -550,6 +551,13 @@ bool Session::init(std::string& err) {
         return alloc(bytes, k);
     });
     prompt_ = &m_.prompt();
+    if (!m_.tp2() && !m_.kv_host_vmm() && idle_kv_keep_on_trim(0, m_.slots(), pk_.usable(), m_.vram_loan())) {
+        bool refused = false;
+        std::string pre_err;
+        const uint64_t keep_free = m_.tier()->free_floor() + m_.prompt_room();
+        if (pk_.back(1, m_.kv_pool(), stream_, refused, pre_err, keep_free, /*sync=*/false))
+            idle_kept_ = pk_.backed() > 0;
+    }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;

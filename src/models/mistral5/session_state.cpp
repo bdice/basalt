@@ -72,7 +72,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         const uint64_t shrinkable_ext = kv_ensure_shrinkable_ext(tier->frozen(), !has_homes && tier->partial_lend(), tier->mapped_ext());
         const uint64_t keep_free =
             kv_ensure_keep_free(tier->free_floor(), prompt_room, st, m_.experts()->copy_bytes(), shrinkable_ext);
-        if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
+        if (pk_.back(positions, pool, stream_, short_pool, e, keep_free, /*sync=*/false)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);

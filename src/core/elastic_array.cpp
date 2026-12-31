@@ -30,9 +30,13 @@ struct ElasticArray::Page {
 };
 
 namespace {
-// The new bytes are zero before any other stream can read them.
-bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr) {
+// The new bytes are zero before any other stream can read them (or in stream order when sync is false).
+bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr, bool sync = true) {
     const cudaError_t clear = cudaMemsetAsync(data, 0, bytes, stream);
+    if (!sync) {
+        idle = false;
+        return clear == cudaSuccess;
+    }
     idle = cudaStreamSynchronize(stream) == cudaSuccess;
     return clear == cudaSuccess && idle;
 }
@@ -168,7 +172,8 @@ uint64_t ElasticArray::growth(uint64_t bytes) const {
     return target > backed_ ? target - backed_ : 0;
 }
 
-bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir) {
+bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir,
+                          bool sync) {
     out_of_memory_ = false;
     if (unusable_) {
         err = "the array's backing is uncertain";
@@ -185,10 +190,11 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     // the first extent decides where the array's pages come from until it holds none again: its extents are all the
     // reservoir's one-granule pages or all its own mappings
     if (extents_.empty()) reservoir_ = !host_vmm_ && reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
-    return ensure_extents(n, keep_free, err, stream, reservoir_);
+    return ensure_extents(n, keep_free, err, stream, reservoir_, sync);
 }
 
-bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* res) {
+bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* res,
+                                  bool sync) {
     // Cap each non-shareable VMM extent so trim() can always reclaim unused tail VRAM even after a large single-shot grow.
     constexpr uint64_t kMaxExtentBytes = 8ull << 20;
     const uint64_t max_chunk = step_ >= kMaxExtentBytes ? step_ : ((kMaxExtentBytes + step_ - 1) / step_) * step_;
@@ -256,7 +262,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         return false;
     }
     bool idle = false;
-    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream, sync)) {
         if (!idle) unusable_ = true;   // work may still touch the pages: they stay mapped and recorded
         else undo();
         err = "cannot initialize the array's new backing";
