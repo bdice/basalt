@@ -7,14 +7,53 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 namespace basalt::program::serve {
+namespace {
+// On heterogeneous Linux hosts (e.g. Grace/GB10 big.LITTLE X925+A725), keep the engine launch thread
+// off lower-clock efficiency cores so CUDA graph/kernel submission and token IPC stay low-jitter.
+void pin_serve_thread_to_pcores() {
+#ifdef __linux__
+    if (const char* e = std::getenv("BASALT_PIN_PCORES"); e && e[0] == '0') return;
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    if (sched_getaffinity(0, sizeof(cur), &cur) != 0) return;
+    long max_khz = -1, min_khz = -1;
+    std::vector<std::pair<int, long>> freqs;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (!CPU_ISSET(c, &cur)) continue;
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+        long khz = 0;
+        if (!(f >> khz) || khz <= 0) continue;
+        freqs.emplace_back(c, khz);
+        if (max_khz < 0 || khz > max_khz) max_khz = khz;
+        if (min_khz < 0 || khz < min_khz) min_khz = khz;
+    }
+    if (freqs.empty() || max_khz <= min_khz) return;
+    cpu_set_t pset;
+    CPU_ZERO(&pset);
+    int n_p = 0;
+    for (const auto& [c, khz] : freqs) {
+        if (khz == max_khz) {
+            CPU_SET(c, &pset);
+            ++n_p;
+        }
+    }
+    if (n_p > 0) (void) sched_setaffinity(0, sizeof(pset), &pset);
+#endif
+}
+}  // namespace
 
 int SessionRuntime::init_before_input() {
     if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot
@@ -143,6 +182,7 @@ int SessionRuntime::init_after_input() {
         }
     note_free_vram();
     start_guard();
+    pin_serve_thread_to_pcores();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
     const bool yield_media = prefill_yields_media(sessions_[0]->prefill_yieldable(), o.batch, o.prompt_cache,
