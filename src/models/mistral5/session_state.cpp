@@ -478,6 +478,15 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
+    df2_min_pos_ = pos;
+    df2_stage_pos_ = pos;
+    df2_stage_n_ = 0;
+    df2_pending_ = 0;
+    df2_active_ = false;
+    df2_last_used_ = false;
+    df2_mtp_streak_ = 0;
+    df2_low_streak_ = 0;
+    df2_cooldown_ = 0;
     head_rows_ = 0;
     head_full_ = true;
     stale_ = false;

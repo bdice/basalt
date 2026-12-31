@@ -74,8 +74,9 @@ bool vmm_lazy_ok(const model::LoadRequest& req) {
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
     // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
-    // Extended SM121 solo streaks (drafts >= kRows) also need kSoloRows even when --max-running > 1.
-    if (((req.sessions <= 1 && drafts == kMaxDrafts) || drafts >= kRows) &&
+    // Extended SM121 solo streaks or DFlash 2 block drafting (drafts > kMaxDrafts) also need kSoloRows so lookup/series
+    // windows stay strictly wider than max_window().
+    if (((req.sessions <= 1 && drafts == kMaxDrafts) || drafts > kMaxDrafts) &&
         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
          req.gpus.mode == program::GpuMode::Peer))
         return kSoloRows;
@@ -572,6 +573,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                             ? std::min(extend_drafts, kMaxDrafts)
                             : std::min({req.spec - 1, g.mtp_depth, 3});
         drafts_ = std::min(cap, kMaxDrafts);
+        if (const char* dfp = std::getenv("MISTRAL5_DFLASH2"); dfp && dfp[0] != '\0' && !req.reproducible)
+            drafts_ = std::max(drafts_, 15);
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_[0] ? dhead_[0].rows : V;
@@ -978,6 +981,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         const bool zeroed = cudaMemset(vhead_scr_, 0, basalt::kernels::mx_vhead_scratch_bytes()) == cudaSuccess;
         basalt::kernels::mx_vproxy_pack(head_[0].w, (int) pack_.geo.n_embd, head_[0].rows, vproxy_[0], nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess || !zeroed) return {model::Status::Error, "mistral5: the verify head's copy failed"};
+    }
+    if (const char* dfp = std::getenv("MISTRAL5_DFLASH2"); dfp && dfp[0] != '\0' && mtp_ && !req.reproducible) {
+        dflash2_ = std::make_unique<Dflash2Model>();
+        if (!dflash2_->load_file(dfp, pack_.geo, err)) return {model::Status::Error, "mistral5: " + err};
+        drafts_ = std::max(drafts_, dflash2_->max_drafts());
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {

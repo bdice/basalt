@@ -65,7 +65,7 @@ int SessionRuntime::init_before_input() {
     const double off_card = session().off_card_expert_share();
     const int lookup = session().max_lookup_window();
     const bool timed = session().timed_windows() && !o.reproducible;
-    const bool wide_solo = o.gpus.cards.size() == 1 && session().max_window() >= 4 && session().max_window() <= 6 &&
+    const bool wide_solo = o.gpus.cards.size() == 1 && session().max_window() >= 4 && session().max_window() <= 16 &&
                            lookup >= basalt::spec::DraftPolicy::kMaxT &&
                            session().measured_rounds() && session().copy_drafts();
     lookup_prompt_rows = wide_solo && !o.reproducible;

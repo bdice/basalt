@@ -151,9 +151,11 @@ def write_section(path: Path, tensors: dict, out) -> None:
         at += len(blob)
 
 
-def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int, hc_mean: bool = False) -> dict:
+def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int, hc_mean: bool = False,
+                   allow_final: bool = False) -> dict:
     """meta.dflash2 for the drafter's file and config, checked against the target's widths.  `hc_mean`: it was trained on the
-    mean of a target layer's hyper-connection streams, which config.json does not say."""
+    mean of a target layer's hyper-connection streams, which config.json does not say.  `allow_final`: permit a target
+    layer id equal to `n_layers` (final readout tap, e.g. Mistral 5 readout mode)."""
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
         die(f"{path.parent}: config.json is not a DFlash2DraftModel's")
     dc = cfg.get("dflash_config") or {}
@@ -180,7 +182,8 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         die("the engine runs sliding-window layers only")
     theta = rope_theta(cfg)
     targets = [int(x) for x in dc["target_layer_ids"]]
-    if not targets or any(not hc_mean <= t < n_layers - 1 for t in targets):   # layer 0 has no mean tap
+    hi_layer = n_layers + 1 if allow_final else n_layers - 1
+    if not targets or any(not hc_mean <= t < hi_layer for t in targets):   # layer 0 has no mean tap
         die(f"target layers {targets} do not fit the target's {n_layers} layers")
     head, base = read_header(path)
     tensors = {}
@@ -221,13 +224,22 @@ def add_dflash2(a, source_record=None) -> None:
     m = ModelFile(str(pack))
     meta = json.loads(m.read("meta"))
     kv = meta.get("gguf_kv") or {}
-    if kv.get("general.architecture") != "qwen4exp":
-        die(f"{pack} is no qwen4exp pack")
+    arch = meta.get("arch") or kv.get("general.architecture")
+    if arch not in ("qwen4exp", "mistral5"):
+        die(f"{pack} is neither a qwen4exp nor a mistral5 pack")
     if SECTION in m.names() or meta.get("dflash2"):
         die(f"{pack} has a block drafter already")
-    vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
-    rec = dflash2_record(src, json.loads(cfg_path.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
-                         int(kv["qwen4exp.block_count"]), a.drafter_hc_mean)
+    if arch == "mistral5":
+        hidden = int(kv["mistral5.embedding_length"])
+        vocab = int(kv["mistral5.vocab_size"])
+        n_layers = len(kv["mistral5.layer_pattern"])
+        allow_final = True
+    else:
+        hidden = int(kv["qwen4exp.embedding_length"])
+        vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
+        n_layers = int(kv["qwen4exp.block_count"])
+        allow_final = False
+    rec = dflash2_record(src, json.loads(cfg_path.read_text()), hidden, vocab, n_layers, a.drafter_hc_mean, allow_final)
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:
@@ -243,3 +255,43 @@ def add_dflash2(a, source_record=None) -> None:
     if not m.verify(SECTION) or not m.verify("meta"):
         die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
+
+
+def write_sidecar(drafter_dir: Path, out_path: Path, hidden: int, vocab: int, n_layers: int,
+                  arch: str = "mistral5", hc_mean: bool = False) -> None:
+    """Pack a DFlash 2 drafter into a standalone sidecar .basalt file (`meta` + `dflash2` sections)."""
+    from model_file import ModelFile, ModelWriter
+    src, cfg_path = drafter_dir / "model.safetensors", drafter_dir / "config.json"
+    if not src.is_file() or not cfg_path.is_file():
+        die(f"{drafter_dir}: expected model.safetensors and config.json")
+    rec = dflash2_record(src, json.loads(cfg_path.read_text()), hidden, vocab, n_layers, hc_mean,
+                         allow_final=(arch == "mistral5"))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with staged_file(out_path.parent, ".dflash2-") as tmp:
+        write_section(src, rec["tensors"], tmp)
+        rec["bytes"] = tmp.tell()
+        tmp.close()
+        meta = {"arch": f"{arch}_dflash2", "dflash2": rec}
+        w = ModelWriter(str(out_path))
+        w.add_file(SECTION, tmp.name)
+        w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+    m = ModelFile(str(out_path))
+    if not m.verify(SECTION) or not m.verify("meta"):
+        die(f"{out_path}: verification failed")
+    print(f"done: {out_path} is {out_path.stat().st_size} bytes ({out_path.stat().st_size / (1 << 20):.1f} MiB)")
+
+
+if __name__ == "__main__":
+    import argparse, sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    p = argparse.ArgumentParser()
+    p.add_argument("--drafter", required=True)
+    p.add_argument("--sidecar", required=True)
+    p.add_argument("--hidden", type=int, default=3072)
+    p.add_argument("--vocab", type=int, default=262144)
+    p.add_argument("--layers", type=int, default=72)
+    p.add_argument("--arch", default="mistral5")
+    args = p.parse_args()
+    write_sidecar(Path(args.drafter), Path(args.sidecar), args.hidden, args.vocab, args.layers, args.arch)

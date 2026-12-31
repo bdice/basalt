@@ -1,6 +1,7 @@
 // src/kernels/cuda/mx_screen.cu - see include/basalt/kernels/mx_screen.hpp.
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/head_proxy.cuh"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -278,6 +279,92 @@ __global__ void __launch_bounds__(32) mx_screen_pick_multi_kernel(int n_tiles, c
     pdl_launch_dependents();
 }
 
+template <bool MAPPED>
+__global__ void __launch_bounds__(32) mx_screen_topk_multi_kernel(int n_tiles, int top_k,
+                                                                  const float2* __restrict__ part,
+                                                                  const int32_t* __restrict__ map,
+                                                                  const int* __restrict__ list,
+                                                                  const float* __restrict__ lp,
+                                                                  const float* __restrict__ ex,
+                                                                  const int* __restrict__ count,
+                                                                  float* __restrict__ lp_out) {
+    __shared__ int s_id[kCap];
+    __shared__ float s_lp[kCap];
+    __shared__ float s_ex[kCap];
+    pdl_wait();
+    const int c = (int) blockIdx.x, lane = (int) threadIdx.x;
+    const int n = min(count[c], kCap);
+    const float ninf = __int_as_float(0xff800000);
+    float bv = ninf;
+    for (int i = lane; i < n; i += 32) {
+        const int row = list[(size_t) c * kCap + i];
+        const int id = MAPPED ? (map[row] < 0 ? 0 : map[row]) : row;
+        const float ev = ex[(size_t) c * kCap + i];
+        s_id[i] = id;
+        s_lp[i] = lp[(size_t) c * kCap + i];
+        s_ex[i] = ev;
+        if (ev > bv) bv = ev;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) bv = fmaxf(bv, __shfl_xor_sync(0xffffffffu, bv, o));
+
+    float sum = 0.0f;
+    const float2* pt = part + (size_t) c * n_tiles;
+    for (int t = lane; t < n_tiles; t += 32) {
+        const float2 p = __ldcg(&pt[t]);
+        if (p.y > 0.0f) sum += p.y * __expf(p.x - bv);
+    }
+    for (int i = lane; i < n; i += 32) sum += __expf(s_ex[i] - bv) - __expf(s_lp[i] - bv);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    sum = fmaxf(sum, 1.0f);
+    const float lse = (n > 0 && isfinite(bv)) ? (bv + logf(sum)) : 0.0f;
+
+    float* out = lp_out + (size_t) c * kLogprobStride;
+    if (lane == 0) {
+        out[0] = (n > 0 && isfinite(bv)) ? (bv - lse) : ninf;
+        out[1] = lse;
+    }
+    const int kmax = min(top_k, kLogprobMaxTop);
+    for (int k = 0; k < kmax; ++k) {
+        float best_v = ninf;
+        int best_id = 0x7fffffff;
+        int best_idx = -1;
+        for (int i = lane; i < n; i += 32) {
+            const float v = s_ex[i];
+            const int id = s_id[i];
+            if (v > best_v || (v == best_v && id < best_id)) {
+                best_v = v;
+                best_id = id;
+                best_idx = i;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, best_id, o);
+            const int oidx = __shfl_xor_sync(0xffffffffu, best_idx, o);
+            if (ov > best_v || (ov == best_v && oi < best_id)) {
+                best_v = ov;
+                best_id = oi;
+                best_idx = oidx;
+            }
+        }
+        if (lane == 0) {
+            if (best_idx >= 0 && best_v > ninf) {
+                s_ex[best_idx] = ninf;
+                out[2 + 2 * k] = __int_as_float(best_id);
+                out[3 + 2 * k] = best_v - lse;
+            } else {
+                out[2 + 2 * k] = __int_as_float(-1);
+                out[3 + 2 * k] = ninf;
+            }
+        }
+        __syncwarp();
+    }
+    pdl_launch_dependents();
+}
+
 }  // namespace
 
 bool mx_screen_supported(int n_in) noexcept { return n_in == 3072 || n_in == 2048 || n_in == 4096; }
@@ -420,6 +507,31 @@ void launch_top1_multi(const uint4* wq, const uint32_t* sc, const void* head, co
     launch_pdl(mx_screen_pick_multi_kernel<MAPPED>, dim3((unsigned) NCOLS), dim3(32), 0, s, tiles,
                (const float2*) part, map, list, lp, ex, count, prob, out_id, out_prob, out_logprob);
 }
+
+template <int N_IN, bool MAPPED, int NCOLS>
+void launch_topk_multi(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in,
+                       int64_t n_rows, int top_k, const int32_t* map, void* scratch, float* lp_out, cudaStream_t s) {
+    const int tiles = (int) px::tiles(n_rows);
+    float2* cand = (float2*) scratch;
+    float2* part = cand + (size_t) NCOLS * tiles * px::kPer;
+    char* p = (char*) scratch + multi_picked_at(n_rows, NCOLS);
+    int* list = (int*) p;
+    p += (size_t) NCOLS * kCap * sizeof(int);
+    float* lp = (float*) p;
+    p += (size_t) NCOLS * kCap * sizeof(float);
+    float* ex = (float*) p;
+    p += (size_t) NCOLS * kCap * sizeof(float);
+    int* count = (int*) p;
+    p += (size_t) NCOLS * sizeof(int);
+    float* prob = (float*) p;
+    launch_pdl(mx_screen_score_multi_kernel<N_IN, MAPPED, NCOLS>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc,
+               (const px::X81*) x_q8_1, (int) n_rows, tiles, map, cand, part);
+    launch_pdl(mx_screen_collect_multi_kernel<MAPPED>, dim3((unsigned) NCOLS), dim3(512), 0, s, tiles,
+               (const float2*) cand, map, list, lp, count, prob, reinterpret_cast<int32_t*>(prob));
+    native_mxfp8_mmvq_rows(head, x_q8_1, n_in, list, count, kCap, NCOLS, ex, s);
+    launch_pdl(mx_screen_topk_multi_kernel<MAPPED>, dim3((unsigned) NCOLS), dim3(32), 0, s, tiles, top_k,
+               (const float2*) part, map, list, lp, ex, count, lp_out);
+}
 }  // namespace
 
 void mx_screen_top1_multi(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
@@ -464,6 +576,48 @@ void mx_screen_top1_multi(const void* screen, const void* head_mxfp8, const void
 #undef MX_TOP1_MC
 #undef MX_TOP1_M
     check("mx_screen_top1_multi");
+}
+
+void mx_screen_top32_multi(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                           int ncols, int top_k, const int32_t* map, void* scratch, float* lp_out, void* stream) {
+    if (ncols <= 0 || top_k <= 0) return;
+    check_width(n_in, "mx_screen_top32_multi");
+    const cudaStream_t s = (cudaStream_t) stream;
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+    const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(px::X81);
+    for (int off = 0; off < ncols; off += 8) {
+        const int c = (ncols - off) < 8 ? (ncols - off) : 8;
+        const void* xc = (const char*) x_q8_1 + (size_t) off * x_col_bytes;
+        float* lpo = lp_out + (size_t) off * kLogprobStride;
+#define MX_TOPK_M(N, M, C) \
+    launch_topk_multi<N, M, C>(wq, sc, head_mxfp8, xc, n_in, n_rows, top_k, map, scratch, lpo, s)
+#define MX_TOPK_MC(N, M)                 \
+    do {                                 \
+        switch (c) {                     \
+        case 1: MX_TOPK_M(N, M, 1); break; \
+        case 2: MX_TOPK_M(N, M, 2); break; \
+        case 3: MX_TOPK_M(N, M, 3); break; \
+        case 4: MX_TOPK_M(N, M, 4); break; \
+        case 5: MX_TOPK_M(N, M, 5); break; \
+        case 6: MX_TOPK_M(N, M, 6); break; \
+        case 7: MX_TOPK_M(N, M, 7); break; \
+        default: MX_TOPK_M(N, M, 8); break; \
+        }                                \
+    } while (0)
+        if (map) {
+            if (n_in == 2048) MX_TOPK_MC(2048, true);
+            else if (n_in == 3072) MX_TOPK_MC(3072, true);
+            else MX_TOPK_MC(4096, true);
+        } else {
+            if (n_in == 2048) MX_TOPK_MC(2048, false);
+            else if (n_in == 3072) MX_TOPK_MC(3072, false);
+            else MX_TOPK_MC(4096, false);
+        }
+#undef MX_TOPK_MC
+#undef MX_TOPK_M
+    }
+    check("mx_screen_top32_multi");
 }
 
 }  // namespace basalt::kernels

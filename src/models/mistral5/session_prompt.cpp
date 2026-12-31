@@ -180,6 +180,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
             body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress, bf16_streams);
+            if (m_.dflash2() && !df2_rings_.empty() && rows > 0) {
+                const int tail = std::min(rows, Dflash2Model::kPromptCap);
+                m_.dflash2()->commit(m_.dflash2()->prompt_taps(), tail, pos0 + rows - tail, df2_rings_, stream_);
+            }
         }
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {

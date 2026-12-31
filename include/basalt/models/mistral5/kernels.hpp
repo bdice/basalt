@@ -639,6 +639,7 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
 void mx8_to_q4_0(const uint8_t* w, void* q4_0, int64_t rows, int64_t K, bool mse_clip, void* stream);
 void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse_clip, void* stream);
 void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream);
+void pack_tap_f32_to_bf16(const float* src, uint16_t* dst, int rows, int E, int64_t dst_stride, void* stream);
 void mx8_to_nvfp4(const uint8_t* w, void* nv4, int64_t rows, int64_t K, bool mse_clip, void* stream,
                   bool swizzle_128x4 = false);
 void mx8_to_lt_mx8(const uint8_t* w, void* out, int64_t rows, int64_t K, void* stream);

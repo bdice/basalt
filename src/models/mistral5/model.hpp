@@ -13,6 +13,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/dflash2.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
@@ -133,6 +134,7 @@ public:
     // `rank`: the card of a --gpu-mode tensor pair (0 the main card); one card and peer use rank 0 only.
     const std::vector<BlockWeights>& blocks(int rank = 0) const { return blocks_[rank]; }
     const MtpWeights* mtp(int rank = 0) const { return mtp_ ? &mtp_w_[rank] : nullptr; }
+    const Dflash2Model* dflash2() const { return dflash2_.get(); }
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head(int rank = 0) const { return head_[rank]; }
@@ -345,6 +347,7 @@ private:
     cudaEvent_t fork_ev_[2] = {}, join_ev_[2] = {};
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<TpPromptPath> tp_prompt_;
+    std::unique_ptr<Dflash2Model> dflash2_;
     std::unique_ptr<BatchScratch> batch_[2];
     uint64_t batch_round_gen_ = 0;
     bool prefill_lt_ = false;

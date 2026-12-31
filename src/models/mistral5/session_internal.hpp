@@ -237,6 +237,7 @@ public:
     void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2(); }
     bool copy_drafts() const override { return true; }
+    int lookup_fill_cap() const override { return m_.dflash2() ? 5 : ModelSession::lookup_fill_cap(); }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
@@ -444,6 +445,26 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,
                         bool* compact = nullptr);
     // session_mtp.cpp
+    bool df2_use_for_round() const;
+    void df2_note_settle(int accepted, int win_rows);
+    void df2_flush_stage();
+    void df2_stage_or_commit(int n, int64_t pos0);
+    std::vector<Dflash2Model::Ring> df2_rings_;
+    uint16_t* df2_taps_win_ = nullptr;
+    uint16_t* df2_taps_stage_ = nullptr;
+    int64_t df2_stage_pos_ = 0;
+    int df2_stage_n_ = 0;
+    core::CapturedGraph df2_graph_;
+    bool df2_graph_warm_ = false;
+    bool df2_graph_disabled_ = false;
+    int64_t df2_min_pos_ = 0;
+    int df2_pending_ = 0;
+    bool df2_active_ = false;
+    bool df2_last_used_ = false;
+    int df2_mtp_streak_ = 0;
+    int df2_low_streak_ = 0;
+    int df2_cooldown_ = 0;
+
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
     bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);

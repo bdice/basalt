@@ -330,11 +330,88 @@ void Session::draft_chain(int n, int64_t keys) {
     for (int j = 0; j < n; ++j) draft_step(j, keys);
 }
 
+bool Session::df2_use_for_round() const {
+    if (!m_.dflash2() || df2_rings_.empty()) return false;
+    static const int mode = [] {
+        const char* e = std::getenv("MISTRAL5_DFLASH2_MODE");
+        if (!e) return 1;   // 0=off, 1=always, 2=hybrid (MTP-first)
+        if (std::string(e) == "hybrid") return 2;
+        return std::atoi(e);
+    }();
+    if (mode == 0) return false;
+    if (mode == 1) return true;
+    return df2_active_;
+}
+
+void Session::df2_flush_stage() {
+    if (df2_stage_n_ <= 0 || !m_.dflash2() || df2_rings_.empty()) return;
+    m_.dflash2()->commit(df2_taps_stage_, df2_stage_n_, df2_stage_pos_, df2_rings_, stream_);
+    df2_stage_pos_ += df2_stage_n_;
+    df2_stage_n_ = 0;
+}
+
+void Session::df2_stage_or_commit(int n, int64_t pos0) {
+    if (n <= 0 || !m_.dflash2() || df2_rings_.empty()) return;
+    if (df2_use_for_round()) {
+        df2_flush_stage();
+        m_.dflash2()->commit(df2_taps_win_, n, pos0, df2_rings_, stream_);
+        df2_stage_pos_ = pos0 + n;
+        return;
+    }
+    if (df2_stage_n_ > 0 && df2_stage_pos_ + df2_stage_n_ != pos0) df2_flush_stage();
+    if (df2_stage_n_ == 0) df2_stage_pos_ = pos0;
+    if (df2_stage_n_ + n > Dflash2Model::kStageCap) {
+        df2_flush_stage();
+        df2_stage_pos_ = pos0;
+    }
+    const size_t row_bytes = (size_t) m_.dflash2()->n_targets() * (size_t) g_.n_embd * 2;
+    cudaMemcpyAsync(df2_taps_stage_ + (size_t) df2_stage_n_ * (size_t) m_.dflash2()->n_targets() * g_.n_embd,
+                    df2_taps_win_, (size_t) n * row_bytes, cudaMemcpyDeviceToDevice, stream_);
+    df2_stage_n_ += n;
+}
+
+void Session::df2_note_settle(int accepted, int win_rows) {
+    if (win_rows <= 1) return;
+    if (df2_last_used_) {
+        if (accepted <= 1) {
+            df2_low_streak_ += 2;
+        } else if (accepted <= 2) {
+            ++df2_low_streak_;
+        } else {
+            df2_low_streak_ = 0;
+        }
+        if (df2_low_streak_ >= 4) {
+            df2_active_ = false;
+            df2_low_streak_ = 0;
+            df2_mtp_streak_ = 0;
+            df2_cooldown_ = 5;
+        }
+    } else {
+        if (df2_cooldown_ > 0) {
+            --df2_cooldown_;
+            df2_mtp_streak_ = 0;
+        } else if (accepted >= 4) {
+            df2_active_ = true;
+            df2_low_streak_ = 0;
+            df2_mtp_streak_ = 0;
+        } else if (accepted >= 3) {
+            if (++df2_mtp_streak_ >= 2) {
+                df2_active_ = true;
+                df2_low_streak_ = 0;
+            }
+        } else {
+            df2_mtp_streak_ = 0;
+        }
+    }
+}
+
 model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
     ds_.tail_n = 0;
+    df2_pending_ = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
-    n = std::min({n, m_.drafts(), kMaxDrafts});
+    const int cap = (m_.dflash2() && !df2_rings_.empty()) ? std::max(kMaxDrafts, m_.dflash2()->max_drafts()) : kMaxDrafts;
+    n = std::min({n, m_.drafts(), cap});
     if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {   // unbacked: no drafts
         n = 0;
         return {};
@@ -348,6 +425,26 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
+    if (df2_use_for_round()) {
+        df2_last_used_ = true;
+        df2_flush_stage();
+        const int want = std::min(n, m_.dflash2()->max_drafts());
+        m_.draft_ctx(nullptr, 0, anchor, stream_);
+        bk::CandidateDraw draw{};   // greedy draft path (exact target verification handles sampling)
+        std::string derr;
+        try {
+            if (!m_.dflash2()->draft_begin(anchor, pos, df2_min_pos_, df2_rings_, m_.embedding(), m_.head_screen(),
+                                           m_.draft_head(), m_.draft_map(), draw, df2_graph_, df2_graph_warm_,
+                                           df2_graph_disabled_, stream_, derr))
+                return {model::Status::Error, "mistral5: " + derr};
+        } catch (const std::exception& e) {
+            return {model::Status::Error, std::string("mistral5: dflash2: ") + e.what()};
+        }
+        df2_pending_ = want;
+        return {};
+    }
+    df2_last_used_ = false;
+    n = std::min(n, kMaxDrafts);
     std::string err;
     const int base_n = std::min(n, 3);
     ds_.pos = pos;
@@ -395,6 +492,24 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (m_.tp2()) return draft_end_tp2(ids, conf, max_n, n);
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
+    if (df2_pending_ > 0) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: dflash2 failed"};
+        n = std::min(df2_pending_, max_n);
+        const int32_t* hi = m_.dflash2()->h_ids();
+        const float* hc = m_.dflash2()->h_conf();
+        static const float conf_pow = [] {
+            const char* e = std::getenv("MISTRAL5_DFLASH2_CONF_POW");
+            return e ? (float) std::atof(e) : 1.0f;
+        }();
+        for (int i = 0; i < n; ++i) {
+            ids[i] = hi[i];
+            const float c = std::clamp(hc[i], 0.0f, 1.0f);
+            conf[i] = conf_pow == 1.0f ? c : std::pow(c, conf_pow);
+        }
+        df2_pending_ = 0;
+        return {};
+    }
     if (ds_.pending == 0) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;

@@ -1744,6 +1744,29 @@ void mx8_to_q4_k(const uint8_t* w, void* q4_k, int64_t rows, int64_t K, bool mse
     check("mx8_to_q4_k");
 }
 
+__global__ void pack_tap_f32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int E,
+                                            int64_t dst_stride) {
+    ::basalt::kernels::pdl_wait();
+    const int r = (int) blockIdx.x;
+    const float4* s4 = reinterpret_cast<const float4*>(src + (size_t) r * E);
+    uint2* d2 = reinterpret_cast<uint2*>(dst + (size_t) r * dst_stride);
+    const int n4 = E >> 2;
+    for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) {
+        const float4 v = s4[i];
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+        d2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+    }
+    ::basalt::kernels::pdl_launch_dependents();
+}
+
+void pack_tap_f32_to_bf16(const float* src, uint16_t* dst, int rows, int E, int64_t dst_stride, void* stream) {
+    if (rows <= 0 || E <= 0) return;
+    basalt::kernels::launch_pdl(pack_tap_f32_to_bf16_kernel, dim3((unsigned) rows), dim3(256), 0,
+                                (cudaStream_t) stream, src, dst, E, dst_stride);
+    check("pack_tap_f32_to_bf16");
+}
+
 void bf16_to_mx8(const uint16_t* w, uint8_t* mx8, int64_t rows, int64_t K, void* stream) {
     if (rows <= 0 || K <= 0 || K % 128 != 0) basalt::throw_invalid("mistral5 bf16_to_mx8: K must be a multiple of 128");
     const int64_t blocks128 = rows * (K / 128);

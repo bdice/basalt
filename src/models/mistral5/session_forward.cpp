@@ -1182,11 +1182,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
             moe_finish(w, b.moe, rows, true, w.routed, &warm);
         };
+        const bool df2_tap_here = m_.dflash2() && !df2_rings_.empty() && segs_.empty() &&
+                                  m_.dflash2()->tap_slot(b.b.layer) >= 0;
         const bool sdsa_pre_mx8 = !fork && bf16_streams && b.b.kind == Kind::Sdsa && rows >= 512 && prompt_ != nullptr &&
                                   m_.prefill_lt() && b.sdsa.qkv.mx8_lt != nullptr && b.sdsa.idx_q.mx8_lt != nullptr &&
                                   b.sdsa.qkv.K % 128 == 0 && b.sdsa.qkv.rows % 128 == 0 &&
                                   b.sdsa.idx_q.K % 128 == 0 && b.sdsa.idx_q.rows % 128 == 0 &&
                                   !touched(w, At::Q) && !touched(w, At::K) && !touched(w, At::V) &&
+                                  !df2_tap_here &&
                                   prompt_->out_planes() != nullptr && prompt_->ln_planes() != nullptr &&
                                   ((size_t) rows * (size_t) E * 2u >= ((((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u) +
                                                                           (size_t) ((rows + 127) >> 7) * (size_t) ((((E >> 5) + 3) >> 2) << 9));
@@ -1266,6 +1269,16 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 use_entry_ext = true;
             }
             step(routed_rd, attn, 2, use_entry_ext ? &entry_ext : nullptr);
+            if (df2_tap_here) {
+                const int slot = m_.dflash2()->tap_slot(b.b.layer);
+                if (window) {
+                    m_.dflash2()->tap_f32(df2_taps_win_, 0, slot, w.xa, rows, stream_);
+                } else {
+                    const int tail = std::min(rows, Dflash2Model::kPromptCap);
+                    const int r0 = rows - tail;
+                    m_.dflash2()->tap_f32(m_.dflash2()->prompt_taps(), 0, slot, w.xa + (size_t) r0 * E, tail, stream_);
+                }
+            }
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 // When any expert is off the card, the router, the latent projection and what leaves the card go first,
@@ -1347,6 +1360,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1, &ext);
     } else {
         step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
+    }
+    if (m_.dflash2() && !df2_rings_.empty() && segs_.empty()) {
+        const int slot = m_.dflash2()->tap_slot((int) g_.pattern.size());
+        if (slot >= 0) {
+            if (window) {
+                m_.dflash2()->tap_f32(df2_taps_win_, 0, slot, hn, rows, stream_);
+            } else {
+                const int tail = std::min(rows, Dflash2Model::kPromptCap);
+                const int r0 = rows - tail;
+                m_.dflash2()->tap_f32(m_.dflash2()->prompt_taps(), 0, slot, hn + (size_t) r0 * E, tail, stream_);
+            }
+        }
     }
     if (!segs_.empty() && !batch_prompt_) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         copy_rows_to_ptrs(w.hn, m_.batch().tap_row, rows, E, stream_);

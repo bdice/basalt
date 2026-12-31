@@ -441,6 +441,7 @@ Session::~Session() {
         if (e) cudaEventDestroy(e);
     graphs_.clear();
     ds_.graphs.clear();
+    df2_graph_ = {};
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -568,6 +569,10 @@ bool Session::init(std::string& err) {
         err = "the session's setup failed";
         return false;
     }
+    if (m_.dflash2()) {
+        if (!m_.dflash2()->init_session_rings(df2_rings_, df2_taps_win_, df2_taps_stage_, w_.R, bufs_, err))
+            return false;
+    }
     m_.register_session(this);
     return true;
 }
@@ -671,6 +676,10 @@ bool Session::settle(int64_t pos, std::string& err) {
                 drain.st = nullptr;
             }
             mtp_next_ = to;
+        }
+        if (m_.dflash2() && !df2_rings_.empty() && n > 0) {
+            df2_note_settle((int) (n - 1), win_rows_);
+            df2_stage_or_commit((int) n, win_pos_);
         }
     } catch (const std::exception& e) {
         err = e.what();

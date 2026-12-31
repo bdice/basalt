@@ -32,6 +32,12 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
 void mx_screen_top1_multi(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
                           int ncols, const int32_t* map, void* scratch, int32_t* out_id, float* out_prob,
                           float* out_logprob, void* stream);
+/// Multi-column screened exact top-k logprobs for arbitrary `ncols >= 1` (processes in chunks of <= 8): reads the 2-bit
+/// screen once per chunk, rescores up to 64 exact MXFP8 rows per column, and writes `kLogprobStride` floats per column
+/// to `lp_out` matching `row_logprobs`'s layout (for `candidate_path`). `scratch` must be at least
+/// `mx_screen_multi_scratch_bytes(n_rows, std::min(ncols, 8))` bytes. Capturable.
+void mx_screen_top32_multi(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                           int ncols, int top_k, const int32_t* map, void* scratch, float* lp_out, void* stream);
 
 /// Per-shard top-1 + log-sum-exp partial for 2-GPU vocab-sharded draft screening (16 bytes).
 struct alignas(16) MxScreenPartial {
