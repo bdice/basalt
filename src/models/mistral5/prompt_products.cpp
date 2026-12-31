@@ -75,7 +75,7 @@ void PromptPath::gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int row
     if (g.in.nv4) {
         auto* nv4_codes = reinterpret_cast<uint8_t*>(const_cast<uint16_t*>(xa) + (size_t) rows * g.in.K);
         const uint8_t* sc = lt_sc_;
-        if (pre_swizzled && (rows & 127) == 0) {
+        if (pre_swizzled) {
             const size_t sc_off = (((size_t) rows * (size_t) (g.in.K >> 1)) + 255u) & ~(size_t) 255u;
             sc = nv4_codes + sc_off;
         } else {

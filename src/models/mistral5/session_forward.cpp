@@ -1204,10 +1204,17 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out = nullptr;
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
             if (gdp_pre_lt && b.gdp.in.nv4 != nullptr) {
-                if ((rows & 127) == 0 && (!pend.write || pend.u_bf16)) {
+                if ((!pend.write || pend.u_bf16) &&
+                    ((size_t) rows * (size_t) E * 2u >=
+                     ((((size_t) rows * (size_t) (E >> 1)) + 255u) & ~(size_t) 255u) +
+                         (size_t) ((rows + 127) >> 7) * (size_t) ((((E >> 4) + 3) >> 2) << 9))) {
                     const size_t sc_off = (((size_t) rows * (size_t) (E >> 1)) + 255u) & ~(size_t) 255u;
                     attn.out_mx_codes = reinterpret_cast<uint8_t*>(attn.out_bf16 + (size_t) rows * E);
                     attn.out_mx_scales = attn.out_mx_codes + sc_off;
+                    if ((rows & 127) != 0) {
+                        const size_t tile_bytes = (size_t) ((((E >> 4) + 3) >> 2) << 9);
+                        cudaMemsetAsync(attn.out_mx_scales + (size_t) (rows >> 7) * tile_bytes, 0, tile_bytes, stream_);
+                    }
                     attn.out_nv4 = true;
                 }
             } else if (gdp_pre_lt) {
