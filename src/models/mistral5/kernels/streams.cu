@@ -609,6 +609,52 @@ __device__ __forceinline__ void emit_read_pair_vec2(const StreamRead& rd, int r,
         }
     }
     uint8_t* mx_c = rd.out_mx_codes ? rd.out_mx_codes : static_cast<uint8_t*>(rd.out_mx);
+    if (mx_c && rd.out_nv4) {
+        // Bit-exact match to quantize_bf16_to_nvfp4_lt_kernel (ops.cu): 8 lanes x 2 elems = 16-elem vec16 block.
+        const float v0 = __bfloat162float(__float2bfloat16_rn(y0));
+        const float v1 = __bfloat162float(__float2bfloat16_rn(y1));
+        float amax = fmaxf(fabsf(v0), fabsf(v1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        constexpr float kABoost = 8.0f;
+        uint8_t s_code = 0u;
+        float inv_s = 0.0f;
+        if (amax > 0.0f) {
+            const float s_want = fminf(amax * (kABoost / 6.0f), 448.0f);
+            const uint32_t u = __float_as_uint(s_want);
+            const int exp_f = (int) ((u >> 23) & 0xffu) - 127;
+            const int mant_f = (int) (u & 0x7fffffu);
+            int e = exp_f + 7;
+            int m = (mant_f + (1 << 19)) >> 20;
+            if (m == 8) { m = 0; ++e; }
+            if (e <= 0) {
+                s_code = (uint8_t) max(1, (int) lroundf(s_want * 512.0f));
+            } else if (e >= 15) {
+                s_code = 0x7eu;
+            } else {
+                s_code = (uint8_t) ((e << 3) | m);
+            }
+            const int se = (s_code >> 3) & 15, sm = s_code & 7;
+            const float s_dec = (se == 0) ? ldexpf((float) sm, -9) : ldexpf((float) (8 + sm), se - 10);
+            inv_s = kABoost / s_dec;
+        }
+        auto q_nib = [&](float v) -> uint8_t {
+            const float q = v * inv_s;
+            const float aq = fabsf(q);
+            const uint8_t mag = (aq < 0.25f) ? 0u : (aq < 0.75f) ? 1u : (aq < 1.25f) ? 2u : (aq < 1.75f) ? 3u
+                              : (aq < 2.5f) ? 4u : (aq < 3.5f) ? 5u : (aq < 5.0f) ? 6u : 7u;
+            return (uint8_t) (mag | ((q < 0.0f && mag != 0u) ? 8u : 0u));
+        };
+        const uint8_t n0 = q_nib(v0);
+        const uint8_t n1 = q_nib(v1);
+        mx_c[(size_t) r * W2 + p] = (uint8_t) (n0 | (n1 << 4));
+        if ((lane & 7) == 0) {
+            const int kb16 = (W2 << 1) >> 4;
+            rd.out_mx_scales[sf_idx_128x4_st(r, i >> 4, kb16)] = s_code;
+        }
+        return;
+    }
     if (mx_c) {
         uint8_t* mx_s = rd.out_mx_codes
                             ? rd.out_mx_scales

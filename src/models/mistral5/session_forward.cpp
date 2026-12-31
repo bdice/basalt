@@ -1173,7 +1173,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out = nullptr;
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
             if (gdp_pre_lt && b.gdp.in.nv4 != nullptr) {
-                // NVFP4 path quantizes BF16 w.xa directly in gdp_input_bf16.
+                if ((rows & 127) == 0 && (!pend.write || pend.u_bf16)) {
+                    const size_t sc_off = (((size_t) rows * (size_t) (E >> 1)) + 255u) & ~(size_t) 255u;
+                    attn.out_mx_codes = reinterpret_cast<uint8_t*>(attn.out_bf16 + (size_t) rows * E);
+                    attn.out_mx_scales = attn.out_mx_codes + sc_off;
+                    attn.out_nv4 = true;
+                }
             } else if (gdp_pre_lt) {
                 const size_t sc_off = (((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u;
                 attn.out_mx_codes = reinterpret_cast<uint8_t*>(attn.out_bf16 + (size_t) rows * E);
@@ -1255,7 +1260,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step(attn, {}, 1, use_entry_ext ? &entry_ext : nullptr);
         }
         bool mixer_bf16 = false;
-        if (b.b.kind == Kind::Gdp) mixer_bf16 = gdp(w, b, rows, window, xq != nullptr, bf16_streams, gdp_pre_lt);
+        if (b.b.kind == Kind::Gdp) mixer_bf16 = gdp(w, b, rows, window, xq != nullptr, bf16_streams, gdp_pre_lt && (b.gdp.in.nv4 == nullptr || attn.out_nv4));
         else mixer_bf16 = sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end, bf16_streams, sdsa_pre_mx8);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain, mixer_bf16};
         if (b.moe.layer < 0) {

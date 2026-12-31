@@ -53,6 +53,7 @@ struct StreamRead {
     uint8_t* out_mx_codes = nullptr;
     uint8_t* out_mx_scales = nullptr;
     bool out_lt = false;   ///< write UE8M0 scales in cuBLASLt 128x4 swizzled layout directly
+    bool out_nv4 = false;  ///< write 128x4 NVFP4 (vec16 UE4M3, kABoost=8) codes+scales into out_mx_codes/out_mx_scales
 };
 /// Optional K=2 deferred 3-stream step, readout skip-store, and fused SDSA LayerNorm+MXFP8 hooks for stream_step_bf16.
 struct StreamStepExt {

@@ -74,9 +74,15 @@ void PromptPath::gdp_input_bf16(const GdpWeights& g, const uint16_t* xa, int row
                                 cudaStream_t st, bool pre_swizzled) {
     if (g.in.nv4) {
         auto* nv4_codes = reinterpret_cast<uint8_t*>(const_cast<uint16_t*>(xa) + (size_t) rows * g.in.K);
-        quantize_bf16_to_nvfp4_lt(xa, rows, (int) g.in.K, nv4_codes, lt_sc_, st);
+        const uint8_t* sc = lt_sc_;
+        if (pre_swizzled && (rows & 127) == 0) {
+            const size_t sc_off = (((size_t) rows * (size_t) (g.in.K >> 1)) + 255u) & ~(size_t) 255u;
+            sc = nv4_codes + sc_off;
+        } else {
+            quantize_bf16_to_nvfp4_lt(xa, rows, (int) g.in.K, nv4_codes, lt_sc_, st);
+        }
         const size_t wsc_off = ((size_t) g.in.rows * (size_t) (g.in.K >> 1) + 15u) & ~(size_t) 15u;
-        lt_gemm(true, g.in.nv4, g.in.nv4 + wsc_off, nv4_codes, lt_sc_, (int) g.in.rows, rows, (int) g.in.K,
+        lt_gemm(true, g.in.nv4, g.in.nv4 + wsc_off, nv4_codes, sc, (int) g.in.rows, rows, (int) g.in.K,
                 1.0f / 512.0f, proj, true, st);
         gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
         return;
