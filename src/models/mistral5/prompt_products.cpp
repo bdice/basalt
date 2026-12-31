@@ -201,17 +201,28 @@ void PromptPath::lt_gemm(bool nv4, const void* w_codes, const void* w_scales, co
         }
         int pick = 0;
         if (sm121_lt_tune && !nv4 && N >= 4096 && nres > 1) {
+            // Probed cold-L2 SM121 cuBLASLt heuristic overrides (zero runtime tuning cost):
+            // - FP32-output sdsa.qkv (M>=4096, K<=4096, N>=32768): id=67 tile=24 cust=23
+            // - BF16-output sh.dn/sdsa.out (M==3072, K==4096, N>=32768): id=67 tile=24 cust=31
+            // - Otherwise K<=4096: id=70 tile=20; K>4096 (dn.dn): id=67 tile=20.
+            const bool want_qkv = (!out_bf16 && M >= 4096 && K <= 4096 && N >= 32768);
+            const bool want_k4k = (out_bf16 && M == 3072 && K == 4096 && N >= 32768);
             const bool want_id70 = (K <= 4096) && ((N & 127) == 0 || M >= 4096);
             const bool want_id67_t20 = (K > 4096);
+            int fallback_id70 = -1;
             for (int i = 0; i < nres; ++i) {
-                int id = 0, tile = 0, sk = 1;
+                int id = 0, tile = 0, sk = 1, cust = 0;
                 size_t sz = 0;
                 cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
                 cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
                 cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sz);
-                if (want_id70 && id == 70 && tile == 20 && sk == 1) { pick = i; break; }
-                if (want_id67_t20 && id == 67 && tile == 20 && sk == 1) { pick = i; break; }
+                cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &cust, sizeof(cust), &sz);
+                if (want_qkv && id == 67 && tile == 24 && sk == 1 && cust == 23) { pick = i; fallback_id70 = -1; break; }
+                if (want_k4k && id == 67 && tile == 24 && sk == 1 && cust == 31) { pick = i; fallback_id70 = -1; break; }
+                if (want_id70 && id == 70 && tile == 20 && sk == 1 && fallback_id70 < 0) fallback_id70 = i;
+                if (want_id67_t20 && id == 67 && tile == 20 && sk == 1) { pick = i; fallback_id70 = -1; break; }
             }
+            if (fallback_id70 >= 0) pick = fallback_id70;
         }
         local.algo = res[pick].algo;
         plan = &cache->emplace(key, local).first->second;
