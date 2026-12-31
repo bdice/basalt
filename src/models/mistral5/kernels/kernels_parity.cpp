@@ -893,6 +893,62 @@ void test_vision() {
         expect(serr < 4e-3, "v_swiglu_f16");
         cudaFree(dgu); cudaFree(dact);
     }
+    // GPU bicubic + CLIP normalize + patch extraction parity against CPU reference
+    for (auto [sw, sh, gx_, gy_] : std::vector<std::tuple<int, int, int, int>>{{61, 37, 6, 4}, {56, 56, 4, 4}}) {
+        const int pa = 14, dw = gx_ * pa, dh = gy_ * pa, pp_ = 3 * pa * pa;
+        std::vector<uint8_t> rgb((size_t) sw * sh * 3);
+        for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = (uint8_t) ((i * 131 + 17) & 255);
+        auto cw = [](float x, float w[4]) {
+            constexpr float A = -0.75f;
+            w[0] = ((A * (x + 1.f) - 5.f * A) * (x + 1.f) + 8.f * A) * (x + 1.f) - 4.f * A;
+            w[1] = ((A + 2.f) * x - (A + 3.f)) * x * x + 1.f;
+            w[2] = ((A + 2.f) * (1.f - x) - (A + 3.f)) * (1.f - x) * (1.f - x) + 1.f;
+            w[3] = 1.f - w[0] - w[1] - w[2];
+        };
+        std::vector<float> pl_cpu((size_t) 3 * dw * dh);
+        constexpr float invs[3] = {1.f / (255.f * 0.26862954f), 1.f / (255.f * 0.26130258f), 1.f / (255.f * 0.27577711f)};
+        constexpr float bias[3] = {-0.48145466f / 0.26862954f, -0.4578275f / 0.26130258f, -0.40821073f / 0.27577711f};
+        if (sw == dw && sh == dh) {
+            for (int y = 0; y < dh; ++y)
+                for (int x = 0; x < dw; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        pl_cpu[((size_t) c * dh + y) * dw + x] = (float) rgb[((size_t) y * dw + x) * 3 + c] * invs[c] + bias[c];
+        } else {
+            std::vector<float> hr((size_t) sh * dw * 3);
+            for (int y = 0; y < sh; ++y)
+                for (int x = 0; x < dw; ++x) {
+                    float fx = (float) ((x + 0.5) * ((double) sw / dw) - 0.5);
+                    int ix = (int) std::floor(fx);
+                    float wx[4]; cw(fx - ix, wx);
+                    for (int c = 0; c < 3; ++c) {
+                        float v = 0;
+                        for (int k = 0; k < 4; ++k) v += (float) rgb[((size_t) y * sw + std::clamp(ix - 1 + k, 0, sw - 1)) * 3 + c] * wx[k];
+                        hr[((size_t) y * dw + x) * 3 + c] = v;
+                    }
+                }
+            for (int y = 0; y < dh; ++y) {
+                float fy = (float) ((y + 0.5) * ((double) sh / dh) - 0.5);
+                int iy = (int) std::floor(fy);
+                float wy[4]; cw(fy - iy, wy);
+                for (int x = 0; x < dw; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        float v = 0;
+                        for (int k = 0; k < 4; ++k) v += hr[((size_t) std::clamp(iy - 1 + k, 0, sh - 1) * dw + x) * 3 + c] * wy[k];
+                        pl_cpu[((size_t) c * dh + y) * dw + x] = v * invs[c] + bias[c];
+                    }
+            }
+        }
+        uint8_t* drgb = dev(rgb);
+        float *dpl = dev(pl_cpu), *dhoriz = zeros<float>((size_t) 3 * sh * dw),
+              *dref = zeros<float>((size_t) gx_ * gy_ * pp_), *dgot = zeros<float>((size_t) gx_ * gy_ * pp_);
+        v_patches(dpl, gx_, gy_, pa, dref, nullptr);
+        v_preprocess_patches(drgb, sw, sh, gx_, gy_, pa, dhoriz, dgot, nullptr);
+        auto href = host(dref, (size_t) gx_ * gy_ * pp_), hgot = host(dgot, (size_t) gx_ * gy_ * pp_);
+        double perr = 0;
+        for (size_t i = 0; i < href.size(); ++i) perr = std::max(perr, (double) std::fabs(href[i] - hgot[i]));
+        expect(perr < 1e-5, sw == dw ? "v_preprocess_patches identity" : "v_preprocess_patches bicubic");
+        cudaFree(drgb); cudaFree(dpl); cudaFree(dhoriz); cudaFree(dref); cudaFree(dgot);
+    }
 }
 
 

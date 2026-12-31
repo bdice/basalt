@@ -52,10 +52,79 @@ __device__ float block_max(float v, float* red) {
 
 __global__ void patches_kernel(const float* planar, int gx, int gy, int patch, float* out) {
     const int r = blockIdx.x, py = r / gx, px = r % gx;
-    const int W = gx * patch, H = gy * patch, per = patch * patch;
-    for (int i = threadIdx.x; i < 3 * per; i += blockDim.x) {
-        const int c = i / per, ky = (i % per) / patch, kx = i % patch;
-        out[(size_t) r * 3 * per + i] = planar[((size_t) c * H + py * patch + ky) * W + px * patch + kx];
+    const int W = gx * patch, H = gy * patch, per = patch * patch, row = 3 * per;
+    for (int i = threadIdx.x; i < row; i += blockDim.x) {
+        const int c = i / per, rem = i % per, ky = rem / patch, kx = rem % patch;
+        out[(size_t) r * row + i] = planar[((size_t) c * H + py * patch + ky) * W + px * patch + kx];
+    }
+}
+
+__device__ __forceinline__ void cubic_weights_f(float x, float w[4]) {
+    constexpr float A = -0.75f;
+    w[0] = ((A * (x + 1.f) - 5.f * A) * (x + 1.f) + 8.f * A) * (x + 1.f) - 4.f * A;
+    w[1] = ((A + 2.f) * x - (A + 3.f)) * x * x + 1.f;
+    w[2] = ((A + 2.f) * (1.f - x) - (A + 3.f)) * (1.f - x) * (1.f - x) + 1.f;
+    w[3] = 1.f - w[0] - w[1] - w[2];
+}
+
+__global__ void bicubic_horiz_kernel(const uint8_t* __restrict__ rgb, int src_w, int src_h, int dst_w,
+                                     float* __restrict__ horiz) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dst_w || y >= src_h) return;
+    const float sx = (float) (((double) x + 0.5) * ((double) src_w / (double) dst_w) - 0.5);
+    const int ix = (int) floorf(sx);
+    float w[4];
+    cubic_weights_f(sx - (float) ix, w);
+    const int x0 = max(0, min(src_w - 1, ix - 1));
+    const int x1 = max(0, min(src_w - 1, ix));
+    const int x2 = max(0, min(src_w - 1, ix + 1));
+    const int x3 = max(0, min(src_w - 1, ix + 2));
+    const uint8_t* row = rgb + (size_t) y * src_w * 3;
+    const size_t plane = (size_t) src_h * dst_w;
+    const size_t off = (size_t) y * dst_w + x;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        horiz[(size_t) c * plane + off] = w[0] * (float) row[x0 * 3 + c] + w[1] * (float) row[x1 * 3 + c] +
+                                          w[2] * (float) row[x2 * 3 + c] + w[3] * (float) row[x3 * 3 + c];
+    }
+}
+
+__global__ void rgb_identity_patches_kernel(const uint8_t* __restrict__ rgb, int gx, int gy, int patch,
+                                            float* __restrict__ out) {
+    constexpr float kInvS[3] = {1.f / (255.f * 0.26862954f), 1.f / (255.f * 0.26130258f), 1.f / (255.f * 0.27577711f)};
+    constexpr float kBias[3] = {-0.48145466f / 0.26862954f, -0.4578275f / 0.26130258f, -0.40821073f / 0.27577711f};
+    const int r = blockIdx.x, py = r / gx, px = r % gx;
+    const int dst_w = gx * patch, per = patch * patch, row = 3 * per;
+    for (int i = threadIdx.x; i < row; i += blockDim.x) {
+        const int c = i / per, rem = i % per, ky = rem / patch, kx = rem % patch;
+        const int y = py * patch + ky, x = px * patch + kx;
+        out[(size_t) r * row + i] = (float) rgb[((size_t) y * dst_w + x) * 3 + c] * kInvS[c] + kBias[c];
+    }
+}
+
+__global__ void bicubic_vert_patches_kernel(const float* __restrict__ horiz, int src_h, int gx, int gy, int patch,
+                                            float* __restrict__ out) {
+    constexpr float kInvS[3] = {1.f / (255.f * 0.26862954f), 1.f / (255.f * 0.26130258f), 1.f / (255.f * 0.27577711f)};
+    constexpr float kBias[3] = {-0.48145466f / 0.26862954f, -0.4578275f / 0.26130258f, -0.40821073f / 0.27577711f};
+    const int r = blockIdx.x, py = r / gx, px = r % gx;
+    const int dst_w = gx * patch, dst_h = gy * patch, per = patch * patch, row = 3 * per;
+    const size_t plane = (size_t) src_h * dst_w;
+    for (int i = threadIdx.x; i < row; i += blockDim.x) {
+        const int c = i / per, rem = i % per, ky = rem / patch, kx = rem % patch;
+        const int y = py * patch + ky, x = px * patch + kx;
+        const float sy = (float) (((double) y + 0.5) * ((double) src_h / (double) dst_h) - 0.5);
+        const int iy = (int) floorf(sy);
+        float w[4];
+        cubic_weights_f(sy - (float) iy, w);
+        const int y0 = max(0, min(src_h - 1, iy - 1));
+        const int y1 = max(0, min(src_h - 1, iy));
+        const int y2 = max(0, min(src_h - 1, iy + 1));
+        const int y3 = max(0, min(src_h - 1, iy + 2));
+        const float* hp = horiz + (size_t) c * plane + x;
+        const float acc = w[0] * hp[(size_t) y0 * dst_w] + w[1] * hp[(size_t) y1 * dst_w] +
+                          w[2] * hp[(size_t) y2 * dst_w] + w[3] * hp[(size_t) y3 * dst_w];
+        out[(size_t) r * row + i] = acc * kInvS[c] + kBias[c];
     }
 }
 
@@ -1033,6 +1102,21 @@ __global__ void softmax_f16_kernel(const float* s, int n, uint16_t* p) {
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream) {
     patches_kernel<<<gx * gy, kThreads, 0, (cudaStream_t) stream>>>(planar, gx, gy, patch, out);
     check("v_patches");
+}
+
+void v_preprocess_patches(const uint8_t* rgb, int src_w, int src_h, int gx, int gy, int patch, float* horiz, float* out,
+                          void* stream) {
+    const int dst_w = gx * patch, dst_h = gy * patch;
+    if (src_w == dst_w && src_h == dst_h) {
+        rgb_identity_patches_kernel<<<gx * gy, kThreads, 0, (cudaStream_t) stream>>>(rgb, gx, gy, patch, out);
+        check("v_preprocess_patches");
+        return;
+    }
+    const dim3 block(16, 16);
+    const dim3 grid((unsigned) ((dst_w + 15) / 16), (unsigned) ((src_h + 15) / 16));
+    bicubic_horiz_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(rgb, src_w, src_h, dst_w, horiz);
+    bicubic_vert_patches_kernel<<<gx * gy, kThreads, 0, (cudaStream_t) stream>>>(horiz, src_h, gx, gy, patch, out);
+    check("v_preprocess_patches");
 }
 
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream) {

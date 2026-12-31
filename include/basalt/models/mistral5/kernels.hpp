@@ -445,6 +445,10 @@ void sdsa_attend_rows_mxfp8(const float* q, int64_t ld_q, const int32_t* pos, co
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream);
+/// GPU cv2-style bicubic (a = -0.75, replicated border) + CLIP normalize + patch extraction from RGB uint8 [src_h][src_w][3].
+/// `horiz` is a scratch buffer of [3][src_h][gx * patch] floats; `out` is [gx * gy][3 * patch * patch] floats.
+void v_preprocess_patches(const uint8_t* rgb, int src_w, int src_h, int gx, int gy, int patch, float* horiz, float* out,
+                          void* stream);
 /// rms(x[r]) * w (eps) rounded to BF16: x [rows][n] fp32, out [rows][n] BF16 (as uint16_t).
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream);
 /// The fused q|k|v product [rows][3 * heads * hd] to BF16 q, k, v [rows][heads * hd], q and k rotated by the 2D rotary

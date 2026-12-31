@@ -266,6 +266,8 @@ struct ImageEncoder::Impl {
     cudaEvent_t ready[2] = {}, freed[2] = {};
     uint8_t* work_buf = nullptr;
     uint64_t work_cap = 0;
+    float* host_out = nullptr;
+    size_t host_out_cap = 0;
 
     bool ensure_streams(std::string& err) {
         if (s) return true;
@@ -290,6 +292,20 @@ struct ImageEncoder::Impl {
         return true;
     }
 
+    bool ensure_host_out(size_t floats, std::string& err) {
+        if (host_out && host_out_cap >= floats) return true;
+        if (host_out) {
+            cudaFreeHost(host_out);
+            host_out = nullptr;
+            host_out_cap = 0;
+        }
+        if (!cuda_ok(cudaHostAlloc((void**) &host_out, floats * sizeof(float), cudaHostAllocDefault),
+                     "the encoder's pinned output", err))
+            return false;
+        host_out_cap = floats;
+        return true;
+    }
+
     void destroy_streams() {
         if (work_buf) { cudaFree(work_buf); work_buf = nullptr; work_cap = 0; }
         for (int i = 0; i < 2; ++i) {
@@ -304,6 +320,7 @@ struct ImageEncoder::Impl {
         for (auto& kv : lt_cache) kv.second.destroy();
         lt_cache.clear();
         destroy_streams();
+        if (host_out) cudaFreeHost(host_out);
         if (lt) cublasLtDestroy(lt);
         if (blas) cublasDestroy(blas);
         if (dev_weights) cudaFree(dev_weights);
@@ -603,38 +620,28 @@ bool ImageEncoder::encode(const Picture& pic, const float* brk, const float* end
         return false;
     }
     const ImagePlan p = pic.plan;
-    std::vector<float> planar;
-    if (on_yield) {
-        auto fut = std::async(std::launch::async, [&] { preprocess(pic.img, p, planar); });
-        while (fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) on_yield();
-        fut.get();
-    } else {
-        preprocess(pic.img, p, planar);
-    }
-    std::vector<float> cells;
-    if (!run(planar, p, cells, err, on_yield)) return false;
-    const int E = impl_->E;
+    if (!run_impl(&pic.img, nullptr, p, rows, brk, end, err, on_yield)) return false;
     w = p.w();
     h = p.h();
     n_rows = p.block_rows();
-    rows.resize((size_t) n_rows * E);
-    float* o = rows.data();
-    for (int y = 0; y < p.rows; ++y) {
-        std::memcpy(o, cells.data() + (size_t) y * p.cols * E, (size_t) p.cols * E * 4);
-        o += (size_t) p.cols * E;
-        std::memcpy(o, y + 1 == p.rows ? end : brk, (size_t) E * 4);
-        o += E;
-    }
     return true;
 }
 
 bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err,
                        const std::function<void()>& on_yield) {
+    return run_impl(nullptr, &planar, p, out, nullptr, nullptr, err, on_yield);
+}
+
+bool ImageEncoder::run_impl(const vision::Image* rgb_src, const std::vector<float>* planar_src, const ImagePlan& p,
+                            std::vector<float>& out, const float* brk, const float* end, std::string& err,
+                            const std::function<void()>& on_yield) {
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lock(m.run_mu);
     const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
     const int pp = 3 * m.patch * m.patch, nm = n / 4;
-    if (p.cols < 1 || p.rows < 1 || n > m.max_patches() || planar.size() != (size_t) 3 * p.w() * p.h()) {
+    if (p.cols < 1 || p.rows < 1 || n > m.max_patches() ||
+        (planar_src && planar_src->size() != (size_t) 3 * p.w() * p.h()) ||
+        (rgb_src && (rgb_src->w < 1 || rgb_src->h < 1 || rgb_src->rgb.size() != (size_t) rgb_src->w * rgb_src->h * 3))) {
         err = "a picture outside the encoder's plan";
         return false;
     }
@@ -792,11 +799,35 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 if (m.layers > 0) fetch(0);
                 if (m.layers > 1) fetch(1);
             }
-            // the patches: planar in the big buffer's second half, its rows in the first
+            // the patches: prefer GPU bicubic + CLIP normalize + patches directly from RGB uint8 when it fits in r.big
             float* rowsf = (float*) r.big;
             float* pl = rowsf + (size_t) n * pp;
-            ok = ok && cuda_ok(cudaMemcpyAsync(pl, planar.data(), planar.size() * 4, cudaMemcpyHostToDevice, s), "the picture", err);
-            if (ok) v_patches(pl, gx, gy, m.patch, rowsf, s);
+            const uint64_t rowsf_b = align((uint64_t) n * pp * 4);
+            const uint64_t rgb_b = rgb_src ? align((uint64_t) rgb_src->rgb.size()) : 0;
+            const uint64_t horiz_b = rgb_src ? align((uint64_t) 3 * rgb_src->h * p.w() * 4) : 0;
+            if (rgb_src && rowsf_b + rgb_b + horiz_b <= r.big_bytes) {
+                uint8_t* rgb_dev = r.big + rowsf_b;
+                float* horiz_dev = (float*) (rgb_dev + rgb_b);
+                ok = ok && cuda_ok(cudaMemcpyAsync(rgb_dev, rgb_src->rgb.data(), rgb_src->rgb.size(), cudaMemcpyHostToDevice, s),
+                                   "the picture", err);
+                if (ok) v_preprocess_patches(rgb_dev, rgb_src->w, rgb_src->h, gx, gy, m.patch, horiz_dev, rowsf, s);
+            } else {
+                std::vector<float> planar_tmp;
+                const std::vector<float>* pl_ptr = planar_src;
+                if (!pl_ptr) {
+                    if (on_yield) {
+                        auto fut = std::async(std::launch::async, [&] { preprocess(*rgb_src, p, planar_tmp); });
+                        while (fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) on_yield();
+                        fut.get();
+                    } else {
+                        preprocess(*rgb_src, p, planar_tmp);
+                    }
+                    pl_ptr = &planar_tmp;
+                }
+                ok = ok && cuda_ok(cudaMemcpyAsync(pl, pl_ptr->data(), pl_ptr->size() * 4, cudaMemcpyHostToDevice, s),
+                                   "the picture", err);
+                if (ok) v_patches(pl, gx, gy, m.patch, rowsf, s);
+            }
             ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, W, n, pp, &one, globals_dev + m.g_patch, CUDA_R_32F, pp,
                                             rowsf, CUDA_R_32F, pp, &zero, pl, CUDA_R_32F, W, CUBLAS_COMPUTE_32F,
                                             CUBLAS_GEMM_DEFAULT),
@@ -896,12 +927,28 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             if (ok) v_gelu_f16(a, (int64_t) nm * E, r.v, s);
             float* y = a + (size_t) nm * E;
             linear(r.v, globals_dev + m.g_ad_out, y, nm, E, E, m.adapter_scale, CUDA_R_32F, false);
-            out.resize((size_t) nm * E);
-            ok = ok && cuda_ok(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err) &&
+            const size_t n_cells_f = (size_t) nm * E;
+            ok = ok && m.ensure_host_out(n_cells_f, err) &&
+                 cuda_ok(cudaMemcpyAsync(m.host_out, y, n_cells_f * 4, cudaMemcpyDeviceToHost, s), "the rows", err) &&
                  cuda_ok(cudaStreamSynchronize(s), "the encoder", err);
-            if (ok && !std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); })) {
+            if (ok && !std::all_of(m.host_out, m.host_out + n_cells_f, [](float v) { return std::isfinite(v); })) {
                 err = "non-finite encoder output";
                 ok = false;
+            }
+            if (ok) {
+                if (brk && end) {
+                    out.resize((size_t) p.block_rows() * E);
+                    float* o = out.data();
+                    for (int row_i = 0; row_i < p.rows; ++row_i) {
+                        std::memcpy(o, m.host_out + (size_t) row_i * p.cols * E, (size_t) p.cols * E * 4);
+                        o += (size_t) p.cols * E;
+                        std::memcpy(o, row_i + 1 == p.rows ? end : brk, (size_t) E * 4);
+                        o += E;
+                    }
+                } else {
+                    out.resize(n_cells_f);
+                    std::memcpy(out.data(), m.host_out, n_cells_f * 4);
+                }
             }
         }
     } catch (const std::exception& e) {

@@ -108,6 +108,9 @@ public:
              const std::function<void()>& on_yield = {});
 
 private:
+    bool run_impl(const vision::Image* rgb_src, const std::vector<float>* planar_src, const ImagePlan& p,
+                  std::vector<float>& out, const float* brk, const float* end, std::string& err,
+                  const std::function<void()>& on_yield);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
