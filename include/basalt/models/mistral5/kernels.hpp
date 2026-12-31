@@ -35,6 +35,7 @@ constexpr int kGdpMaxN = 4;          ///< its Householder steps a token at most
 /// streams[r][s] = bf16 table[tokens[r]] widened, for every stream s (the table may be mapped host memory).
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream);
 void embed_streams_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, uint16_t* streams, void* stream);
+void embed_streams_i8(const uint16_t* table, const int32_t* tokens, int rows, int width, void* streams, void* stream);
 /// One copy per row (no stream dimension): out [rows][width] = table[tokens[r]].
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// Copy each row of `x` [rows][width] into all kStreams residual streams: streams [rows][kStreams][width].
@@ -79,6 +80,9 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 void stream_step_bf16(uint16_t* streams, const void* update, bool update_bf16, const void* update2, const float* write,
                       const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
                       int width, void* stream, const StreamStepExt* ext = nullptr);
+void stream_step_i8(void* streams, const void* update, bool update_bf16, const void* update2, const float* write,
+                    const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
+                    int width, void* stream, const StreamStepExt* ext = nullptr);
 void stream_step_deferred_bf16(const void* h_base, bool h_base_bf16, const uint16_t* update, const float* write,
                                const StreamRead& read, float eps, int rows, int width, void* stream);
 

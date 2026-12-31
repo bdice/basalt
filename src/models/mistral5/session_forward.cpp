@@ -1060,7 +1060,8 @@ void Session::adapted_mlp(Work& w, const Mx8& up, const Mx8& down, int rows) {
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
-                   int64_t prompt_end, const std::function<void(size_t)>& progress, bool bf16_streams) {
+                   int64_t prompt_end, const std::function<void(size_t)>& progress, bool bf16_streams,
+                   bool i8_streams) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -1095,8 +1096,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 ext.retain_prev = pend_prev.retain;
             }
             const bool use_ext = has_prev || ext_in != nullptr;
-            stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), pend.u, pend.u_bf16, pend.u2, pend.write,
-                             pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_, use_ext ? &ext : nullptr);
+            if (i8_streams)
+                stream_step_i8(w.streams, pend.u, pend.u_bf16, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n,
+                               eps, rows, E, stream_, use_ext ? &ext : nullptr);
+            else
+                stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), pend.u, pend.u_bf16, pend.u2, pend.write,
+                                 pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_, use_ext ? &ext : nullptr);
         } else {
             stream_step(w.streams, static_cast<const float*>(pend.u), static_cast<const float*>(pend.u2), pend.write,
                         pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);

@@ -122,6 +122,17 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     bool bf16_streams = m_.prefill_lt() && E == 3072 && !m_.adapters();
     for (int s = 0; s < S && bf16_streams; ++s)
         if (n_of(s) < 512) bf16_streams = false;
+    static const bool i8_streams_env = [] {
+        if (const char* e = std::getenv("MISTRAL5_PREFILL_I8_STREAMS")) return e[0] != '0';
+        int d = 0, maj = 0, min = 0;
+        return cudaGetDevice(&d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               maj == 12 && min == 1;
+    }();
+    bool i8_streams = bf16_streams && i8_streams_env && !m_.flags().reproducible && !grouped && !embeds && !mixed_imgs;
+    for (int s = 0; s < S && i8_streams; ++s)
+        if (n_of(s) < 1024) i8_streams = false;
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
@@ -134,7 +145,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 if (bf16_streams) replicate_streams_bf16(w.hn, n_of(s), E, reinterpret_cast<uint16_t*>(w.streams), stream_);
                 else replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
-                if (bf16_streams) embed_streams_bf16(m_.embedding(), w.io, n_of(s), E, reinterpret_cast<uint16_t*>(w.streams), stream_);
+                if (i8_streams) embed_streams_i8(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                else if (bf16_streams) embed_streams_bf16(m_.embedding(), w.io, n_of(s), E, reinterpret_cast<uint16_t*>(w.streams), stream_);
                 else embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
                 if (mixed_imgs) {
                     const int64_t p0 = at(s);
@@ -179,7 +191,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (!grouped) prompt_->set_kv_pass(pos0 + rows);
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
-            body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress, bf16_streams);
+            body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress, bf16_streams, i8_streams);
             if (m_.dflash2() && !df2_rings_.empty() && rows > 0) {
                 const int tail = std::min(rows, Dflash2Model::kPromptCap);
                 m_.dflash2()->commit(m_.dflash2()->prompt_taps(), tail, pos0 + rows - tail, df2_rings_, stream_);
@@ -203,7 +215,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 prompt_->hold(s + 1 < S);
                 if (grouped) prompt_->set_kv_pass(at(s) + n_of(s));
                 prompt_->set_kv_chunk(at(s) + n_of(s));
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s), {}, bf16_streams);
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s), {}, bf16_streams, i8_streams);
             }
         }
         prompt_->hold(false);
@@ -219,7 +231,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             const int32_t* tk = tokens_of(s);
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
-                if (bf16_streams)
+                if (i8_streams)
+                    stream_step_i8(w.streams, nullptr, false, nullptr, nullptr, nullptr,
+                                   g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+                else if (bf16_streams)
                     stream_step_bf16(reinterpret_cast<uint16_t*>(w.streams), nullptr, false, nullptr, nullptr, nullptr,
                                      g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
                 else

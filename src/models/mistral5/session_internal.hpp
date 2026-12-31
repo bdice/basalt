@@ -409,7 +409,8 @@ private:
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0,
-              int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {}, bool bf16_streams = false);
+              int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {}, bool bf16_streams = false,
+              bool i8_streams = false);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     bool gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, bool allow_bf16_upd = false,
              bool pre_swizzled = false);
