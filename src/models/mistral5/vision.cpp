@@ -687,9 +687,9 @@ bool ImageEncoder::run_impl(const vision::Image* rgb_src, const std::vector<floa
                            cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
                            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b)) ==
                                CUBLAS_STATUS_SUCCESS;
-                cublasLtMatmulHeuristicResult_t hr[16];
+                cublasLtMatmulHeuristicResult_t hr[8];
                 int got = 0;
-                if (pok && cublasLtMatmulAlgoGetHeuristic(m.lt, plan.desc, plan.la, plan.lb, plan.lc, plan.lc, pref, 16, hr, &got) ==
+                if (pok && cublasLtMatmulAlgoGetHeuristic(m.lt, plan.desc, plan.la, plan.lb, plan.lc, plan.lc, pref, 8, hr, &got) ==
                                CUBLAS_STATUS_SUCCESS && got > 0) {
                     int best_i = -1;
                     for (int i = 0; i < got; ++i) {
@@ -708,10 +708,9 @@ bool ImageEncoder::run_impl(const vision::Image* rgb_src, const std::vector<floa
                                                    &hr[i].algo, r.ws, kCublasWorkspace, s) != CUBLAS_STATUS_SUCCESS)
                                     continue;
                                 if (cudaEventRecord(ea, s) != cudaSuccess) break;
-                                bool run_ok = true;
-                                for (int k = 0; k < 2 && run_ok; ++k)
-                                    run_ok = cublasLtMatmul(m.lt, plan.desc, &scale, Wt, plan.la, X, plan.lb, &beta, pC, plan.lc, pC,
-                                                            plan.lc, &hr[i].algo, r.ws, kCublasWorkspace, s) == CUBLAS_STATUS_SUCCESS;
+                                const bool run_ok =
+                                    cublasLtMatmul(m.lt, plan.desc, &scale, Wt, plan.la, X, plan.lb, &beta, pC, plan.lc, pC,
+                                                   plan.lc, &hr[i].algo, r.ws, kCublasWorkspace, s) == CUBLAS_STATUS_SUCCESS;
                                 if (!run_ok || cudaEventRecord(eb, s) != cudaSuccess || cudaEventSynchronize(eb) != cudaSuccess)
                                     continue;
                                 float ms = 0.f;
