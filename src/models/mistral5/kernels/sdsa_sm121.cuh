@@ -325,7 +325,7 @@ idx_pack_keys_kernel(const uint8_t* __restrict__ src, int64_t cs, const int32_t*
     if (lane == 0) dp[32] = sp[32];
 }
 
-template <bool Packed144 = false>
+template <bool Packed144 = false, bool OutF16 = false>
 __global__ void __launch_bounds__(256, 2)
 idx_scores_u8_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
                      const int32_t* __restrict__ pos, int rows, int top_k,
@@ -410,7 +410,8 @@ idx_scores_u8_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
         if (iter + 1 < tiles && key0 + 128 < s_n) fetch(1 - b, key0 + 128);
 #pragma unroll 1
         for (int jj = 0; jj < 8; jj += 4) {
-            uint64_t u8_bits = 0ull;
+            [[maybe_unused]] uint64_t u8_bits = 0ull;
+            [[maybe_unused]] uint32_t f16_p[4];
 #pragma unroll 1
             for (int sub = 0; sub < 2; ++sub) {
                 float acc[2][2][4] = {};
@@ -437,35 +438,62 @@ idx_scores_u8_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
                         const float d = __fmul_rn(w.w, fmaxf(0.f, acc[j][1][2 + e]));
                         vals[e] = ((a + b1) + (c + d)) * __uint_as_float(stage[b][kk][32]);
                     }
-                    auto f_to_u8 = [](float v) -> uint8_t {
-                        if (v <= 0.f) return 0u;
-                        const uint16_t h = __half_as_ushort(__float2half_rn(fminf(v, 65504.f)));
-                        if (h < 0x2400u) return 1u;
-                        if (h >= 0x63C0u) return 255u;
-                        return (uint8_t) (1u + ((h - 0x2400u) >> 6));
-                    };
-                    const uint64_t pair16 = (uint64_t) f_to_u8(vals[0]) | ((uint64_t) f_to_u8(vals[1]) << 8);
-                    u8_bits |= pair16 << (j4 * 16);
+                    if constexpr (OutF16) {
+                        auto f_to_ord16 = [](float v) -> uint16_t {
+                            const uint16_t b = (uint16_t) (__float_as_uint(v) >> 16);
+                            return (b & 0x8000u) ? (uint16_t) (~b) : (uint16_t) (b ^ 0x8000u);
+                        };
+                        f16_p[j4] = (uint32_t) f_to_ord16(vals[0]) | ((uint32_t) f_to_ord16(vals[1]) << 16);
+                    } else {
+                        auto f_to_u8 = [](float v) -> uint8_t {
+                            if (v <= 0.f) return 0u;
+                            const uint16_t h = __half_as_ushort(__float2half_rn(fminf(v, 65504.f)));
+                            if (h < 0x2400u) return 1u;
+                            if (h >= 0x63C0u) return 255u;
+                            return (uint8_t) (1u + ((h - 0x2400u) >> 6));
+                        };
+                        const uint64_t pair16 = (uint64_t) f_to_u8(vals[0]) | ((uint64_t) f_to_u8(vals[1]) << 8);
+                        u8_bits |= pair16 << (j4 * 16);
+                    }
                 }
             }
             const int p = t & 1, q = (t >> 1) & 1;
-            const uint32_t p0 = (uint32_t) (u8_bits & 0xFFFFu), p1 = (uint32_t) ((u8_bits >> 16) & 0xFFFFu);
-            const uint32_t p2 = (uint32_t) ((u8_bits >> 32) & 0xFFFFu), p3 = (uint32_t) ((u8_bits >> 48) & 0xFFFFu);
-            const uint32_t b0 = __shfl_xor_sync(0xffffffffu, p ? p0 : p1, 1);
-            const uint32_t b1 = __shfl_xor_sync(0xffffffffu, p ? p2 : p3, 1);
-            const uint32_t x0 = (p ? b0 : p0) | ((p ? p1 : b0) << 16);
-            const uint32_t y0 = (p ? b1 : p2) | ((p ? p3 : b1) << 16);
-            const uint32_t r0_t = __shfl_xor_sync(0xffffffffu, q ? x0 : y0, 2);
-            const uint2 out2 = q ? make_uint2(r0_t, y0) : make_uint2(x0, r0_t);
             const int kk8 = bank + jj * 8 + t * 8;
-            uint8_t* dst = scores + (size_t) r * ld + key0 + kk8;
-            if (key0 + kk8 + 7 < live && (((uintptr_t) dst) & 7u) == 0u) {
-                __stcs(reinterpret_cast<uint2*>(dst), out2);
-            } else {
-                const uint32_t ws[2] = {out2.x, out2.y};
+            if constexpr (OutF16) {
+                const uint32_t b0 = __shfl_xor_sync(0xffffffffu, p ? f16_p[0] : f16_p[1], 1);
+                const uint32_t b1 = __shfl_xor_sync(0xffffffffu, p ? f16_p[2] : f16_p[3], 1);
+                const uint32_t x0 = p ? b0 : f16_p[0], x1 = p ? f16_p[1] : b0;
+                const uint32_t y0 = p ? b1 : f16_p[2], y1 = p ? f16_p[3] : b1;
+                const uint32_t r0_t = __shfl_xor_sync(0xffffffffu, q ? x0 : y0, 2);
+                const uint32_t r1_t = __shfl_xor_sync(0xffffffffu, q ? x1 : y1, 2);
+                const uint4 out4 = q ? make_uint4(r0_t, r1_t, y0, y1) : make_uint4(x0, x1, r0_t, r1_t);
+                uint16_t* dst = reinterpret_cast<uint16_t*>(scores) + (size_t) r * ld + key0 + kk8;
+                if (key0 + kk8 + 7 < live && (((uintptr_t) dst) & 15u) == 0u) {
+                    __stcs(reinterpret_cast<uint4*>(dst), out4);
+                } else {
+                    const uint32_t ws[4] = {out4.x, out4.y, out4.z, out4.w};
 #pragma unroll
-                for (int m = 0; m < 8; ++m)
-                    if (key0 + kk8 + m < live) dst[m] = (uint8_t) ((ws[m >> 2] >> ((m & 3) * 8)) & 0xFFu);
+                    for (int m = 0; m < 8; ++m)
+                        if (key0 + kk8 + m < live) dst[m] = (uint16_t) ((ws[m >> 1] >> ((m & 1) * 16)) & 0xFFFFu);
+                }
+            } else {
+                const uint32_t p0 = (uint32_t) (u8_bits & 0xFFFFu), p1 = (uint32_t) ((u8_bits >> 16) & 0xFFFFu);
+                const uint32_t p2 = (uint32_t) ((u8_bits >> 32) & 0xFFFFu), p3 = (uint32_t) ((u8_bits >> 48) & 0xFFFFu);
+                const uint32_t b0 = __shfl_xor_sync(0xffffffffu, p ? p0 : p1, 1);
+                const uint32_t b1 = __shfl_xor_sync(0xffffffffu, p ? p2 : p3, 1);
+                const uint32_t x0 = (p ? b0 : p0) | ((p ? p1 : b0) << 16);
+                const uint32_t y0 = (p ? b1 : p2) | ((p ? p3 : b1) << 16);
+                const uint32_t r0_t = __shfl_xor_sync(0xffffffffu, q ? x0 : y0, 2);
+                const uint2 out2 = q ? make_uint2(r0_t, y0) : make_uint2(x0, r0_t);
+                uint8_t* dst = scores + (size_t) r * ld + key0 + kk8;
+                if (key0 + kk8 + 7 < live && (((uintptr_t) dst) & 7u) == 0u) {
+                    __stcs(reinterpret_cast<uint2*>(dst), out2);
+                } else {
+                    const uint32_t ws[2] = {out2.x, out2.y};
+#pragma unroll
+                    for (int m = 0; m < 8; ++m)
+                        if (key0 + kk8 + m < live) dst[m] = (uint8_t) ((ws[m >> 2] >> ((m & 3) * 8)) & 0xFFu);
+                }
             }
         }
     }
@@ -595,6 +623,150 @@ idx_topk_u8_kernel(const uint8_t* __restrict__ scores, int64_t ld, const int32_t
                     if (v[m] > cut) {
                         out[dst++] = (int32_t) (i + m);
                     } else if (v[m] == cut) {
+                        if (eq_seen < keep_eq) out[dst++] = (int32_t) (i + m);
+                        ++eq_seen;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(512, 3)
+idx_topk_f16_kernel(const uint16_t* __restrict__ scores, int64_t ld, const int32_t* __restrict__ pos, int top_k,
+                    int32_t* __restrict__ sel) {
+    ::basalt::kernels::pdl_wait();
+    const int r = blockIdx.x, t = threadIdx.x;
+    const int64_t n = (int64_t) pos[r] + 1;
+    if (n <= top_k) return;
+    const uint16_t* s = scores + (size_t) r * ld;
+    int32_t* out = sel + (size_t) r * top_k;
+
+    __shared__ uint32_t hist[256];
+    __shared__ int32_t wsum[16];
+    __shared__ int32_t wt[16];
+    __shared__ uint32_t s_chi, s_need_hi, s_cut, s_need;
+    if (t < 256) hist[t] = 0u;
+    __syncthreads();
+
+    const bool aligned16 = !((uintptr_t) s & 15u);
+    auto load8 = [&](int64_t idx, uint16_t (&v)[8]) {
+        if (aligned16 && idx + 7 < n) {
+            const uint4 u = *reinterpret_cast<const uint4*>(s + idx);
+            v[0] = (uint16_t) (u.x & 0xFFFFu); v[1] = (uint16_t) (u.x >> 16);
+            v[2] = (uint16_t) (u.y & 0xFFFFu); v[3] = (uint16_t) (u.y >> 16);
+            v[4] = (uint16_t) (u.z & 0xFFFFu); v[5] = (uint16_t) (u.z >> 16);
+            v[6] = (uint16_t) (u.w & 0xFFFFu); v[7] = (uint16_t) (u.w >> 16);
+        } else {
+#pragma unroll
+            for (int m = 0; m < 8; ++m) v[m] = (idx + m < n) ? s[idx + m] : 0u;
+        }
+    };
+
+    uint32_t zero_cnt = 0u;
+    for (int64_t j = 0; j < n; j += 4096) {
+        const int64_t i = j + (int64_t) t * 8;
+        uint16_t v[8];
+        load8(i, v);
+#pragma unroll
+        for (int m = 0; m < 8; ++m)
+            if (i + m < n) {
+                const uint32_t hi = v[m] >> 8;
+                if (hi == 0x80u) ++zero_cnt;
+                else atomicAdd(&hist[hi], 1u);
+            }
+    }
+    const uint32_t wz = __reduce_add_sync(0xffffffffu, zero_cnt);
+    if ((t & 31) == 0 && wz > 0u) atomicAdd(&hist[0x80u], wz);
+    __syncthreads();
+
+    if (t == 0) {
+        uint32_t acc = 0u, chi = 0u, need_hi = 0u;
+        for (int b = 255; b >= 0; --b) {
+            const uint32_t c = hist[b];
+            if (acc + c >= (uint32_t) top_k) {
+                chi = (uint32_t) b;
+                need_hi = (uint32_t) top_k - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_chi = chi;
+        s_need_hi = need_hi;
+    }
+    __syncthreads();
+
+    const uint32_t chi = s_chi, need_hi = s_need_hi;
+    if (t < 256) hist[t] = 0u;
+    __syncthreads();
+
+    uint32_t lo0_cnt = 0u;
+    for (int64_t j = 0; j < n; j += 4096) {
+        const int64_t i = j + (int64_t) t * 8;
+        uint16_t v[8];
+        load8(i, v);
+#pragma unroll
+        for (int m = 0; m < 8; ++m)
+            if (i + m < n && ((uint32_t) (v[m] >> 8)) == chi) {
+                const uint32_t lo = v[m] & 0xFFu;
+                if (lo == 0u) ++lo0_cnt;
+                else atomicAdd(&hist[lo], 1u);
+            }
+    }
+    const uint32_t wl0 = __reduce_add_sync(0xffffffffu, lo0_cnt);
+    if ((t & 31) == 0 && wl0 > 0u) atomicAdd(&hist[0], wl0);
+    __syncthreads();
+
+    if (t == 0) {
+        uint32_t acc = 0u, clo = 0u, need = 0u;
+        for (int b = 255; b >= 0; --b) {
+            const uint32_t c = hist[b];
+            if (acc + c >= need_hi) {
+                clo = (uint32_t) b;
+                need = need_hi - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_cut = (chi << 8) | clo;
+        s_need = need;
+    }
+    __syncthreads();
+
+    const uint32_t cut = s_cut, need = s_need;
+    int ties_taken = 0, out_base = 0;
+    for (int64_t j = 0; j < n; j += 4096) {
+        const int64_t i = j + (int64_t) t * 8;
+        uint16_t v[8];
+        load8(i, v);
+        int eq_cnt = 0, hi_cnt = 0;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (i + m < n) {
+                if ((uint32_t) v[m] > cut) ++hi_cnt;
+                else if ((uint32_t) v[m] == cut) ++eq_cnt;
+            }
+        }
+        int eq_tot = 0;
+        const int eq_off = ties_taken + block_excl_scan_u8(wt, eq_cnt, eq_tot);
+        ties_taken += eq_tot;
+        int keep_eq = 0;
+        if (eq_off < (int) need) {
+            const int rem = (int) need - eq_off;
+            keep_eq = eq_cnt < rem ? eq_cnt : rem;
+        }
+        int keep_tot = 0;
+        int dst = out_base + block_excl_scan_u8(wsum, hi_cnt + keep_eq, keep_tot);
+        out_base += keep_tot;
+        if (hi_cnt + keep_eq > 0) {
+            int eq_seen = 0;
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (i + m < n) {
+                    if ((uint32_t) v[m] > cut) {
+                        out[dst++] = (int32_t) (i + m);
+                    } else if ((uint32_t) v[m] == cut) {
                         if (eq_seen < keep_eq) out[dst++] = (int32_t) (i + m);
                         ++eq_seen;
                     }

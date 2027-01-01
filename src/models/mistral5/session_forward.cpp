@@ -553,8 +553,12 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                              att + (size_t) g0 * qd, stream_);
     };
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb, int64_t seg_backed) {
-        const bool use_u8 = sdsa_scores_u8_cfg && !m_.flags().reproducible && !use_q8 && g_.top_k == 2048 && kb > 32768 &&
-                            H == 4 && g_.idx_dim == kIdxDim && (idx_stride(sc) & 3) == 0;
+        static const int64_t sdsa_u8_min_kb = []() -> int64_t {
+            if (const char* e = std::getenv("MISTRAL5_SDSA_SCORES_U8_MIN_KB")) return std::atoll(e);
+            return 2049;
+        }();
+        const bool use_u8 = sdsa_scores_u8_cfg && !m_.flags().reproducible && !use_q8 && g_.top_k == 2048 &&
+                            kb >= sdsa_u8_min_kb && H == 4 && g_.idx_dim == kIdxDim && (idx_stride(sc) & 3) == 0;
         uint32_t* k_panels = nullptr;
         uint32_t* k_panels_hi = nullptr;
         int64_t k_split = 0;
@@ -594,8 +598,8 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             }
         }
         if (use_u8) {
-            // 8-bit E4M4 long-context indexer (>32K): pack scattered idx keys into contiguous 144B rows inside dead first
-            // half of w.xa (18.9 MiB at 131K << 192 MiB, disjoint from out_planes() in second half of w.xa).
+            // Exact 16-bit FP16 2-pass radix top-k for <= 32K (2x score rows vs FP32, exact Top-2048);
+            // 8-bit E4M4 top-k above 32K (4x score rows). Pack scattered idx keys into contiguous 144B rows when needed.
             SdsaCache idx_sc = sc;
             const size_t xa_half_bytes = (size_t) w.R * (size_t) g_.n_embd * 2u;
             if (idx_stride(sc) != 144 && (size_t) kb * 144u <= xa_half_bytes) {
@@ -604,19 +608,27 @@ bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                 idx_sc.idx = dst144;
                 idx_sc.idx_cs = 144;
             }
-            const int64_t u8_cap = w.score_cap * 4;
-            const int u8_pass = (int) std::max<int64_t>(1, std::min<int64_t>(1024, u8_cap / std::max<int64_t>(kb, 1)));
+            const bool use_f16 = kb <= 32768;
+            const int64_t elem_cap = use_f16 ? (w.score_cap * 2) : (w.score_cap * 4);
+            const int s_pass = (int) std::max<int64_t>(1, std::min<int64_t>(1024, elem_cap / std::max<int64_t>(kb, 1)));
             const int u8_group = std::min(nrows, w.pass);
             auto* s8 = reinterpret_cast<uint8_t*>(w.scores);
+            auto* s16 = reinterpret_cast<uint16_t*>(w.scores);
             for (int off = 0; off < nrows; off += u8_group) {
                 const int g0 = row0 + off;
                 const int gn = std::min(u8_group, nrows - off);
-                for (int r = 0; r < gn; r += u8_pass) {
-                    const int n = std::min(u8_pass, gn - r);
+                for (int r = 0; r < gn; r += s_pass) {
+                    const int n = std::min(s_pass, gn - r);
                     int32_t* selected = w.sel + (size_t) r * g_.top_k;
-                    idx_scores_u8(w.qf + (size_t) (g0 + r) * H * g_.idx_dim, w.qw + (size_t) (g0 + r) * H,
-                                  pos + g0 + r, n, H, g_.top_k, idx_sc, kb, s8, kb, stream_);
-                    idx_topk_u8(s8, kb, pos + g0 + r, n, g_.top_k, kb, selected, stream_);
+                    if (use_f16) {
+                        idx_scores_f16(w.qf + (size_t) (g0 + r) * H * g_.idx_dim, w.qw + (size_t) (g0 + r) * H,
+                                       pos + g0 + r, n, H, g_.top_k, idx_sc, kb, s16, kb, stream_);
+                        idx_topk_f16(s16, kb, pos + g0 + r, n, g_.top_k, kb, selected, stream_);
+                    } else {
+                        idx_scores_u8(w.qf + (size_t) (g0 + r) * H * g_.idx_dim, w.qw + (size_t) (g0 + r) * H,
+                                      pos + g0 + r, n, H, g_.top_k, idx_sc, kb, s8, kb, stream_);
+                        idx_topk_u8(s8, kb, pos + g0 + r, n, g_.top_k, kb, selected, stream_);
+                    }
                 }
                 prompt_->stage_kv_wait(stream_);
                 run_attend_rows(att_sc, g0, gn);
