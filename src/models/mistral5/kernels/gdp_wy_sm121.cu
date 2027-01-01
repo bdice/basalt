@@ -203,6 +203,7 @@ struct alignas(16) GdpWyPrepSmem {
             __half s_L16[kWyChunkM][56];
             __half s_T16[kWyChunkM][56];
             __half s_P[kWyChunkB][56];
+            float s_decay[kWyChunkB][kWyChunkB];
         } p2;
     } u;
 };
@@ -643,7 +644,7 @@ __global__ void __launch_bounds__(256, 1) gdp_wy_scan_kernel(
 
 // ---- Persistent 4*heads-CTA L2-ring WY prefill with fused gate + RMSNorm + 128x4 MXFP8 (0 ULP) ------------------------
 
-constexpr int kWyRingSlots = 4;
+constexpr int kWyRingSlots = 8;
 constexpr int kWyRingMaxHeads = 64;
 
 struct alignas(256) GdpWyRingFlags {
@@ -657,6 +658,8 @@ struct alignas(16) GdpWyScanRingSmem {
     GdpWyScanBuf buf;
     __half s_T[32][56];
     float s_O[kWyChunkB][33];
+    uint16_t s_gate[kWyChunkB][32];
+    float s_ss[kWyChunkB];
     union {
         __half s_S[32][136];
         __half s_VnewT[32][56];
@@ -727,7 +730,7 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
         const int q_off = head * kGdpK;
         const int k_off = qc + head * (3 * kGdpK);
         const int v_off = qc + kc + head * (3 * kGdpV);
-        auto silu = [](float x) -> float { return x / (1.0f + __expf(-x)); };
+        auto silu = [](float x) -> float { return __fdividef(x, 1.0f + __expf(-x)); };
         auto conv4 = [&](int g_off, int b, int ch0) -> float4 {
             const float4 x0 = bf16u2_to_f4(*reinterpret_cast<const uint2*>(&sm.u.p1.raw[b + 0][ch0]));
             const float4 x1 = bf16u2_to_f4(*reinterpret_cast<const uint2*>(&sm.u.p1.raw[b + 1][ch0]));
@@ -750,7 +753,11 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                 const uint32_t need = (uint32_t) (chunk - kWyRingSlots + 1);
                 if (tid == 0) {
                     while (wy_ld_acq(&flags->done[0][head][slot]) < need ||
-                           wy_ld_acq(&flags->done[1][head][slot]) < need) {}
+                           wy_ld_acq(&flags->done[1][head][slot]) < need) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                        __nanosleep(32);
+#endif
+                    }
                 }
                 __syncthreads();
             }
@@ -759,42 +766,53 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
             const int M = B * 3;
             const size_t hc = (size_t) head * kWyRingSlots + slot;
 
-            if (tid < B) {
-                const float* abr = ab + (size_t) (t0 + tid) * ld_ab;
-                sm.s_G[tid] = -__expf(a_log[head]) * softplusf(abr[head] + dt_bias[head]);
-                const float* bp = abr + heads + head * 3;
-                sm.s_beta[tid * 3 + 0] = 1.0f / (1.0f + __expf(-bp[0]));
-                sm.s_beta[tid * 3 + 1] = 1.0f / (1.0f + __expf(-bp[1]));
-                sm.s_beta[tid * 3 + 2] = 1.0f / (1.0f + __expf(-bp[2]));
-            }
-            auto load_raw = [&](int g_off, int n_ch) {
+            auto issue_raw = [&](int g_off, int n_ch, int dst_col) {
                 const int u4_per_row = n_ch >> 3;
                 if (t0 >= 3) {
                     const int tot = (B + 3) * u4_per_row;
                     for (int i = tid; i < tot; i += 256) {
                         const int r = i / u4_per_row, u = i - r * u4_per_row;
-                        *reinterpret_cast<uint4*>(&sm.u.p1.raw[r][u * 8]) =
-                            __ldg(reinterpret_cast<const uint4*>(proj + (int64_t) (t0 - 3 + r) * ld + g_off + u * 8));
+                        gdp_cp16_cg(&sm.u.p1.raw[r][dst_col + u * 8],
+                                    proj + (int64_t) (t0 - 3 + r) * ld + g_off + u * 8);
                     }
                 } else {
                     for (int r = 0; r < 3; ++r)
                         for (int ch = tid; ch < n_ch; ch += 256)
-                            sm.u.p1.raw[r][ch] = __bfloat16_as_ushort(__float2bfloat16_rn(conv_state[(size_t) r * cols + g_off + ch]));
+                            sm.u.p1.raw[r][dst_col + ch] =
+                                __bfloat16_as_ushort(__float2bfloat16_rn(conv_state[(size_t) r * cols + g_off + ch]));
                     const int tot = B * u4_per_row;
                     for (int i = tid; i < tot; i += 256) {
                         const int r = i / u4_per_row, u = i - r * u4_per_row;
-                        *reinterpret_cast<uint4*>(&sm.u.p1.raw[r + 3][u * 8]) =
-                            __ldg(reinterpret_cast<const uint4*>(proj + (size_t) (t0 + r) * ld + g_off + u * 8));
+                        gdp_cp16_cg(&sm.u.p1.raw[r + 3][dst_col + u * 8],
+                                    proj + (size_t) (t0 + r) * ld + g_off + u * 8);
                     }
                 }
-                __syncthreads();
             };
 
-            load_raw(q_off, 128);
-            if (tid == 0) {
-                float acc = 0.0f;
-                for (int b = 0; b < B; ++b) { acc += sm.s_G[b]; sm.s_G[b] = acc; }
+            // Pass A: overlap Q (cols 0..127) + V (cols 128..319) cp.async with warp-scan s_G / s_beta!
+            issue_raw(q_off, 128, 0);
+            issue_raw(v_off, 192, 128);
+            gdp_cp_commit();
+            if (warp == 0) {
+                float gval = 0.0f;
+                if (lane < B) {
+                    const float* abr = ab + (size_t) (t0 + lane) * ld_ab;
+                    gval = -__expf(a_log[head]) * softplusf(abr[head] + dt_bias[head]);
+                    const float* bp = abr + heads + head * 3;
+                    sm.s_beta[lane * 3 + 0] = __fdividef(1.0f, 1.0f + __expf(-bp[0]));
+                    sm.s_beta[lane * 3 + 1] = __fdividef(1.0f, 1.0f + __expf(-bp[1]));
+                    sm.s_beta[lane * 3 + 2] = __fdividef(1.0f, 1.0f + __expf(-bp[2]));
+                }
+#pragma unroll
+                for (int off = 1; off < 16; off <<= 1) {
+                    const float prev = __shfl_up_sync(0xffffffffu, gval, off);
+                    if (lane >= off && lane < 16) gval += prev;
+                }
+                if (lane < kWyChunkB) sm.s_G[lane] = gval;
             }
+            gdp_cp_wait<0>();
+            __syncthreads();
+
             for (int b = warp; b < B; b += kWarps) {
                 const float4 v = conv4(q_off, b, lane * 4);
                 const float ss = warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
@@ -804,32 +822,14 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                 *reinterpret_cast<uint2*>(&sm.u.p1.s_q[b][lane * 4]) =
                     make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
             }
-            __syncthreads();
-
-            load_raw(k_off, 384);
-            for (int b = warp; b < B; b += kWarps) {
-#pragma unroll
-                for (int r = 0; r < 3; ++r) {
-                    const float4 v = conv4(k_off, b, r * 128 + lane * 4);
-                    const float ss = warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
-                    const float inv = rsqrtf(ss + 1e-6f);
-                    const __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
-                    const __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
-                    *reinterpret_cast<uint2*>(&sm.s_k[b * 3 + r][lane * 4]) =
-                        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
-                }
-            }
-            __syncthreads();
-
-            load_raw(v_off, 192);
             for (int b = warp; b < B; b += kWarps) {
 #pragma unroll
                 for (int r = 0; r < 3; ++r) {
                     const int ch0 = r * 64 + lane * 2;
-                    const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&sm.u.p1.raw[b + 0][ch0]);
-                    const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&sm.u.p1.raw[b + 1][ch0]);
-                    const uint32_t u2 = *reinterpret_cast<const uint32_t*>(&sm.u.p1.raw[b + 2][ch0]);
-                    const uint32_t u3 = *reinterpret_cast<const uint32_t*>(&sm.u.p1.raw[b + 3][ch0]);
+                    const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&sm.u.p1.raw[b + 0][128 + ch0]);
+                    const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&sm.u.p1.raw[b + 1][128 + ch0]);
+                    const uint32_t u2 = *reinterpret_cast<const uint32_t*>(&sm.u.p1.raw[b + 2][128 + ch0]);
+                    const uint32_t u3 = *reinterpret_cast<const uint32_t*>(&sm.u.p1.raw[b + 3][128 + ch0]);
                     const float4 w0 = __ldg(reinterpret_cast<const float4*>(conv_w + (size_t) (v_off + ch0 + 0) * 4));
                     const float4 w1 = __ldg(reinterpret_cast<const float4*>(conv_w + (size_t) (v_off + ch0 + 1) * 4));
                     const float a0 = fmaf(__uint_as_float((u0 & 0xFFFFu) << 16), w0.x,
@@ -845,26 +845,23 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                 }
             }
             if (B < kWyChunkB) {
-                for (int i = M + warp; i < kWyChunkM; i += kWarps) {
-                    if (lane < 16) reinterpret_cast<uint4*>(sm.s_k[i])[lane] = make_uint4(0, 0, 0, 0);
+                for (int i = M + warp; i < kWyChunkM; i += kWarps)
                     if (lane < 8) reinterpret_cast<uint4*>(sm.s_v[i])[lane] = make_uint4(0, 0, 0, 0);
-                }
                 for (int i = B + warp; i < kWyChunkB; i += kWarps)
                     if (lane < 16) reinterpret_cast<uint4*>(sm.u.p1.s_q[i])[lane] = make_uint4(0, 0, 0, 0);
             }
             __syncthreads();
 
-            __half* Kd = K_ring + hc * (kWyChunkM * kGdpK);
-            for (int i = tid; i < 768; i += 256)
-                *reinterpret_cast<uint4*>(Kd + (i >> 4) * kGdpK + (i & 15) * 8) =
-                    *reinterpret_cast<const uint4*>(&sm.s_k[i >> 4][(i & 15) * 8]);
+            // Pass B: issue K cp.async while overlapping V_ring, Q_ring, and SC_ring writes!
+            issue_raw(k_off, 384, 0);
+            gdp_cp_commit();
             __half* Vd = V_ring + hc * (kWyChunkM * kGdpV);
             for (int i = tid; i < 384; i += 256)
                 *reinterpret_cast<uint4*>(Vd + (i >> 3) * kGdpV + (i & 7) * 8) =
                     *reinterpret_cast<const uint4*>(&sm.s_v[i >> 3][(i & 7) * 8]);
             __half* Qd = Q_ring + hc * (kWyChunkB * kGdpK);
             *reinterpret_cast<uint4*>(Qd + (tid >> 4) * kGdpK + (tid & 15) * 8) =
-                *reinterpret_cast<const uint4*>(&sm.u.p2.s_q[tid >> 4][(tid & 15) * 8]);
+                *reinterpret_cast<const uint4*>(&sm.u.p1.s_q[tid >> 4][(tid & 15) * 8]);
             const float G_end = sm.s_G[B - 1];
             float* sc_dst = SC_ring + hc * kWyScFloats;
             if (tid < 16) {
@@ -873,6 +870,37 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
             }
             if (tid < 48) sc_dst[32 + tid] = (tid < M) ? (sm.s_beta[tid] * __expf(sm.s_G[tid / 3])) : 0.0f;
             if (tid == 0) sc_dst[80] = __expf(G_end);
+            gdp_cp_wait<0>();
+            __syncthreads();
+
+            for (int b = warp; b < B; b += kWarps) {
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    const float4 v = conv4(k_off, b, r * 128 + lane * 4);
+                    const float ss = warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+                    const float inv = rsqrtf(ss + 1e-6f);
+                    const __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
+                    const __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
+                    *reinterpret_cast<uint2*>(&sm.s_k[b * 3 + r][lane * 4]) =
+                        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+                }
+            }
+            if (B < kWyChunkB) {
+                for (int i = M + warp; i < kWyChunkM; i += kWarps)
+                    if (lane < 16) reinterpret_cast<uint4*>(sm.s_k[i])[lane] = make_uint4(0, 0, 0, 0);
+            }
+            __syncthreads();
+
+            // Precompute 16x16 decay table (1 thread per entry -> zero __expf in L16/P matmuls) and write K_ring.
+            {
+                const int dr = tid >> 4, dc = tid & 15;
+                sm.u.p2.s_decay[dr][dc] = (dc <= dr && dr < B) ? __expf(sm.s_G[dr] - sm.s_G[dc]) : 0.0f;
+            }
+            __half* Kd = K_ring + hc * (kWyChunkM * kGdpK);
+            for (int i = tid; i < 768; i += 256)
+                *reinterpret_cast<uint4*>(Kd + (i >> 4) * kGdpK + (i & 15) * 8) =
+                    *reinterpret_cast<const uint4*>(&sm.s_k[i >> 4][(i & 15) * 8]);
+            __syncthreads();
 
             for (int tile = warp; tile < 24; tile += kWarps) {
                 if (tile < 18) {
@@ -893,7 +921,7 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                         }
                         auto eL = [&](int r, int col, float val) -> float {
                             return (r > col && r < M && col < M)
-                                ? (sm.s_beta[r] * __expf(sm.s_G[r / 3] - sm.s_G[col / 3]) * val)
+                                ? (sm.s_beta[r] * sm.u.p2.s_decay[r / 3][col / 3] * val)
                                 : ((r == col) ? 1.0f : 0.0f);
                         };
                         *reinterpret_cast<__half2*>(&sm.u.p2.s_L16[r0][c0]) = __floats2half2_rn(eL(r0, c0, acc[0]), eL(r0, c0 + 1, acc[1]));
@@ -911,7 +939,7 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                         gdp_mma_f16(acc, af, kc_p[ks * 8 + tig], kc_p[ks * 8 + 4 + tig]);
                     }
                     auto eP = [&](int b, int j, float val) -> float {
-                        return (b < B && j <= b * 3 + 2 && j < M) ? (val * __expf(sm.s_G[b] - sm.s_G[j / 3])) : 0.0f;
+                        return (b < B && j <= b * 3 + 2 && j < M) ? (val * sm.u.p2.s_decay[b][j / 3]) : 0.0f;
                     };
                     *reinterpret_cast<__half2*>(&sm.u.p2.s_P[group][c0]) = __floats2half2_rn(eP(group, c0, acc[0]), eP(group, c0 + 1, acc[1]));
                     *reinterpret_cast<__half2*>(&sm.u.p2.s_P[group + 8][c0]) = __floats2half2_rn(eP(group + 8, c0, acc[2]), eP(group + 8, c0 + 1, acc[3]));
@@ -929,6 +957,11 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                 const int r = i / 6, u = i - r * 6;
                 *reinterpret_cast<uint4*>(Md + r * kWyChunkM + u * 8) = *reinterpret_cast<const uint4*>(&sm.s_M16[r][u * 8]);
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#else
+            __threadfence();
+#endif
             __syncthreads();
             if (tid == 0) wy_st_rel(&flags->ready[head][slot], (uint32_t) (chunk + 1));
             __syncthreads();
@@ -974,7 +1007,11 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                 *reinterpret_cast<__half2*>(&sm.u.s_S[vh * 16 + group + 8][kc_i]) = __floats2half2_rn(S_reg[vh][nt][2], S_reg[vh][nt][3]);
             }
         if (tid == 0) {
-            while (wy_ld_acq(&flags->ready[head][slot]) < (uint32_t) (c + 1)) {}
+            while (wy_ld_acq(&flags->ready[head][slot]) < (uint32_t) (c + 1)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(32);
+#endif
+            }
         }
         __syncthreads();
 
@@ -1001,6 +1038,10 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
             gdp_cp16_cg(&bf.s_M16[idx / 6][(idx % 6) * 8], Mp + idx * 8);
         }
         if (tid < 21) gdp_cp16_cg(&bf.s_sc[tid * 4], SC_ring + hc * kWyScFloats + tid * 4);
+        if (tid < 64) {
+            const int gr = tid >> 2, gu = tid & 3;
+            if (gr < B) gdp_cp16_cg(&sm.s_gate[gr][gu * 8], gate_base + (size_t) (t_rel + gr) * ld + gu * 8);
+        }
         gdp_cp_commit();
         gdp_cp_wait<0>();
         __syncthreads();
@@ -1088,6 +1129,32 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
             sm.s_O[group][vc0 + 0] = acc[0]; sm.s_O[group][vc0 + 1] = acc[1];
             sm.s_O[group + 8][vc0 + 0] = acc[2]; sm.s_O[group + 8][vc0 + 1] = acc[3];
         }
+        __syncthreads();
+
+        // Publish ss_half BEFORE S_reg update so cross-CTA ss_ready latency overlaps all 24 FP16 MMAs!
+        const int ss_slot = c & 1;
+        float t_val[2] = {0.0f, 0.0f};
+        float ss_half[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int r = warp + p * 8;
+            if (r < B) {
+                const float g = __bfloat162float(__ushort_as_bfloat16(sm.s_gate[r][lane]));
+                t_val[p] = sm.s_O[r][lane] * __fdividef(g, 1.0f + __expf(-g));
+                ss_half[p] = warp_sum(t_val[p] * t_val[p]);
+                if (lane == 0) sm.s_ss[r] = ss_half[p];
+            }
+        }
+        __syncthreads();
+        // Thread 0 publishes all 16 ss floats + ss_ready in program order (zero cross-thread GPU fence needed).
+        if (tid == 0) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                __stcg(reinterpret_cast<float4*>(&flags->ss[v_blk][head][ss_slot][q * 4]),
+                       *reinterpret_cast<const float4*>(&sm.s_ss[q * 4]));
+            }
+            wy_st_rel(&flags->ss_ready[v_blk][head][ss_slot], (uint32_t) (c + 1));
+        }
 
         const float cdec = bf.s_sc[80];
 #pragma unroll
@@ -1117,26 +1184,13 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                 gdp_mma_f16(S_reg[1][nt], af1, *reinterpret_cast<const uint32_t*>(&bk0), *reinterpret_cast<const uint32_t*>(&bk1));
             }
         }
-        __syncthreads();
 
-        // Fused gate + exact 64-elem head RMSNorm + 128x4 MXFP8 quantization (zero w.go DRAM traffic).
-        const int ss_slot = c & 1;
-        float t_val[2] = {0.0f, 0.0f};
-        float ss_half[2] = {0.0f, 0.0f};
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int r = warp + p * 8;
-            if (r < B) {
-                const float g = __bfloat162float(__ushort_as_bfloat16(gate_base[(size_t) (t_rel + r) * ld + lane]));
-                t_val[p] = sm.s_O[r][lane] * (g / (1.0f + expf(-g)));
-                ss_half[p] = warp_sum(t_val[p] * t_val[p]);
-                if (lane == 0) __stcg(&flags->ss[v_blk][head][ss_slot][r], ss_half[p]);
-            }
-        }
-        __syncthreads();
         if (tid == 0) {
-            wy_st_rel(&flags->ss_ready[v_blk][head][ss_slot], (uint32_t) (c + 1));
-            while (wy_ld_acq(&flags->ss_ready[v_blk ^ 1][head][ss_slot]) < (uint32_t) (c + 1)) {}
+            while (wy_ld_acq(&flags->ss_ready[v_blk ^ 1][head][ss_slot]) < (uint32_t) (c + 1)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(32);
+#endif
+            }
         }
         __syncthreads();
 #pragma unroll
@@ -1144,7 +1198,7 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
             const int r = warp + p * 8;
             if (r < B) {
                 const float ss_other = __ldcg(&flags->ss[v_blk ^ 1][head][ss_slot][r]);
-                const float inv = 1.0f / sqrtf((ss_half[p] + ss_other) / (float) kGdpV + eps);
+                const float inv = 1.0f / sqrtf((ss_half[p] + ss_other) * (1.0f / (float) kGdpV) + eps);
                 const float v = t_val[p] * inv * wn;
                 float amax = fabsf(v);
 #pragma unroll
@@ -1160,9 +1214,9 @@ __global__ void __launch_bounds__(256, 2) gdp_wy_ring_96cta_kernel(
                     sb = (uint8_t) (e + 127);
                     inv_s = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
                 }
-                codes[((size_t) (t_rel + r) * heads + head) * kGdpV + v0 + lane] =
-                    (uint8_t) __nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3);
-                if (lane == 0) scales[sf_idx_128x4_wy(row_off + t_rel + r, kb_this, kb_total)] = sb;
+                __stcs(&codes[((size_t) (t_rel + r) * heads + head) * kGdpV + v0 + lane],
+                       (uint8_t) __nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3));
+                if (lane == 0) __stcs(&scales[sf_idx_128x4_wy(row_off + t_rel + r, kb_this, kb_total)], sb);
             }
         }
         __syncthreads();
