@@ -422,14 +422,23 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
     return state == kMtpState ? sg.s->mtp_cache_ : sg.s->caches_[(size_t) state];
 }
 
+static bool skip_short_idx_q_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MISTRAL5_SKIP_SHORT_IDX_Q");
+        return !e || e[0] != '0';
+    }();
+    return on;
+}
+
 // The keys, values and indexer keys of the rows' attention inputs `x` into the cache; the indexer's query codes and head
-// weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
-// to its session's cache; the products run over every row.
+// weights into w.qf and w.qw unless `keys_only` or `skip_idx_q`. In a batch window (`state` the layer's cache index) each
+// segment's rows go to its session's cache; the products run over every row.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only, bool xq, int state, bool pre_mx8) {
+                        bool keys_only, bool xq, int state, bool pre_mx8, bool skip_idx_q) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kv_rows = 2LL * g_.head_dim, kwr = s.idx_kw.rows;
-    const int H = keys_only ? 0 : g_.idx_heads;
+    const bool need_iq = !keys_only && !skip_idx_q;
+    const int H = need_iq ? g_.idx_heads : 0;
     const bool mx_slice = keys_only && !w.prompt && rows <= kRows && !s.qkv.paired &&
                           s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows && kv_rows % 16 == 0;
     const int64_t ld = mx_slice ? kv_rows : s.qkv.rows;
@@ -440,11 +449,13 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         auto* qkv_c = static_cast<uint8_t*>(prompt_->out_planes());
         const size_t qkv_sc_off = (((size_t) rows * (size_t) E) + 255u) & ~(size_t) 255u;
         uint8_t* qkv_s = qkv_c + qkv_sc_off;
-        uint8_t* ln_c = prompt_->ln_planes();
-        uint8_t* ln_s = ln_c + qkv_sc_off;
         prompt_->mx8_lt(s.qkv, qkv_c, qkv_s, rows, w.proj, stream_);
         prompt_->bf16_preq_out(s.idx_kw.w, kwr, E, reinterpret_cast<const uint16_t*>(x), rows, w.kw, kwr, false, stream_);
-        prompt_->mx8_lt(s.idx_q, ln_c, ln_s, rows, w.iq, stream_);
+        if (need_iq) {
+            uint8_t* ln_c = prompt_->ln_planes();
+            uint8_t* ln_s = ln_c + qkv_sc_off;
+            prompt_->mx8_lt(s.idx_q, ln_c, ln_s, rows, w.iq, stream_);
+        }
     } else {
         if (mx_slice) {
             Mx8 kv = s.qkv;
@@ -457,7 +468,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
             adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
         }
         bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
-        if (!keys_only) {
+        if (need_iq) {
             bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
             mx8(w, s.idx_q, w.xln, rows, w.iq);
         }
@@ -479,7 +490,17 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 bool Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
                    float* out, bool xq, int state, int64_t prompt_end, bool allow_bf16_upd, bool pre_mx8) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, pre_mx8);
+    bool all_short = false;
+    if (skip_short_idx_q_on()) {
+        if (segs_.empty() || state == -1) {
+            all_short = keys <= g_.top_k;
+        } else {
+            all_short = true;
+            for (const Seg& sg : segs_)
+                if (sg.keys > g_.top_k) { all_short = false; break; }
+        }
+    }
+    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, pre_mx8, all_short);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -1242,12 +1263,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_mx_codes = static_cast<uint8_t*>(prompt_->out_planes());
             attn.out_mx_scales = attn.out_mx_codes + qkv_sc_off;
             attn.out_lt = true;
-            entry_ext.ln_w = b.sdsa.q_norm;
-            entry_ext.ln_b = b.sdsa.q_norm_b;
+            const bool skip_ln = skip_short_idx_q_on() && keys <= g_.top_k && segs_.empty();
+            entry_ext.ln_w = skip_ln ? nullptr : b.sdsa.q_norm;
+            entry_ext.ln_b = skip_ln ? nullptr : b.sdsa.q_norm_b;
             entry_ext.ln_eps = g_.idx_eps;
             entry_ext.ln_mx_codes = prompt_->ln_planes();
             entry_ext.ln_mx_scales = entry_ext.ln_mx_codes + qkv_sc_off;
-            use_entry_ext = true;
+            use_entry_ext = entry_ext.ln_w != nullptr;
         }
         // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
