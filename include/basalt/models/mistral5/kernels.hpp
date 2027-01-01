@@ -356,6 +356,11 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream);
+/// Write KV and indexer rows to per-row cache bases in one launch (`row_kv`, `row_idx`: device [rows]).
+void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
+                      const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
+                      float head_scale, const SdsaCache& layout, uint8_t* const* row_kv, uint8_t* const* row_idx,
+                      float* qf, float* qw, void* stream);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
@@ -421,6 +426,10 @@ struct IdxSeg {
 /// scratch is sized by idx_topk_scratch_bytes for the whole window and context. Both are reused between tiles.
 void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
                      int top_k, float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream);
+/// Score and select a batched window using staged device segment bounds and per-row index cache pointers.
+void idx_select_batch(const float* qf, const float* qw, const int32_t* pos, int rows, const GdpSeg* segs, int count,
+                      const uint8_t* const* row_idx, int64_t stride, int heads, int top_k, int64_t max_keys,
+                      float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at

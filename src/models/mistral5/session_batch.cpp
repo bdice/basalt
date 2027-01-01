@@ -19,6 +19,16 @@ namespace bk = basalt::kernels;
 
 namespace basalt::models::mistral5 {
 
+namespace {
+bool batch_graph_mixed_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MISTRAL5_BATCH_GRAPH_MIXED");
+        return !e || e[0] != '0';
+    }();
+    return on;
+}
+}  // namespace
+
 model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
 bool Session::batch_captured() const {
@@ -30,8 +40,13 @@ bool Session::batch_captured() const {
                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                maj == 12 && min == 1;
     }();
+    if (batch_graph_mixed_on())
+        return on && !segs_.empty() && !batch_prompt_ && !m_.experts()->peer() && !adapted_ && m_.experts()->all_on_card();
     return on && batch_capture_ok_ && !adapted_ && m_.experts()->all_on_card();
 }
+
+bool Session::batch_key_per_seg() const { return !batch_graph_mixed_on(); }
+bool Session::batch_key_sessions() const { return !batch_graph_mixed_on(); }
 
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
@@ -118,16 +133,19 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
+    batch_keys_ = 1;
     bool all_uniform = true;
     const int rows0 = v.n > 0 ? v.w.segs[0].rows : 0;
     bool all_vhead_greedy = true;
     bool all_vhead_safe = true;
+    const bool mixed_graph = batch_graph_mixed_on();
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
-        key.push_back((uint64_t) keys);
+        batch_keys_ = std::max(batch_keys_, keys);
+        if (!mixed_graph) key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
         all_uniform = all_uniform && sg.rows == rows0;
         if (v.head[i] > 0) {
@@ -150,11 +168,18 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             all_vhead_safe = all_vhead_safe && safe;
         }
     }
+    adapted_ = adapter_ >= 0;   // (a batch's rows are all the base model's or all adapters')
     batch_capture_ok_ = all_uniform && (rows0 >= 1 && rows0 <= 3);
     const bool can_vh = any_head_ && m_.vproxy() && m_.vhead_scratch() &&
                         bk::mx_vhead_supported(g_.n_embd, (int) m_.head().rows, v.w.rows);
     batch_vhead_ = (can_vh && all_vhead_greedy) ? 1 : ((can_vh && all_vhead_safe) ? 2 : 0);
-    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
+    if (mixed_graph) {
+        // keys_of rounds up to a power of two capped at context. Only this bucket changes the indexer's grid and pitch.
+        key.insert(key.end(), {(uint64_t) v.n, (uint64_t) batch_keys_, m_.experts()->off_card()});
+        append_batch_graph_key(key, any_head_, m_.experts()->all_on_card(), adapted_);
+    } else {
+        append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
+    }
     key.push_back((uint64_t) batch_vhead_);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
@@ -162,7 +187,6 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     std::fill(io, io + 2 * b.w.R, 0);
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
-    adapted_ = adapter_ >= 0;   // (a batch's rows are all the base model's or all adapters')
     for (const Seg& sg : segs_)
         if (adapted_) std::fill_n(io + 2 * b.w.R + sg.row0, sg.rows, sg.s->adapter_);
     stage_row_kv(slot, false);
@@ -170,17 +194,21 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     return check(err);
 }
 
-// The row tables of the segments (staging `slot`): every sparse attention layer's cache of each row, and with `mtp` the
-// MTP block's.
+// The row tables of the segments (staging `slot`): every sparse attention layer's KV & indexer cache of each row, and
+// with `mtp` the MTP block's.
 void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
-    const int L = g_.sdsa_layers() + 1;
-    const uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
+    const int layers = g_.sdsa_layers(), L = 2 * layers + 1;
+    uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
     for (const Seg& sg : segs_)
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
             if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
             else
-                for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
+                for (int l = 0; l < layers; ++l) {
+                    const SdsaCache& c = sg.s->caches_[(size_t) l];
+                    h[(size_t) (2 * l) * kBatchCap + r] = c.kv;
+                    h[(size_t) (2 * l + 1) * kBatchCap + r] = c.idx;
+                }
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     if (mtp) {
@@ -283,7 +311,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, batch_vhead_);
+        body(w, v.w.rows, any_head_ ? v.w.rows : 0, batch_keys_, true, -1, batch_vhead_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
