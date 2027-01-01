@@ -943,7 +943,7 @@ __global__ void __launch_bounds__(512, 2) step_rows_bf16_vec2_kernel(const StepA
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
         const float2* nrm2 = reinterpret_cast<const float2*>(rd.norm);
-        const bool do_ln = (j == a.reads - 1) && (ext.ln_mx_codes != nullptr);
+        const bool do_ln = (j == a.reads - 1) && (ext.ln_mx_codes != nullptr) && (ext.ln_w != nullptr);
         float2 y_ln[3];
         float sum_y = 0.f;
 #pragma unroll
@@ -1492,7 +1492,7 @@ __global__ void __launch_bounds__(384, 2) step_rows_i8_g32_kernel(const StepArgs
             src_o[4] * inv[j] * nw1.x, src_o[5] * inv[j] * nw1.y, src_o[6] * inv[j] * nw1.z, src_o[7] * inv[j] * nw1.w,
         };
         emit_read_8(rd, r, tid, lane, rows, y);
-        const bool do_ln = (j == a.reads - 1) && (ext.ln_mx_codes != nullptr);
+        const bool do_ln = (j == a.reads - 1) && (ext.ln_mx_codes != nullptr) && (ext.ln_w != nullptr);
         if (do_ln) {
             float sum_y = y[0] + y[1] + y[2] + y[3] + y[4] + y[5] + y[6] + y[7];
             __syncthreads();

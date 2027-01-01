@@ -1281,12 +1281,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_mx_scales = attn.out_mx_codes + qkv_sc_off;
             attn.out_lt = true;
             const bool skip_ln = skip_short_idx_q_on() && keys <= g_.top_k && segs_.empty();
-            entry_ext.ln_w = skip_ln ? nullptr : b.sdsa.q_norm;
-            entry_ext.ln_b = skip_ln ? nullptr : b.sdsa.q_norm_b;
-            entry_ext.ln_eps = g_.idx_eps;
-            entry_ext.ln_mx_codes = prompt_->ln_planes();
-            entry_ext.ln_mx_scales = entry_ext.ln_mx_codes + qkv_sc_off;
-            use_entry_ext = entry_ext.ln_w != nullptr;
+            if (!skip_ln) {
+                entry_ext.ln_w = b.sdsa.q_norm;
+                entry_ext.ln_b = b.sdsa.q_norm_b;
+                entry_ext.ln_eps = g_.idx_eps;
+                entry_ext.ln_mx_codes = prompt_->ln_planes();
+                entry_ext.ln_mx_scales = entry_ext.ln_mx_codes + qkv_sc_off;
+                use_entry_ext = true;
+            }
         }
         // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
